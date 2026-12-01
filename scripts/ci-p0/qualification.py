@@ -83,6 +83,14 @@ SUITES = {
         ("real-runtime", ["bash", "scripts/agent6-real-runtime-acceptance.sh"]),
     ],
 }
+SIGNED_FAULTS = ("daemon-crash", "quorum-loss", "daemon-suspension", "stale-permit-replay", "suspend-resume")
+SIGNED_COMMANDS = SUITES.pop("signed-runtime")
+for fault in SIGNED_FAULTS:
+    SUITES["signed-runtime-" + fault] = SIGNED_COMMANDS
+
+def signed_suite(suite):
+    return suite.startswith("signed-runtime-") and suite.removeprefix("signed-runtime-") in SIGNED_FAULTS
+
 # These cannot be inferred from a passing Rust test, fake JVM, or an orphan-only gate.
 RUNTIME_SCENARIOS = (
     "quorum-loss", "daemon-crash", "daemon-suspension", "stale-permit-replay",
@@ -110,6 +118,10 @@ def source_check(sha: str) -> None:
     if git("status", "--porcelain", "--untracked-files=no"):
         raise RuntimeError("tracked source modified during qualification")
 
+def file_manifest(folder: Path) -> dict:
+    return {str(p.relative_to(folder)): digest(p) for p in sorted(folder.rglob("*"))
+            if p.is_file() and p != folder / "report.json"}
+
 def write_json(path: Path, value: dict) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(value, indent=2) + "\n")
@@ -128,12 +140,13 @@ def run(suite: str, sha: str, output: Path) -> int:
     env = dict(os.environ)
     # Never inherit fixture bypasses or live-provider opt-ins.
     for key in list(env):
-        if key.startswith(("SWARMCRAFT_TEST_", "SWARMCRAFT_LIVE_")):
+        if key.startswith(("SWARMCRAFT_TEST_", "SWARMCRAFT_LIVE_", "SWARMCRAFT_P0_")):
             del env[key]
     env.update(CARGO_BUILD_JOBS="2", CARGO_PROFILE_TEST_DEBUG="0", CARGO_PROFILE_DEV_DEBUG="0",
                CARGO_INCREMENTAL="0", CARGO_TERM_COLOR="never", SWARMCRAFT_REQUIRE_HUNG_GATE="1",
                SWARMCRAFT_P0_RUNTIME_EVIDENCE=str(output / "runtime"))
-    if suite == "signed-runtime":
+    if signed_suite(suite):
+        env["SWARMCRAFT_P0_SIGNED_FAULT"] = suite.removeprefix("signed-runtime-")
         env["SWARMCRAFT_P0_SIGNED_EVIDENCE"] = str(output / "signed")
         (output / "signed").mkdir()
     report = {
@@ -147,7 +160,7 @@ def run(suite: str, sha: str, output: Path) -> int:
     write_json(output / "report.json", report)
     for name, args in SUITES[suite]:
         args = [a.replace("EVIDENCE", str(output)) for a in args]
-        if suite == "signed-runtime" and name == "signed-runtime":
+        if signed_suite(suite) and name == "signed-runtime":
             jars = list((ROOT / "minecraft/fabric/build/libs").glob("swarmcraft-fabric-*.jar"))
             jars = [p for p in jars if not p.name.endswith("-sources.jar")]
             if len(jars) != 1:
@@ -166,7 +179,7 @@ def run(suite: str, sha: str, output: Path) -> int:
         if sanitized != body:
             log.write_text(sanitized)
         body = sanitized
-        if suite in {"runtime", "signed-runtime", "recovery"}:
+        if suite in {"runtime", "recovery"} or signed_suite(suite):
             for diagnostic in output.rglob("*.log"):
                 if diagnostic == log:
                     continue
@@ -188,31 +201,32 @@ def run(suite: str, sha: str, output: Path) -> int:
             return 1
         source_check(sha)
     report["finished"] = utc()
-    # Successful narrow runtime scopes do not establish all nine acceptance scenarios.
-    if suite in {"runtime", "signed-runtime"}:
-        report["runtime_scenarios"] = {name: "NOT_QUALIFIED" for name in RUNTIME_SCENARIOS}
-        verify_runtime_scope(output, suite)
-        report["runtime_scope"] = ("single-peer orphan/controller-loss" if suite == "runtime"
-                                   else "signed real JVM daemon-crash and successor route")
+    if suite == "runtime" or signed_suite(suite):
+        qualified = verify_runtime_scope(output, suite)
+        report["runtime_scenarios"] = {name: "PASS" if name in qualified else "NOT_RUN"
+                                       for name in RUNTIME_SCENARIOS}
+        report["runtime_scope"] = "disposable Linux processes on one account; not independent physical hosts"
     report["verdict"] = "PASS"
+    report["file_sha256"] = file_manifest(output)
     write_json(output / "report.json", report)
     return int(report["verdict"] != "PASS")
 
 def verify_exit(folder: Path) -> dict:
     birth = json.loads((folder / "identity.json").read_text())
     death = json.loads((folder / "exit.json").read_text())
-    if (any(birth[k] != death[k] for k in ("pid", "start_ticks", "boot_id", "pid_namespace"))
+    if (any(birth[k] != death[k] for k in ("pid", "start_ticks", "machine_id_sha256", "boot_id", "pid_namespace"))
         or death["pidfd_readable"] is not True
         or death["observed_monotonic_ns"] <= birth["observed_monotonic_ns"]
         or Path(birth["exe"]).name != "java"):
         raise ValueError("exact real JVM exit not independently observed")
     return death
 
-def verify_runtime_scope(output: Path, suite: str) -> None:
+def verify_runtime_scope(output: Path, suite: str) -> set[str]:
     if suite == "runtime":
         log = (output / "real-runtime.log").read_text()
         for marker in ("AGENT6_RUNTIME_INSTALL=PASS", "AGENT6_SUPPORTED_RUNTIME=PASS",
                        "AGENT6_ORPHAN_FENCE=PASS", "AGENT6_SAFE_RELAUNCH=PASS",
+                       "AGENT6_HUNG_SHUTDOWN_FENCE=PASS", "AGENT6_HUNG_SHUTDOWN_UNCONFIRMED_EXIT=PASS",
                        "AGENT6_REAL_RUNTIME_ACCEPTANCE=PASS"):
             if len(re.findall(r"^" + marker + r" .+$", log, re.MULTILINE)) != 1:
                 raise ValueError("missing exact runtime marker: " + marker)
@@ -221,21 +235,47 @@ def verify_runtime_scope(output: Path, suite: str) -> None:
         new = json.loads((scope / "relaunch.json").read_text())
         if (new["pid"], new["start_ticks"]) == (death["pid"], death["start_ticks"]):
             raise ValueError("relaunch reused old JVM identity")
-        if "SwarmCraft controller ownership lost:" not in (scope / "orphan-fabric.log").read_text():
-            raise ValueError("missing Fabric controller-loss evidence")
+        if not any(marker in (scope / "orphan-fabric.log").read_text() for marker in
+                   ("SwarmCraft controller ownership lost:", "SwarmCraft authority permit lost:")):
+            raise ValueError("missing Fabric fail-closed evidence")
+        frozen = json.loads((scope / "orphan/frozen.json").read_text())
+        if (any(frozen[k] != death[k] for k in ("pid", "start_ticks", "machine_id_sha256", "boot_id", "pid_namespace"))
+            or frozen["state"] not in ("T", "t")
+            or frozen["observed_monotonic_ns"] >= death["observed_monotonic_ns"]):
+            raise ValueError("missing exact frozen orphan negative observation")
+        hung_death = verify_exit(scope / "hung")
+        hung = json.loads((scope / "hung/frozen.json").read_text())
+        status = json.loads((scope / "hung/status.json").read_text())
+        if (any(hung[k] != hung_death[k] for k in ("pid", "start_ticks", "machine_id_sha256", "boot_id", "pid_namespace"))
+            or hung["state"] not in ("T", "t") or hung["observed_monotonic_ns"] >= hung_death["observed_monotonic_ns"]
+            or status["phase"] != "blocked" or status["runtime_ready"] is not False
+            or not (scope / "hung/pending.json").stat().st_size
+            or len({(scope / name).read_bytes() for name in
+                    ("hung-before.txt", "hung-after.txt", "hung-exit-checkpoint.txt")}) != 1):
+            raise ValueError("hung shutdown was not observed fail-closed with unchanged canonical checkpoint")
         for name in ("artifacts.json", "java-version.log", "binary-sha256.txt"):
             if not (scope / name).stat().st_size:
                 raise ValueError("missing runtime input evidence")
+        return {"orphaned-process", "hung-shutdown"}
     else:
         log = (output / "signed-runtime.log").read_text()
         for marker in ("HOSTED_LIVE_GATEWAY_INITIAL_PASS", "HOSTED_LIVE_GATEWAY_HANDOFF_PASS",
-                       "P0_DAEMON_ONLY_CRASH_JVM_ALIVE", "P0_DAEMON_ONLY_CRASH_OLD_JVM_EXIT_OBSERVED",
-                       "HOSTED_LIVE_GATEWAY_RECOVERY_PASS"):
+                       "P0_OLD_JVM_ALIVE_AFTER_FAULT", "P0_OLD_JVM_EXIT_OBSERVED",
+                       "P0_OLD_HOST_RECONNECT_FENCED", "HOSTED_LIVE_GATEWAY_RECOVERY_PASS"):
             if log.splitlines().count(marker) != 1:
                 raise ValueError("missing exact signed runtime marker: " + marker)
         if len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", log, re.MULTILINE)) != 1:
             raise ValueError("signed runtime test invocation incomplete")
         scope = output / "signed"
+        mode = suite.removeprefix("signed-runtime-")
+        if mode not in SIGNED_FAULTS or (scope / "fault-mode.txt").read_text() != mode:
+            raise ValueError("wrong fault scenario")
+        controller = json.loads((scope / "controller-fault.json").read_text())
+        if (controller["fault"] != mode
+            or controller["old_controller_exited"] is not (mode == "daemon-crash")
+            or controller["old_controller_stopped"] is not (mode in {"daemon-suspension", "suspend-resume"})
+            or controller["both_other_voters_stopped"] is not (mode in {"quorum-loss", "stale-permit-replay"})):
+            raise ValueError("fault process states do not match requested scenario")
         death = verify_exit(scope / "old-jvm")
         new = json.loads((scope / "successor-jvm.json").read_text())
         old_epoch = json.loads((scope / "old-epoch.json").read_text())
@@ -251,7 +291,7 @@ def verify_runtime_scope(output: Path, suite: str) -> None:
             raise ValueError("missing signed quorum certificate")
         alive = json.loads((scope / "fault-jvm-alive.json").read_text())
         fault = json.loads((scope / "fault-start.json").read_text())["observed_monotonic_ns"]
-        if (any(alive[k] != death[k] for k in ("pid", "start_ticks", "boot_id", "pid_namespace"))
+        if (any(alive[k] != death[k] for k in ("pid", "start_ticks", "machine_id_sha256", "boot_id", "pid_namespace"))
             or not fault <= alive["observed_monotonic_ns"] < death["observed_monotonic_ns"]):
             raise ValueError("old JVM not proven alive after daemon-only fault")
         if not (scope / "old-permit.txt").stat().st_size:
@@ -259,18 +299,54 @@ def verify_runtime_scope(output: Path, suite: str) -> None:
         fabric_log = (scope / "old-fabric.log").read_text()
         if not any(marker in fabric_log for marker in ("SwarmCraft authority permit lost:", "SwarmCraft controller ownership lost:")):
             raise ValueError("missing independent Fabric fail-closed observation")
+        if mode in {"quorum-loss", "stale-permit-replay"}:
+            denied = json.loads((scope / "isolated-route.json").read_text())
+            if denied["route_verified"] is not False or denied["server_ready"] is not False:
+                raise ValueError("quorum-loss route remained ready")
+            if "SwarmCraft authority permit lost:" not in fabric_log:
+                raise ValueError("missing actual permit-expiry evidence with old controller alive")
+        if mode == "stale-permit-replay":
+            replay = json.loads((scope / "replay.json").read_text())
+            expected = digest(scope / "old-permit.txt")
+            if (replay["count"] != len(replay["samples"]) or
+                sum(fault <= r["monotonic_ns"] < death["observed_monotonic_ns"]
+                    for r in replay["samples"]) < 2 or
+                any(r["sha256"] != expected for r in replay["samples"])):
+                raise ValueError("missing repeated exact stale permit exposure")
+        if mode == "suspend-resume":
+            suspended = json.loads((scope / "suspended-jvm.json").read_text())
+            denied = json.loads((scope / "suspended-route.json").read_text())
+            if (any(suspended[k] != death[k] for k in ("pid", "start_ticks", "machine_id_sha256", "boot_id", "pid_namespace"))
+                or suspended["state"] not in ("T", "t")
+                or not fault + 10_000_000_000 <= suspended["observed_monotonic_ns"] < death["observed_monotonic_ns"]
+                or denied["route_verified"] is not False or denied["server_ready"] is not False):
+                raise ValueError("missing real suspended-JVM denial before resume")
+        if json.loads((scope / "reconnected-epoch.json").read_text()) != new_epoch:
+            raise ValueError("old host did not converge to exact signed successor epoch")
+        if "only the current authority may request a safe world stop" not in (scope / "old-operation-denial.txt").read_text():
+            raise ValueError("old canonical operation was not specifically denied")
+        route = json.loads((scope / "successor-route.json").read_text())
+        if (not all(route[k] is True for k in ("route_verified", "server_ready", "quorum_verified", "hosting_consent_verified"))
+            or route["epoch"] != new_epoch["epoch_number"] or route["fencing_token"] != new_epoch["fencing_token"]):
+            raise ValueError("missing exact successor route evidence")
+        if len({(scope / name).read_bytes() for name in ("final-sleep.json", "replica-sleep.json", "voter-sleep.json")}) != 1:
+            raise ValueError("replicas did not converge to exact final signed sleep")
         checkpoints = json.loads((scope / "checkpoints.json").read_text())
         if not all(checkpoints.get(k) for k in ("predecessor_converged", "successor_at_route", "old_peer", "successor_peer")):
             raise ValueError("missing checkpoint identities")
-        # New /proc start ticks are boot-relative. This is an observation
-        # bound, not an exact proof of start/exit simultaneity.
+        # Same boot only: process birth is rounded down to one clock tick;
+        # pidfd observation is an upper bound on actual old process exit.
+        # Refuse an ambiguous overlap instead of subtracting unlike clocks.
         started_ns = new["start_ticks"] * 1_000_000_000 // new["clock_ticks_per_second"]
+        if new["machine_id_sha256"] != death["machine_id_sha256"] or new["boot_id"] != death["boot_id"] or new["pid_namespace"] != death["pid_namespace"] or started_ns < death["observed_boottime_ns"]:
+            raise ValueError("successor birth not proven after observed old JVM exit")
         print(json.dumps({"fault_to_old_exit_ms": (death["observed_monotonic_ns"] - fault) / 1e6,
                           "fault_to_successor_route_observed_ms": (new["observed_monotonic_ns"] - fault) / 1e6,
-                          "successor_start_before_observed_old_exit": started_ns < death["observed_monotonic_ns"],
+                          "successor_start_before_observed_old_exit": False,
                           "timing_scope": "observed pidfd exit and sampled successor readiness; not exact fencing time"}))
+        return {mode, "successor-failover", "old-host-reconnect"}
 
-def verify_suite(root: Path, suite: str, sha: str, run_id: str, attempt: str) -> None:
+def verify_suite(root: Path, suite: str, sha: str, run_id: str, attempt: str) -> set[str]:
     folder = root / ("p0-" + suite)
     report = json.loads((folder / "report.json").read_text())
     expected = [name for name, _ in SUITES[suite]]
@@ -279,6 +355,8 @@ def verify_suite(root: Path, suite: str, sha: str, run_id: str, attempt: str) ->
         report.get("run_attempt") != attempt or report.get("verdict") != "PASS" or
         [row["name"] for row in report["commands"]] != expected):
         raise ValueError(f"{suite}: missing, wrong-run, or incomplete report")
+    if report.get("file_sha256") != file_manifest(folder):
+        raise ValueError(f"{suite}: missing or tampered evidence file inventory")
     for row in report["commands"]:
         if (row["exit"] != 0 or row["capacity_skip"] is not False or
             row["log"] != row["name"] + ".log" or digest(folder / row["log"]) != row["sha256"]):
@@ -298,20 +376,29 @@ def verify_suite(root: Path, suite: str, sha: str, run_id: str, attempt: str) ->
             if (row["revision"] != sha or row["verdict"] != "PASS" or row["log"] != name + ".log"
                 or verdict(name, row["exit_code"], (folder / "recovery" / row["log"]).read_text()) != "PASS"):
                 raise ValueError(f"recovery scenario {name} evidence invalid")
-    if suite in {"runtime", "signed-runtime"}:
-        verify_runtime_scope(folder, suite)
+    if suite == "runtime" or signed_suite(suite):
+        qualified = verify_runtime_scope(folder, suite)
+        if report.get("runtime_scenarios") != {name: "PASS" if name in qualified else "NOT_RUN" for name in RUNTIME_SCENARIOS}:
+            raise ValueError("runtime scenario receipt disagrees with evidence")
+        return qualified
+    return set()
 
 def aggregate(root: Path, sha: str, run_id: str, attempt: str) -> int:
     source_check(sha)
     errors = []
+    qualified = set()
     for suite in SUITES:
         try:
-            verify_suite(root, suite, sha, run_id, attempt)
+            qualified.update(verify_suite(root, suite, sha, run_id, attempt))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             errors.append(f"{suite}: {exc}")
-    # Do not allow partial runtime coverage to masquerade as a P0 pass.
-    errors.append("mandatory nine-scenario real Minecraft matrix is not implemented/qualified")
+    missing = set(RUNTIME_SCENARIOS) - qualified
+    if missing:
+        errors.append("missing real Minecraft scenarios: " + ", ".join(sorted(missing)))
     print(json.dumps({"revision": sha, "run_id": run_id, "run_attempt": attempt,
+                      "scope": "hosted Linux processes, not physical-device/native/release certification",
+                      "runtime_scenarios": {name: "PASS" if name in qualified else "NOT_QUALIFIED"
+                                            for name in RUNTIME_SCENARIOS},
                       "verdict": "NOT_QUALIFIED" if errors else "PASS", "errors": errors}, indent=2))
     return int(bool(errors))
 

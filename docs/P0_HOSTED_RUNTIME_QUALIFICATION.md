@@ -30,24 +30,29 @@ client policy checks.
 
 ## Actual runtime scope and limits
 
-Two independent runners exercise existing actual Minecraft acceptance
+Independent standard hosted runners exercise actual Minecraft acceptance
 entry points with the exact candidate bridge:
 
-- Single-peer normal launch and orphan/controller-loss safe relaunch
-  (`scripts/agent6-real-runtime-acceptance.sh`). In hosted mode the Linux
-  observer validates PID, boot ID, namespace and start ticks against the
-  durable ownership record, holds a pidfd before injecting the fault, and
-  records actual exit before cleanup. It does not equate a missing permit
-  or closed socket with process death.
-- Three-peer signed gateway handoff/recovery
-  (`manual_transfer_process_gate::hosted_live::real_minecraft_gateway_handoff_and_recovery`).
-  Hosted evidence mode kills the authority daemon only, not its JVM or
-  process group, checks the exact JVM remains live, then observes its
-  independent exit and captures successor process identity, epochs, last
-  permit sample, recovery certificate and Fabric logs. The ordinary
-  historical group-kill variant remains distinct. The test uses real
-  status and optional actual Java reconnect protocol checks, not an
-  authenticated Microsoft player session.
+- Single-peer normal daemon-owned launch, explicit consent, signed wake,
+  controller-only crash with a frozen orphan, and safe relaunch
+  (`scripts/agent6-real-runtime-acceptance.sh`). The Linux observer verifies
+  PID, machine identity hash, boot ID, namespace and start ticks against the
+  durable ownership record, holds a pidfd before the fault, and captures
+  exit and the original Fabric log inode before teardown. A separate hung
+  save barrier retains the exact suspended JVM, denies readiness, preserves
+  the pending checkpoint marker and signed head, then observes exit after
+  resume without inventing a successful checkpoint.
+- Five independent three-peer real signed gateway recovery variants
+  (`manual_transfer_process_gate::hosted_live::real_minecraft_gateway_handoff_and_recovery`):
+  daemon-only crash, loss of both other voters, daemon suspension, repeated
+  exact stale permit replay with both voters suspended, and simultaneous
+  controller/JVM suspension followed by JVM resume. These start from an
+  actual signed handoff with a fresh Minecraft status exchange and Java
+  reconnect probe. They require independent old JVM exit before successor
+  birth, actual signed successor route and certificate, old-host
+  reconnection with exact epoch and denied old stop operation, and all
+  three exact final signed sleep records. The original historical
+  group-kill variant remains distinct.
 
 Official runtime acquisition uses the existing production installer and
 the authorized disposable test EULA acceptance path. Before any server
@@ -55,21 +60,42 @@ launch, require the exact Minecraft 26.1.2, Fabric loader 0.19.3,
 installer 1.1.2 and Fabric API 0.155.2+26.1.2 artifact hashes and source
 URLs, and the exact built candidate bridge. Pins are recorded from
 retained verified official downloads; mismatches block launch. The
-installer's upstream metadata selection may advance, in which case the
-test must stop rather than silently accepting different bytes. No
+production resolver now selects the shipped API and installer versions for
+the supported runtime line instead of floating to a new compatible-looking
+API. An absent exact API or changed artifact bytes fails closed. Existing
+managed locks retain their original verified bytes; no automatic repair. No
 Minecraft or third-party binaries are committed or uploaded. Java 25
 and Gradle 9.5.1 are used; record actual Java version. No admission
 threshold, runtime process guard, or signed authority policy is changed.
 
-Neither narrow runtime test is the full nine-case mission. In particular
-daemon/controller-loss may fence independently of permit expiry; do not
-claim the latter from an exit alone. Separate quorum isolation, daemon
-suspension, stale permit replay, real hung shutdown, old-host reconnect,
-suspend/resume and canonical-operation fencing remain outstanding, as do
-complete relative fencing/activation timing and negative controls.
-The aggregate deliberately refuses P0 qualification until an actual
-nine-case evidence verifier is implemented and all required cases pass.
-Failed/skipped/cancelled/incomplete jobs and missing or wrong-run evidence
-never establish qualification. Actual physical-machine sleep, independent
-network/devices, authenticated gameplay, native Windows/macOS and release
-certification remain distinct field gates.
+The nine hosted scenarios require all exact per-fault receipts, including
+independently verified original process exit, mode-specific negative
+observations, signed successor proof and old-host denial. The aggregate
+checks every run/attempt/source-bound artifact file hash, exact recovery
+case and scenario coverage. A missing, failed, skipped or cancelled suite
+blocks hosted qualification.
+
+These are disposable same-account Linux process tests, not independent
+physical hosts or physical suspend/resume. The account-wide JVM reservation
+intentionally remains in force, so the tests do not establish distributed
+physical exclusion in the absence of that reservation. Repeated stale
+permit injection is confined to a temporary test world. Daemon/controller
+loss can fence independently of permit expiry; loss-of-voter and replay
+variants additionally require the real Fabric permit-loss marker.
+Actual physical-machine sleep, independent networks/devices, authenticated
+gameplay, native Windows/macOS and release certification remain distinct
+field gates. No hosted PASS authorizes merge or release.
+
+## First hosted run (0166e1c)
+
+Run [46643249415](https://github.com/MousaXD/swarmcraft/actions/runs/46643249415)
+completed with seven successful execution jobs (storage, network,
+player/control, CLI integration, metadata/security, Fabric, strict
+recovery); all eleven strict recovery cases passed. CLI unit/binary tests
+passed, but strict Clippy failed on constant-size chunk iterators under
+the runner's floating Rust 1.100. Both real-runtime jobs rejected the
+new upstream Fabric API 0.155.3 before JVM launch. The aggregate correctly
+failed. These are exact prior-source receipts, not current-source results.
+The next candidate fixes artifact selection, pins the effective Rust
+toolchain, modernizes chunk iteration without altering address semantics,
+and extends actual-runtime coverage to all nine requested hosted scenarios.

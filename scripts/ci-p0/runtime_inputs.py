@@ -22,6 +22,12 @@ def digest(p):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 def verify(lock, bridge):
+    gradle = Path(__file__).resolve().parents[2] / "minecraft/fabric/gradle.properties"
+    props = dict(line.split("=", 1) for line in gradle.read_text().splitlines()
+                 if "=" in line and not line.startswith("#"))
+    if (props["minecraft_version"], props["loader_version"], props["fabric_api_version"]) != (
+        PINS["minecraft_server"][0], PINS["fabric_loader"][0], PINS["fabric_api"][0]):
+        raise ValueError("runtime pins differ from shipped bridge dependency graph")
     data = json.loads(Path(lock).read_text())
     for key, expected in {"minecraft_version": "26.1.2", "fabric_loader_version": "0.19.3",
                           "fabric_installer_version": "1.1.2", "fabric_api_version": "0.155.2+26.1.2",

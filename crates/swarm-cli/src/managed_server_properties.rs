@@ -199,7 +199,7 @@ mod linux_listener {
             return Ok(Ipv4Addr::from(u32::from_str_radix(value, 16)?.to_ne_bytes()).into());
         }
         let mut bytes = [0u8; 16];
-        for (index, part) in bytes.chunks_exact_mut(4).enumerate() {
+        for (index, part) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             part.copy_from_slice(&u32::from_str_radix(&value[index * 8..index * 8 + 8], 16)?.to_ne_bytes());
         }
         Ok(Ipv6Addr::from(bytes).into())
@@ -286,8 +286,10 @@ mod linux_listener {
             let mapped = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
             let encoded_v6 = mapped
                 .octets()
-                .chunks_exact(4)
-                .map(|part| format!("{:08X}", u32::from_ne_bytes(part.try_into().unwrap())))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|part| format!("{:08X}", u32::from_ne_bytes(*part)))
                 .collect::<String>();
             assert_eq!(parse_address(&encoded_v6, true).unwrap(), IpAddr::V6(mapped));
             assert!(parse_address("bad", true).is_err());

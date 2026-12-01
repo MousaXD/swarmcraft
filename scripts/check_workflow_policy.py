@@ -161,6 +161,11 @@ def check_local_first(path: Path, text: str) -> None:
                 fail(f"{path.name}: {name} must retain bounded failure evidence")
         if "suite: [storage, cli, player-control, cli-integration, network, metadata-security]" not in blocks["rust"]:
             fail(f"{path.name}: Rust coverage inventory changed")
+        if "fault: [daemon-crash, quorum-loss, daemon-suspension, stale-permit-replay, suspend-resume]" not in blocks["signed-runtime"]:
+            fail(f"{path.name}: actual runtime fault inventory changed")
+        for name in ("rust", "recovery", "runtime", "signed-runtime"):
+            if not has_command_line(blocks[name], "rustup toolchain install 1.97.1 --profile minimal --component clippy --component rustfmt"):
+                fail(f"{path.name}: {name} must use the exact qualification Rust toolchain")
         if "needs: [rust, recovery, fabric, runtime, signed-runtime]" not in blocks["evidence"]:
             fail(f"{path.name}: aggregate must depend on every qualification job")
         for name in ("RUST", "RECOVERY", "FABRIC", "RUNTIME", "SIGNED_RUNTIME"):

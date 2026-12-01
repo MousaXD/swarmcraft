@@ -561,6 +561,31 @@ mod hosted_live {
         LiveDaemon(command.spawn().unwrap(), log_path, true)
     }
 
+    // These signals address only subprocesses spawned for this test. They
+    // never target the workstation, network interface, or an unrelated JVM.
+    fn daemon_signal(daemon: &LiveDaemon, signal: &str) {
+        assert!(Command::new("kill").arg(signal).arg(daemon.0.id().to_string()).status().unwrap().success());
+    }
+
+    fn daemon_stopped(daemon: &LiveDaemon) -> bool {
+        fs::read_to_string(format!("/proc/{}/stat", daemon.0.id())).is_ok_and(|stat| {
+            stat.rsplit_once(')')
+                .and_then(|(_, tail)| tail.split_whitespace().next())
+                .is_some_and(|state| state == "T" || state == "t")
+        })
+    }
+
+    struct ObservedChild(Child);
+
+    impl Drop for ObservedChild {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
     fn runtime(peer: &PeerFixture, args: &[&str]) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_swarmcraft-runtime"))
             .arg("--data-dir")
@@ -780,9 +805,9 @@ mod hosted_live {
         let ports = sockets.iter().map(|socket| socket.local_addr().unwrap().port()).collect::<Vec<_>>();
         let addresses = peers.iter().zip(&ports).map(|(peer, port)| daemon_address(peer, *port)).collect::<Vec<_>>();
         drop(sockets);
-        let _alice = spawn(&alice, ports[0], &[]);
+        let alice_daemon = spawn(&alice, ports[0], &[]);
         let mut bob_daemon = spawn(&bob, ports[1], &addresses[..1]);
-        let _carol = spawn(&carol, ports[2], &addresses[..2]);
+        let carol_daemon = spawn(&carol, ports[2], &addresses[..2]);
         eventually("player gateway selection", &peers, || {
             run_cli(&carol, &["world", "game-route-select", &world_id]).status.success()
         });
@@ -823,6 +848,9 @@ mod hosted_live {
             })
         });
         let p0_evidence = std::env::var_os("SWARMCRAFT_P0_SIGNED_EVIDENCE").map(std::path::PathBuf::from);
+        let fault = std::env::var("SWARMCRAFT_P0_SIGNED_FAULT").unwrap_or_else(|_| "daemon-crash".into());
+        assert!(["daemon-crash", "quorum-loss", "daemon-suspension", "stale-permit-replay", "suspend-resume"]
+            .contains(&fault.as_str()));
         let mut observer = None;
         if let Some(root) = &p0_evidence {
             // Kill only the old authority daemon, not its process group or JVM.
@@ -834,10 +862,11 @@ mod hosted_live {
                 .arg("observe")
                 .arg(record)
                 .arg(root.join("old-jvm"))
-                .args(["--timeout", "90"])
+                .args(["--timeout", "90", "--fabric-log"])
+                .arg(bob.paths.root.join("runtime").join(world.to_hex()).join("logs/latest.log"))
                 .spawn()
                 .unwrap();
-            observer = Some(child);
+            observer = Some(ObservedChild(child));
             let identity = root.join("old-jvm/identity.json");
             eventually("independent observer holds exact JVM", &peers, || identity.is_file());
             let old_epoch = bob.storage.load_epoch_record(world).unwrap();
@@ -851,8 +880,30 @@ mod hosted_live {
                 .status()
                 .unwrap()
                 .success());
-            bob_daemon.0.kill().unwrap();
-            bob_daemon.0.wait().unwrap();
+            let isolated_voters = matches!(fault.as_str(), "quorum-loss" | "stale-permit-replay");
+            if isolated_voters {
+                daemon_signal(&alice_daemon, "-STOP");
+                daemon_signal(&carol_daemon, "-STOP");
+                eventually("both disposable voters are suspended", &peers, || {
+                    daemon_stopped(&alice_daemon) && daemon_stopped(&carol_daemon)
+                });
+            } else if fault == "daemon-crash" {
+                bob_daemon.0.kill().unwrap();
+                bob_daemon.0.wait().unwrap();
+            } else {
+                if fault == "suspend-resume" {
+                    assert!(Command::new("python3")
+                        .arg(&observer_script)
+                        .arg("signal")
+                        .arg(&identity)
+                        .arg("STOP")
+                        .status()
+                        .unwrap()
+                        .success());
+                }
+                daemon_signal(&bob_daemon, "-STOP");
+                eventually("old controller is suspended", &peers, || daemon_stopped(&bob_daemon));
+            }
             assert!(
                 Command::new("python3")
                     .arg(&observer_script)
@@ -863,9 +914,87 @@ mod hosted_live {
                     .status()
                     .unwrap()
                     .success(),
-                "daemon-only fault did not leave the exact JVM alive"
+                "fault did not leave the exact JVM alive"
             );
-            println!("\nP0_DAEMON_ONLY_CRASH_JVM_ALIVE");
+            fs::write(root.join("fault-mode.txt"), &fault).unwrap();
+            fs::write(
+                root.join("controller-fault.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "fault": fault,
+                    "old_controller_exited": bob_daemon.0.try_wait().unwrap().is_some(),
+                    "old_controller_stopped": daemon_stopped(&bob_daemon),
+                    "both_other_voters_stopped": daemon_stopped(&alice_daemon) && daemon_stopped(&carol_daemon),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            println!("\nP0_OLD_JVM_ALIVE_AFTER_FAULT");
+            if fault == "suspend-resume" {
+                thread::sleep(Duration::from_secs(12));
+                let result = run_cli(&carol, &["world", "game-route-status", &world_id, "--json"]);
+                let denied: GameRouteStatusV1 = serde_json::from_slice(&result.stdout).unwrap();
+                assert!(!denied.route_verified && !denied.server_ready);
+                assert!(Command::new("python3")
+                    .arg(&observer_script)
+                    .arg("check")
+                    .arg(&identity)
+                    .arg("--output")
+                    .arg(root.join("suspended-jvm.json"))
+                    .status()
+                    .unwrap()
+                    .success());
+                fs::write(root.join("suspended-route.json"), serde_json::to_vec_pretty(&denied).unwrap()).unwrap();
+                assert!(Command::new("python3")
+                    .arg(&observer_script)
+                    .arg("signal")
+                    .arg(&identity)
+                    .arg("CONT")
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            let mut replay = if fault == "stale-permit-replay" {
+                Some(ObservedChild(
+                    Command::new("python3")
+                        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/ci-p0/replay_permit.py"))
+                        .arg(swarm_cli::authority_permit::permit_path(&bob.paths, world))
+                        .arg(root.join("old-permit.txt"))
+                        .arg(root.join("old-jvm"))
+                        .arg(root.join("replay.json"))
+                        .spawn()
+                        .unwrap(),
+                ))
+            } else {
+                None
+            };
+            assert!(observer.as_mut().unwrap().0.wait().unwrap().success(), "old JVM did not exit independently");
+            if let Some(replay) = replay.as_mut() {
+                assert!(replay.0.wait().unwrap().success(), "stale permit injection did not run");
+            }
+            if isolated_voters {
+                assert!(bob_daemon.0.try_wait().unwrap().is_none(), "controller must remain alive during quorum loss");
+                let denied: GameRouteStatusV1 =
+                    serde_json::from_slice(&run_cli(&bob, &["world", "game-route-status", &world_id, "--json"]).stdout)
+                        .unwrap();
+                assert!(!denied.route_verified && !denied.server_ready);
+                let epoch = bob.storage.load_epoch_record(world).unwrap();
+                assert_eq!(epoch, old_epoch);
+                assert_eq!(bob.storage.latest_snapshot(world).unwrap().unwrap().manifest_hash().unwrap(), accepted);
+                assert!(bob.storage.load_sleep_record(world).is_err());
+                fs::write(root.join("isolated-route.json"), serde_json::to_vec_pretty(&denied).unwrap()).unwrap();
+            }
+            // Only after independently observed Java death may the test
+            // stop a still-running/suspended old controller. Same-account
+            // reservations remain active until their actual owner exits.
+            if fault != "daemon-crash" {
+                bob_daemon.0.kill().unwrap();
+                bob_daemon.0.wait().unwrap();
+            }
+            bob_daemon.2 = false;
+            if isolated_voters {
+                daemon_signal(&alice_daemon, "-CONT");
+                daemon_signal(&carol_daemon, "-CONT");
+            }
         } else {
             // Historical host-crash variant deliberately kills the entire
             // disposable process group. It is NOT product termination evidence.
@@ -892,9 +1021,20 @@ mod hosted_live {
                 .status()
                 .unwrap()
                 .success());
-            assert!(observer.take().unwrap().wait().unwrap().success(), "old JVM did not exit independently");
+            assert!(observer.take().unwrap().0.try_wait().unwrap().is_some(), "old JVM observer not completed");
             bob_daemon.2 = false;
             let certificate = alice.storage.load_recovery_certificate(world).unwrap();
+            let route = run_cli_ok(&carol, &["world", "game-route-status", &world_id, "--json"]);
+            let route_value: GameRouteStatusV1 = serde_json::from_str(&route).unwrap();
+            assert!(
+                route_value.route_verified
+                    && route_value.server_ready
+                    && route_value.quorum_verified
+                    && route_value.hosting_consent_verified
+                    && route_value.epoch == Some(3)
+            );
+            assert_eq!(route_value.authority_peer_id.as_deref(), Some(alice.identity.peer_id().to_string().as_str()));
+            fs::write(root.join("successor-route.json"), route).unwrap();
             fs::write(root.join("successor-epoch.json"), serde_json::to_vec_pretty(&epoch).unwrap()).unwrap();
             fs::write(root.join("recovery-certificate.json"), serde_json::to_vec_pretty(&certificate).unwrap())
                 .unwrap();
@@ -910,10 +1050,35 @@ mod hosted_live {
                 .unwrap(),
             )
             .unwrap();
-            let log = bob.paths.root.join("runtime").join(world.to_hex()).join("logs/latest.log");
-            fs::copy(log, root.join("old-fabric.log")).unwrap();
-            println!("\nP0_DAEMON_ONLY_CRASH_OLD_JVM_EXIT_OBSERVED");
+            fs::copy(root.join("old-jvm/fabric.log"), root.join("old-fabric.log")).unwrap();
+            println!("\nP0_OLD_JVM_EXIT_OBSERVED");
         }
+        let _reconnected_old = if let Some(root) = &p0_evidence {
+            let returned = spawn(&bob, ports[1], &[addresses[0].clone(), addresses[2].clone()]);
+            eventually("old host reconnects to exact recovered signed epoch", &peers, || {
+                bob.storage.load_epoch_record(world).is_ok_and(|value| value == epoch)
+                    && !swarm_cli::authority_permit::permit_path(&bob.paths, world).exists()
+                    && !load_migration_status(&bob.paths, world).is_ok_and(|status| status.runtime_ready)
+            });
+            swarm_cli::live_authority::verify_playable_epoch(&bob.storage, &epoch).unwrap();
+            let route = verified_route(&carol, world, &alice, 3, &peers);
+            assert_eq!(route, endpoint);
+            minecraft_status(&route);
+            let denied = run_cli(&bob, &["world", "stop", &world_id]);
+            assert!(!denied.status.success(), "superseded local peer must not stop successor");
+            assert!(String::from_utf8_lossy(&denied.stderr)
+                .contains("only the current authority may request a safe world stop"));
+            fs::write(
+                root.join("reconnected-epoch.json"),
+                serde_json::to_vec_pretty(&bob.storage.load_epoch_record(world).unwrap()).unwrap(),
+            )
+            .unwrap();
+            fs::write(root.join("old-operation-denial.txt"), denied.stderr).unwrap();
+            println!("\nP0_OLD_HOST_RECONNECT_FENCED");
+            Some(returned)
+        } else {
+            None
+        };
         run_cli_ok(&alice, &["world", "stop", &world_id]);
         eventually("real recovered JVM safe checkpoint", &peers, || alice.storage.load_sleep_record(world).is_ok());
         let saved = alice.storage.load_sleep_record(world).unwrap();
@@ -924,8 +1089,30 @@ mod hosted_live {
                 })
         });
         let report = swarm_cli::host_readiness::load_host_readiness_report(&alice.paths, world).unwrap();
-        assert!(!report.safe_to_shutdown, "offline voter has not acknowledged the sleep boundary");
+        if p0_evidence.is_none() {
+            assert!(!report.safe_to_shutdown, "offline voter has not acknowledged the sleep boundary");
+        } else {
+            eventually("returned peer receives exact signed sleep and checkpoint", &peers, || {
+                bob.storage.load_sleep_record(world).is_ok_and(|record| record == saved)
+                    && bob.storage.latest_snapshot(world).is_ok_and(|head| {
+                        head.is_some_and(|head| head.manifest_hash().ok() == Some(saved.latest_snapshot_hash))
+                    })
+            });
+        }
         reconnect_probe(&carol, world, &endpoint, None);
+        if let Some(root) = &p0_evidence {
+            fs::write(root.join("final-sleep.json"), serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+            fs::write(
+                root.join("replica-sleep.json"),
+                serde_json::to_vec_pretty(&bob.storage.load_sleep_record(world).unwrap()).unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                root.join("voter-sleep.json"),
+                serde_json::to_vec_pretty(&carol.storage.load_sleep_record(world).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
         println!("\nHOSTED_LIVE_GATEWAY_RECOVERY_PASS");
     }
 

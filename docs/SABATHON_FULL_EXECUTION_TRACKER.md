@@ -872,3 +872,13 @@ See docs/P0_HOSTED_RUNTIME_QUALIFICATION.md. Actual nine-case Minecraft
 termination/failover acceptance remains incomplete; no new item is fully
 accepted on the basis of infrastructure or queued CI. Preserve the
 55/68 scoped local verification count and all native/field/release gates.
+
+### 1 December: first hosted result and actual runtime matrix expansion
+
+Hosted run 46643249415 on 0166e1c: strict eleven-case recovery passed;
+seven execution jobs passed, CLI unit/binary passed but lint failed,
+and both actual JVM gates refused changed upstream Fabric API before launch.
+The next candidate corrects deterministic artifact selection and effective
+Rust pinning, and implements all nine requested same-account runtime
+scenarios with independently checked receipts. Implementation is not
+qualification; keep tracker at 55/68 and retain all field/release blockers.

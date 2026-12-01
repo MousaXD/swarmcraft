@@ -520,3 +520,21 @@ Four scoped local code commits, not pushed:
   claimed by this source checkpoint. Existing 55/68 scoped tracker status
   and physical-device/native/player/release blockers remain unchanged.
   See docs/P0_HOSTED_RUNTIME_QUALIFICATION.md and PR #143 for run receipts.
+
+## 1 December: first hosted results and corrective runtime matrix
+
+- First exact-head hosted run 46643249415 on 0166e1c finished with
+  seven successful execution jobs and strict recovery 11/11. CLI unit and
+  binary tests passed; CLI strict lint failed under floating Rust 1.100.
+  Both real JVM jobs rejected upstream API 0.155.3 instead of shipped
+  0.155.2 before launch. Aggregate failed; retain all receipts.
+- Corrected shipped Fabric API/installer selection, IPv6 chunk iteration,
+  and exact effective Rust toolchain. Local focused API drift test and
+  strict CLI all-target/all-feature lint passed. Existing runtime locks,
+  signature, consent, memory, ownership and lease guards unchanged.
+- Actual hosted harness now schedules all nine scenarios across isolated
+  runners and checks process birth/exit, old operation denial and
+  signed convergence; all actual current-source outcomes remain pending
+  until execution. Same-account reservation preserved; no independent-host
+  claim. See docs/P0_HOSTED_RUNTIME_QUALIFICATION.md.
+- No new fully accepted tracker item, no merge/release or ownership mutation.

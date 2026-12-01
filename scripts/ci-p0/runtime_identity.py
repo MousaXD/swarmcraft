@@ -14,6 +14,7 @@ def identity(pid):
     # comm may contain spaces and parentheses; the last ')' terminates it.
     stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
     return {"pid": pid, "start_ticks": int(stat[19]), "state": stat[0],
+            "machine_id_sha256": hashlib.sha256(Path("/etc/machine-id").read_text().strip().encode()).hexdigest(),
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             "pid_namespace": (proc / "ns/pid").stat().st_ino,
             "exe": os.readlink(proc / "exe")}
@@ -27,7 +28,8 @@ def open_owned(record):
     try:
         actual = identity(pid)
         linux = rec["linux"]
-        if (actual["start_ticks"] != linux["java_start_ticks"] or
+        if (actual["machine_id_sha256"] != hashlib.sha256(linux["machine_id"].encode()).hexdigest() or
+            actual["start_ticks"] != linux["java_start_ticks"] or
             actual["boot_id"] != linux["boot_id"] or actual["pid_namespace"] != linux["pid_namespace"] or
             actual["state"] in ("Z", "X", "x") or Path(actual["exe"]).name != "java"):
             raise ValueError("record does not identify a live real JVM")
@@ -41,11 +43,17 @@ def write_json(path, data):
     temp.write_text(json.dumps(data, indent=2) + "\n")
     temp.replace(path)
 
-def observe(record, output, timeout):
+def observe(record, output, timeout, fabric_log=None):
     output.mkdir(parents=True, exist_ok=False)
     fd, actual = open_owned(record)
+    fabric = None
     try:
+        # Keep the old log inode open even if the supervisor resets the
+        # disposable runtime immediately after the old JVM exits.
+        if fabric_log is not None:
+            fabric = fabric_log.open("rb")
         actual["observed_monotonic_ns"] = time.monotonic_ns()
+        actual["observed_boottime_ns"] = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         actual["clock_ticks_per_second"] = os.sysconf("SC_CLK_TCK")
         with open("/proc/%d/exe" % actual["pid"], "rb") as executable:
             actual["exe_sha256"] = hashlib.file_digest(executable, "sha256").hexdigest()
@@ -56,13 +64,21 @@ def observe(record, output, timeout):
         if not events or not events[0][1] & select.POLLIN:
             raise TimeoutError("exact JVM did not exit before observer deadline")
         exited = time.monotonic_ns()
+        exited_boot = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        if fabric is not None:
+            fabric.seek(max(0, os.fstat(fabric.fileno()).st_size - 1024 * 1024))
+            (output / "fabric.log").write_bytes(fabric.read(1024 * 1024))
         write_json(output / "exit.json", {
             "pid": actual["pid"], "start_ticks": actual["start_ticks"], "boot_id": actual["boot_id"],
+            "machine_id_sha256": actual["machine_id_sha256"],
             "pid_namespace": actual["pid_namespace"], "observed_monotonic_ns": exited,
+            "observed_boottime_ns": exited_boot,
             "elapsed_ms": (exited - actual["observed_monotonic_ns"]) / 1e6,
             "pidfd_readable": True,
         })
     finally:
+        if fabric is not None:
+            fabric.close()
         os.close(fd)
 
 def signal_exact(path, name=None, output=None):
@@ -71,7 +87,7 @@ def signal_exact(path, name=None, output=None):
     fd = os.pidfd_open(pid)
     try:
         actual = identity(pid)
-        if any(expected[k] != actual[k] for k in ("start_ticks", "boot_id", "pid_namespace", "exe")):
+        if any(expected[k] != actual[k] for k in ("start_ticks", "machine_id_sha256", "boot_id", "pid_namespace", "exe")):
             raise ValueError("refusing signal to reused process identity")
         poll = select.poll()
         poll.register(fd, select.POLLIN)
@@ -92,6 +108,7 @@ if __name__ == "__main__":
     o.add_argument("record", type=Path)
     o.add_argument("output", type=Path)
     o.add_argument("--timeout", type=int, default=180)
+    o.add_argument("--fabric-log", type=Path)
     s = sub.add_parser("signal")
     s.add_argument("identity", type=Path)
     s.add_argument("name", choices=["STOP", "CONT"])
@@ -105,11 +122,12 @@ if __name__ == "__main__":
     stamp.add_argument("output", type=Path)
     a = p.parse_args()
     if a.command == "observe":
-        observe(a.record, a.output, a.timeout)
+        observe(a.record, a.output, a.timeout, a.fabric_log)
     elif a.command == "capture":
         fd, actual = open_owned(a.record)
         try:
             actual["observed_monotonic_ns"] = time.monotonic_ns()
+            actual["observed_boottime_ns"] = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
             actual["clock_ticks_per_second"] = os.sysconf("SC_CLK_TCK")
             write_json(a.output, actual)
         finally:

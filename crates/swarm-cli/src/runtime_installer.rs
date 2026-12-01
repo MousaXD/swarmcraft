@@ -29,6 +29,14 @@ use swarm_storage::Storage;
 const MINECRAFT_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const FABRIC_INSTALLERS: &str = "https://meta.fabricmc.net/v2/versions/installer";
 const FABRIC_API_METADATA: &str = "https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/maven-metadata.xml";
+// The managed shipped bridge embeds this exact Fabric API. Installing a
+// floating latest API beside it can silently change the runtime graph.
+// Keep this line synchronized with minecraft/fabric/gradle.properties.
+const SHIPPED_MINECRAFT: &str = "26.1.2";
+const SHIPPED_FABRIC_LOADER: &str = "0.19.3";
+const SHIPPED_FABRIC_INSTALLER: &str = "1.1.2";
+const SHIPPED_FABRIC_API: &str = "0.155.2+26.1.2";
+
 const SWARMCRAFT_RELEASE_API: &str = "https://api.github.com/repos/MousaXD/swarmcraft/releases/tags";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -574,7 +582,13 @@ impl<'a> RuntimeInstaller<'a> {
         }
 
         let (required_java_major, minecraft_server) = resolve_minecraft(&metadata.genesis.minecraft_version)?;
-        let fabric_installer_version = resolve_fabric_installer()?;
+        let fabric_installer_version = if metadata.genesis.minecraft_version == SHIPPED_MINECRAFT
+            && metadata.genesis.fabric_loader_version == SHIPPED_FABRIC_LOADER
+        {
+            SHIPPED_FABRIC_INSTALLER.to_owned()
+        } else {
+            resolve_fabric_installer()?
+        };
         let fabric_server = ResolvedArtifact {
             version: metadata.genesis.fabric_loader_version.clone(),
             source: ArtifactSource::Download(format!(
@@ -904,16 +918,27 @@ fn resolve_fabric_installer() -> Result<String> {
         .context("Fabric metadata contains no installer version")
 }
 
-fn resolve_fabric_api(minecraft: &str) -> Result<(String, ResolvedArtifact)> {
-    let xml = curl_text(FABRIC_API_METADATA, &["maven.fabricmc.net"])?;
-    let versions = xml_values(&xml, "version");
+fn select_fabric_api_version(minecraft: &str, versions: &[String]) -> Result<String> {
+    if minecraft == SHIPPED_MINECRAFT {
+        return versions
+            .iter()
+            .find(|version| version.as_str() == SHIPPED_FABRIC_API)
+            .cloned()
+            .context("the exact shipped Fabric API is no longer listed; refusing a floating replacement");
+    }
     let suffix = format!("+{minecraft}");
-    let version = versions
+    versions
         .iter()
         .rev()
         .find(|version| version.ends_with(&suffix))
         .cloned()
-        .with_context(|| format!("Fabric API has no published artifact matching Minecraft {minecraft}"))?;
+        .with_context(|| format!("Fabric API has no published artifact matching Minecraft {minecraft}"))
+}
+
+fn resolve_fabric_api(minecraft: &str) -> Result<(String, ResolvedArtifact)> {
+    let xml = curl_text(FABRIC_API_METADATA, &["maven.fabricmc.net"])?;
+    let versions = xml_values(&xml, "version");
+    let version = select_fabric_api_version(minecraft, &versions)?;
     let base =
         format!("https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/{version}/fabric-api-{version}.jar");
     let sha1 = curl_text(&format!("{base}.sha1"), &["maven.fabricmc.net"])?
@@ -1847,6 +1872,19 @@ mod tests {
     fn extracts_fabric_api_versions_without_xml_dependency() {
         let xml = "<metadata><versioning><versions><version>0.1+1.20.1</version><version>0.2+1.21.1</version></versions></versioning></metadata>";
         assert_eq!(xml_values(xml, "version"), vec!["0.1+1.20.1", "0.2+1.21.1"]);
+    }
+
+    #[test]
+    fn shipped_fabric_api_never_floats_to_newer_upstream_release() {
+        let versions = vec![
+            "0.155.2+26.1.2".to_owned(),
+            "0.155.3+26.1.2".to_owned(),
+            "0.1+1.21.1".to_owned(),
+            "0.2+1.21.1".to_owned(),
+        ];
+        assert_eq!(select_fabric_api_version("26.1.2", &versions).unwrap(), SHIPPED_FABRIC_API);
+        assert!(select_fabric_api_version("26.1.2", &versions[1..]).is_err());
+        assert_eq!(select_fabric_api_version("1.21.1", &versions).unwrap(), "0.2+1.21.1");
     }
 
     #[test]

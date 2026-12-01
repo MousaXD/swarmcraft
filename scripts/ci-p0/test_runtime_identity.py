@@ -22,6 +22,7 @@ class IdentityTests(unittest.TestCase):
                         signal_exact(path, "STOP")
                     record = {"version": 2, "java_pid": child.pid, "linux": {
                         "java_start_ticks": data["start_ticks"], "boot_id": data["boot_id"],
+                        "machine_id": Path("/etc/machine-id").read_text().strip(),
                         "pid_namespace": data["pid_namespace"]}}
                     path.write_text(json.dumps(record))
                     with self.assertRaises(ValueError):
