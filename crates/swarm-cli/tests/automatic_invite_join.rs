@@ -1451,15 +1451,14 @@ fn world_visibility_never_authorizes_outsider_replication() {
                         match response {
                             WireResponse::Pong { nonce } if nonce == ping_nonce => {
                                 started = true;
-                                for world in &worlds {
-                                    for request in [
-                                        WireRequest::WorldStatus { world_id: *world },
-                                        WireRequest::WorldDescriptor { world_id: *world },
-                                        WireRequest::HistoricalReplayProof { world_id: *world },
-                                        WireRequest::HostCapability { world_id: *world },
+                                for (visibility, world) in ["public", "unlisted", "private"].into_iter().zip(&worlds) {
+                                    for (operation, request) in [
+                                        ("status", WireRequest::WorldStatus { world_id: *world }),
+                                        ("descriptor", WireRequest::WorldDescriptor { world_id: *world }),
+                                        ("replay", WireRequest::HistoricalReplayProof { world_id: *world }),
+                                        ("capability", WireRequest::HostCapability { world_id: *world }),
                                     ] {
-                                        let historical = matches!(&request, WireRequest::HistoricalReplayProof { .. });
-                                        pending.push((probe.send_request(&transport_peer, request).unwrap(), historical));
+                                        pending.push((probe.send_request(&transport_peer, request).unwrap(), visibility, *world, operation));
                                     }
                                 }
                             }
@@ -1469,22 +1468,53 @@ fn world_visibility_never_authorizes_outsider_replication() {
                         }
                     }
                     NetworkEvent::Response { transport_peer, request_id, response }
-                        if probe.application_peer(&transport_peer) == Some(owner.identity.peer_id())
-                            && pending.iter().any(|(id, _)| *id == request_id) =>
+                        if pending.iter().any(|(id, ..)| *id == request_id) =>
                     {
-                        let historical = pending.iter().find(|(id, _)| *id == request_id).unwrap().1;
-                        if historical {
+                        let (_, visibility, world, operation) =
+                            *pending.iter().find(|(id, ..)| *id == request_id).unwrap();
+                        assert_eq!(
+                            probe.application_peer(&transport_peer),
+                            Some(owner.identity.peer_id()),
+                            "outsider {visibility}/{world}/{operation}: response lacks current owner authentication"
+                        );
+                        if operation == "replay" {
                             // The asynchronous replay RPC deliberately returns an opaque empty proof.
                             assert!(matches!(&response, WireResponse::HistoricalReplayProof(None)),
-                                "unexpected outsider replay response: {response:?}");
+                                "unexpected outsider {visibility}/{world}/{operation} response: {response:?}");
                         } else {
                             assert!(matches!(&response, WireResponse::Error { code, message }
                                 if code == "WORLD_ACCESS_DENIED" && message == "World access unavailable"),
-                                "unexpected outsider response: {response:?}");
+                                "unexpected outsider {visibility}/{world}/{operation} response: {response:?}");
                         }
-                        pending.retain(|(id, _)| id != &request_id);
+                        pending.retain(|(id, ..)| id != &request_id);
                         denied += 1;
                         if pending.is_empty() { break; }
+                    }
+                    NetworkEvent::OutboundFailure { transport_peer, request_id, error }
+                        if pending.iter().any(|(id, ..)| *id == request_id) =>
+                    {
+                        let (_, visibility, world, operation) =
+                            *pending.iter().find(|(id, ..)| *id == request_id).unwrap();
+                        panic!(
+                            "outsider {visibility}/{world}/{operation} request {request_id:?} to {transport_peer} failed before an explicit denial: {error}; denied={denied}/12"
+                        );
+                    }
+                    NetworkEvent::OutboundFailure { transport_peer, request_id, error }
+                        if ping_request == Some(request_id) =>
+                    {
+                        eprintln!("outsider mutual-authentication ping {request_id:?} to {transport_peer} failed: {error}");
+                        ping_request = None;
+                        if probe.application_peer(&transport_peer) != Some(owner.identity.peer_id()) {
+                            authenticated = None;
+                        }
+                    }
+                    NetworkEvent::Disconnected { transport_peer } if authenticated == Some(transport_peer) => {
+                        // A closed transport is not an authorization denial. Do
+                        // not turn missing world responses into successful tests.
+                        assert!(!started || pending.is_empty(),
+                            "outsider owner disconnected with unanswered requests: {pending:?}; denied={denied}/12");
+                        authenticated = None;
+                        ping_request = None;
                     }
                     NetworkEvent::InboundRequest { request, channel, .. } => {
                         assert!(!matches!(
@@ -1505,7 +1535,9 @@ fn world_visibility_never_authorizes_outsider_replication() {
             }
         })
         .await
-        .expect("all public, unlisted, and private member-only requests must be denied");
+        .unwrap_or_else(|error| panic!(
+            "all public, unlisted, and private member-only requests must be denied: {error}; denied={denied}/12; pending={pending:?}; authenticated={authenticated:?}; ping_attempts={ping_attempts}; ping_request={ping_request:?}"
+        ));
         assert_eq!(denied, 12);
     });
 }
