@@ -82,3 +82,42 @@ distributed majority or predecessor process exit: its save-and-terminate
 request still depends on actual process execution. General old-writer
 quiescence and interrupted-election liveness remain separate obligations.
 No backlog acceptance upgrade and no production certification claimed.
+
+## Integrated qualification — 2026-12-01 07:34 +04
+
+The prior coordinator released its lock after pushing 1ea7097. Prime #2
+acquired coordinator flock PID 1438722 at 07:28:02 and cherry-picked the
+four isolated commits as eae5bca, 0e24f01, cf44a11 and 35dd6cd without
+conflict. Exact integrated code/test revision:
+`35dd6cd6d72d5dd782c5434ece54f240778fe094`.
+
+- Whole Cargo CLI lib/bin: 219 + 62 = 281 enabled tests passed, 8 ignored,
+  no failures. The nested child result is not double-counted. Raw
+  /tmp/swarmcraft-prime2-permit-integrated-cli.log. The previous coordinator
+  verified 140 storage tests on 0bbbc9b; no storage source changed here.
+- Exact integrated Java 25 / Gradle 9.5.1 offline rebuild (all 13 tasks
+  executed) passed: 81 permit, 113 runtime challenge, 88 optional client
+  policy assertions. Optional native no-daemon check was not requested.
+  Raw /tmp/swarmcraft-prime2-permit-integrated-fabric.log.
+  Server JAR SHA256 63d945c65abb16ce6c9e8558bd1243a2354d9231116f9db33d140fad6258c9d8,
+  optional client JAR SHA256 9bcf72fe09527aec7e334359e520eae97acac594d4ed27ffdebfccfd15acd591.
+  Both match the independently rebuilt isolated branch byte for byte;
+  server/client archive separation passed there. Gradle deprecation
+  warnings remain; no claim of Gradle 10 compatibility.
+- All nine strict local consensus-process cases passed on the exact
+  integrated revision, no skipped/omitted cases:
+  /tmp/swarmcraft-prime2-runtime-permit-gate.UXxGig/evidence/result.json,
+  SHA256 b4ebedb14b0f011cf16b327444cc1579a1759f2d33d3a8b617a37267e93b4383.
+  Certified dissent 20.32s, certificate restart 49.02s, three 20.18s,
+  five 20.55s, promise fence 29.52s, membership churn 15.32s, withdrawn
+  successors 13.11s, divergent membership 13.29s, removed voter 11.73s.
+  Min MemAvailable across build/process sampling 4132 MiB (during first
+  case compilation/execution combined). All marker/exit checks succeeded.
+  This mode deliberately omits runtime supervision; it does not exercise
+  the newly built bridge inside a live Minecraft JVM.
+- Repeated 221 lightweight tests and workflow/version/format/diff checks
+  passed. No hosted CI, release, tag, live installation or real JVM started.
+  Read-only ownership preflight still refuses, unchanged record SHA256
+  7d3712784b1079b451a657218c7a02d8b136ced52553526faf91b95a0c635bbf.
+  The operator-controlled reboot/isolation, actual matched real-runtime
+  test and external acceptance gates remain outstanding.
