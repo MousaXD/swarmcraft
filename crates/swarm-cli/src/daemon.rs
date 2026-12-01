@@ -5820,7 +5820,8 @@ fn handle_request(
             if application_peer != lease.authority_peer_id {
                 return Err(anyhow!("lease sender is not the signed authority"));
             }
-            authorize_member(storage, lease.world_id, lease.authority_peer_id)?;
+            authorize_committed_member(storage, lease.world_id, lease.authority_peer_id)?;
+            let membership = storage.load_membership_record(lease.world_id)?;
             let descriptor = storage.load_world_descriptor(lease.world_id)?;
             let member = descriptor.member(lease.authority_peer_id).context("lease authority is not a member")?;
             if !member.authority_eligible || member.banned || member.public_key != lease.authority_public_key {
@@ -5841,29 +5842,34 @@ fn handle_request(
             {
                 return Err(anyhow!("lease does not match the accepted authority epoch"));
             }
-            if let Err(error) = ensure_recovery_allows_lease(storage, &epoch) {
-                // Do not extend the old lease or its recovery settling window.
-                // The existing expiry remains intact, not shortened by refusal.
-                tracing::debug!(world = %lease.world_id, %error, "durable recovery state rejected lease");
+            let mut response_channel = Some(channel);
+            let result =
+                storage.with_current_lease_acceptance(&epoch, &membership, &descriptor, identity, || -> Result<()> {
+                    let expires_at = Instant::now() + Duration::from_millis(lease.lease_duration_ms);
+                    state
+                        .leases
+                        .inbound_leases
+                        .insert(lease.world_id, InboundLease { generation: current_generation, expires_at });
+                    state.leases.recovery_not_before.insert(lease.world_id, expires_at + RECOVERY_SETTLE_DELAY);
+                    node.respond(
+                        response_channel.take().expect("lease acknowledgement channel is consumed once"),
+                        WireResponse::LeaseAccepted { epoch: lease.epoch, fencing_token: lease.fencing_token },
+                    )?;
+                    Ok(())
+                });
+            if let Err(error) = result {
+                // A failed precondition does not extend or shorten an old
+                // lease. Do not send a second response if enqueueing failed.
+                let Some(channel) = response_channel else { return Err(error) };
+                tracing::debug!(world = %lease.world_id, %error, "durable lease state rejected acknowledgement");
                 node.respond(
                     channel,
                     WireResponse::Error {
                         code: "LEASE_RECOVERY_FENCED".into(),
-                        message: "Durable recovery state prevents authority lease renewal".into(),
+                        message: "Durable recovery or authority state prevents authority lease renewal".into(),
                     },
                 )?;
-                return Ok(());
             }
-            let expires_at = Instant::now() + Duration::from_millis(lease.lease_duration_ms);
-            state
-                .leases
-                .inbound_leases
-                .insert(lease.world_id, InboundLease { generation: current_generation, expires_at });
-            state.leases.recovery_not_before.insert(lease.world_id, expires_at + RECOVERY_SETTLE_DELAY);
-            node.respond(
-                channel,
-                WireResponse::LeaseAccepted { epoch: lease.epoch, fencing_token: lease.fencing_token },
-            )?;
         }
         WireRequest::Sleep(record) => {
             ensure_no_competing_authority_during_transfer(storage, record.world_id, None)?;

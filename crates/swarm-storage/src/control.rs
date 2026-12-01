@@ -297,16 +297,115 @@ impl Storage {
     where
         E: From<StorageError>,
     {
+        let _guard = self.lock_world_transaction(expected.world_id)?;
+        self.validate_lease_roster_locked(expected, membership, descriptor)?;
+        if expected.mode == EpochMode::Solo
+            || membership.epoch != expected.epoch_number
+            || membership.authority_peer_id != expected.authority_peer_id
+            || membership.authority_public_key != expected.authority_public_key
+        {
+            return Err(StorageError::WorldMetadataMismatch.into());
+        }
+        self.validate_lease_controls_locked(expected)?;
+        publish()
+    }
+
+    /// Serialize a voter's acknowledgement with its durable decision state.
+    /// A replica may have accepted a certified successor before its new
+    /// membership record arrives. Permit that exact predecessor roster only
+    /// for acknowledgement, never for publishing a local runtime permit.
+    /// The callback must only enqueue the authenticated response and update
+    /// the caller's monotonic lease observation; it must not reacquire a
+    /// storage lock or wait for the remote peer.
+    pub fn with_current_lease_acceptance<T, E>(
+        &self,
+        expected: &EpochRecordV1,
+        membership: &MembershipRecordV1,
+        descriptor: &WorldDescriptorV1,
+        local: &swarm_core::PeerIdentity,
+        accept: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<StorageError>,
+    {
         let world = expected.world_id;
         let _guard = self.lock_world_transaction(world)?;
+        let invalid = || StorageError::WorldMetadataMismatch;
+        self.validate_lease_roster_locked(expected, membership, descriptor)?;
+        if local.peer_id() == expected.authority_peer_id
+            || !membership.members.iter().any(|member| {
+                !member.banned && member.peer_id == local.peer_id() && member.public_key == local.public_key()
+            })
+        {
+            return Err(invalid().into());
+        }
+        if membership.epoch == expected.epoch_number {
+            if membership.authority_peer_id != expected.authority_peer_id
+                || membership.authority_public_key != expected.authority_public_key
+            {
+                return Err(invalid().into());
+            }
+        } else {
+            let predecessor =
+                self.load_epoch_by_hash_locked(world, expected.previous_epoch_hash.ok_or_else(invalid)?)?;
+            swarm_core::verify_signature(
+                predecessor.authority_peer_id,
+                predecessor.authority_public_key,
+                &predecessor.signing_bytes().map_err(StorageError::from)?,
+                &predecessor.signature,
+            )
+            .map_err(|_| invalid())?;
+            if predecessor.epoch_number.checked_add(1) != Some(expected.epoch_number)
+                || predecessor.fencing_token.checked_add(1) != Some(expected.fencing_token)
+                || membership.epoch != predecessor.epoch_number
+                || membership.authority_peer_id != predecessor.authority_peer_id
+                || membership.authority_public_key != predecessor.authority_public_key
+            {
+                return Err(invalid().into());
+            }
+            if expected.mode == EpochMode::Recovery {
+                let certificate = self.load_recovery_certificate(world)?;
+                if !crate::recovery_v2::matches_recovery_epoch(&certificate, expected)
+                    || certificate.ballot.base_epoch != predecessor.epoch_number
+                    || certificate.ballot.base_fencing_token != predecessor.fencing_token
+                {
+                    return Err(invalid().into());
+                }
+                crate::recovery_v2::validate_certificate_voters(&certificate, membership)?;
+            } else if expected.authority_peer_id != predecessor.authority_peer_id {
+                let transfer = self.load_transfer_record(world)?;
+                swarm_core::verify_transfer_signature(&transfer).map_err(|_| invalid())?;
+                if transfer.phase != TransferPhase::Committed
+                    || transfer.from_peer_id != predecessor.authority_peer_id
+                    || transfer.to_peer_id != expected.authority_peer_id
+                    || transfer.signer_peer_id != predecessor.authority_peer_id
+                    || transfer.signer_public_key != predecessor.authority_public_key
+                    || transfer.next_epoch != expected.epoch_number
+                    || transfer.next_fencing_token != expected.fencing_token
+                    || expected.mode != EpochMode::Quorum
+                {
+                    return Err(invalid().into());
+                }
+            } else if expected.authority_public_key != predecessor.authority_public_key {
+                return Err(invalid().into());
+            }
+        }
+        self.validate_lease_controls_locked(expected)?;
+        accept()
+    }
+
+    fn validate_lease_roster_locked(
+        &self,
+        expected: &EpochRecordV1,
+        membership: &MembershipRecordV1,
+        descriptor: &WorldDescriptorV1,
+    ) -> Result<(), StorageError> {
+        let world = expected.world_id;
         let invalid = || StorageError::WorldMetadataMismatch;
         if self.load_epoch_record(world)? != *expected
             || self.load_membership_record(world)? != *membership
             || self.load_world_descriptor(world)? != *descriptor
             || membership.world_id != world
-            || membership.epoch != expected.epoch_number
-            || membership.authority_peer_id != expected.authority_peer_id
-            || membership.authority_public_key != expected.authority_public_key
             || membership.members != descriptor.members
             || !membership.members.iter().any(|member| {
                 member.peer_id == expected.authority_peer_id
@@ -314,31 +413,37 @@ impl Storage {
                     && member.authority_eligible
                     && !member.banned
             })
-            || expected.mode == EpochMode::Solo
             || self.first_contact_publication_started(world)?
         {
-            return Err(invalid().into());
+            return Err(invalid());
         }
         swarm_core::verify_signature(
             expected.authority_peer_id,
             expected.authority_public_key,
-            &expected.signing_bytes().map_err(StorageError::from)?,
+            &expected.signing_bytes()?,
             &expected.signature,
         )
         .map_err(|_| invalid())?;
         swarm_core::verify_membership_signature(membership).map_err(|_| invalid())?;
+        Ok(())
+    }
+
+    fn validate_lease_controls_locked(&self, expected: &EpochRecordV1) -> Result<(), StorageError> {
+        let world = expected.world_id;
+        let invalid = || StorageError::WorldMetadataMismatch;
         self.ensure_recovery_evidence_superseded_locked(world)?;
         if canonical_file_exists(&self.control_path(world, "membership-promise.postcard"))?
             || canonical_file_exists(&self.control_path(world, "sleep.postcard"))?
         {
-            return Err(invalid().into());
+            return Err(invalid());
         }
         match self.load_transfer_record(world) {
             Ok(record) => {
                 swarm_core::verify_transfer_signature(&record).map_err(|_| invalid())?;
                 // No checkpoint scan under this lock: an unfinished or
                 // inconsistent transfer always denies lease publication.
-                let completed = record.phase == TransferPhase::Committed
+                let completed = record.from_peer_id != record.to_peer_id
+                    && record.phase == TransferPhase::Committed
                     && ((expected.epoch_number > record.next_epoch
                         && expected.fencing_token > record.next_fencing_token)
                         || (expected.epoch_number == record.next_epoch
@@ -347,14 +452,14 @@ impl Storage {
                             && expected.mode == EpochMode::Quorum
                             && expected.previous_epoch_hash.is_some()));
                 if !completed {
-                    return Err(invalid().into());
+                    return Err(invalid());
                 }
             }
             Err(StorageError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         }
         self.lease_recovery_reservation_locked(expected)?;
-        publish()
+        Ok(())
     }
 
     fn lease_recovery_reservation_locked(

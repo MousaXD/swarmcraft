@@ -908,6 +908,25 @@ fn certified_majority_resolves_only_exact_base_minority_dissent() {
         assert!(ensure_recovery_allows_lease(&reopened, &prior).is_err());
         assert!(ensure_recovery_allows_lease(&reopened, &successor).is_ok());
 
+        // The replica already accepted the exact successor but still has
+        // the signed predecessor roster. It can acknowledge that accepted
+        // generation, without being able to publish a local runtime permit.
+        let old_roster = reopened.load_membership_record(world).unwrap();
+        let descriptor = reopened.load_world_descriptor(world).unwrap();
+        assert_eq!(old_roster.epoch, prior.epoch_number);
+        assert!(reopened
+            .with_current_lease_acceptance(
+                &successor,
+                &old_roster,
+                &descriptor,
+                &fixture.authority,
+                || -> Result<()> { Ok(()) },
+            )
+            .is_ok());
+        assert!(reopened
+            .with_current_lease_publication(&successor, &old_roster, &descriptor, || -> Result<()> { Ok(()) },)
+            .is_err());
+
         // An old certificate replay cannot consume a subsequent generation's
         // durable promise. This low-level fixture models that later record.
         let mut future = dissent.clone();
@@ -1415,6 +1434,14 @@ fn lease_publication_compares_exact_roster_and_holds_world_lock() {
     };
     storage.with_current_lease_publication(&epoch, &membership, &descriptor, publish).unwrap();
     assert_eq!(calls.get(), 1);
+    storage.with_current_lease_acceptance(&epoch, &membership, &descriptor, &fixture.member, publish).unwrap();
+    assert_eq!(calls.get(), 2);
+    assert!(storage
+        .with_current_lease_acceptance(&epoch, &membership, &descriptor, &fixture.authority, publish)
+        .is_err());
+    let outsider = PeerIdentity::from_secret_bytes([96; 32]);
+    assert!(storage.with_current_lease_acceptance(&epoch, &membership, &descriptor, &outsider, publish).is_err());
+    assert_eq!(calls.get(), 2);
 
     let mut next = membership.clone();
     next.sequence += 1;
@@ -1422,15 +1449,18 @@ fn lease_publication_compares_exact_roster_and_holds_world_lock() {
     fixture.authority.sign_membership(&mut next).unwrap();
     storage.save_membership_record(&next).unwrap();
     assert!(storage.with_current_lease_publication(&epoch, &membership, &descriptor, publish).is_err());
-    assert_eq!(calls.get(), 1);
-    storage.with_current_lease_publication(&epoch, &next, &descriptor, publish).unwrap();
+    assert!(storage.with_current_lease_acceptance(&epoch, &membership, &descriptor, &fixture.member, publish).is_err());
     assert_eq!(calls.get(), 2);
+    storage.with_current_lease_publication(&epoch, &next, &descriptor, publish).unwrap();
+    storage.with_current_lease_acceptance(&epoch, &next, &descriptor, &fixture.member, publish).unwrap();
+    assert_eq!(calls.get(), 4);
 
     let (ballot, vote) = signed_recovery_ballot_and_vote(&fixture);
     assert_eq!(storage.promise_recovery_ballot(&ballot, &vote).unwrap(), RecoveryPromiseResult::Accepted);
     let original = storage.load_recovery_promise(world).unwrap();
     assert!(storage.with_current_lease_publication(&epoch, &next, &descriptor, publish).is_err());
-    assert_eq!(calls.get(), 2);
+    assert!(storage.with_current_lease_acceptance(&epoch, &next, &descriptor, &fixture.member, publish).is_err());
+    assert_eq!(calls.get(), 4);
     assert_eq!(storage.load_recovery_promise(world).unwrap(), original);
 }
 

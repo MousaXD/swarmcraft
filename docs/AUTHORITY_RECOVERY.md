@@ -255,7 +255,15 @@ replacement may advance the private counter floor, but cannot refresh the
 visible permit. A stale tick cannot erase a future signed recovery reservation;
 superseded reservation bytes are archived before removal. These checks are
 local serialization and freshness checks, not a signed remote roster receipt
-or proof of remote JVM termination. The clock check immediately before rename
+or proof of remote JVM termination. On the receive side, the acknowledgement
+and local monotonic lease observation are now serialized under the same
+world lock against durable recovery, membership, transfer and sleep decisions.
+The voter must be an actual active signed member. A replica whose membership
+has not yet promoted may acknowledge the exact accepted successor only from
+its signed immediate predecessor roster: for Recovery, the original signed
+majority proof must match that roster; a changed ordinary authority must
+match the committed signed transfer. This catch-up allowance does not permit
+local runtime publication before the roster has promoted. The clock check immediately before rename
 does not bound arbitrary operating-system scheduling or filesystem delays.
 
 A durable vote for the next generation also fences renewal of the predecessor's
