@@ -52,6 +52,7 @@ impl Storage {
         }) {
             return Err(invalid());
         }
+        let pending = self.load_pending_recovery_certificate_locked(expected)?;
         match self.load_recovery_promise(world) {
             Ok(promise) => {
                 swarm_core::verify_recovery_ballot_signature(&promise.ballot).map_err(|_| invalid())?;
@@ -61,8 +62,20 @@ impl Storage {
                 {
                     return Err(invalid());
                 }
+                if let Some(proof) = pending.as_ref() {
+                    // Do not change the durable vote/round under a staged
+                    // certificate, even when the caller offers the same value.
+                    if proof.ballot == *ballot && promise.ballot == *ballot && promise.vote == *vote {
+                        return Ok(RecoveryPromiseResult::Idempotent);
+                    }
+                    return Err(invalid());
+                }
             }
-            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                if pending.is_some() {
+                    return Err(invalid());
+                }
+            }
             Err(error) => return Err(error),
         }
         self.promise_recovery_ballot_locked(ballot, vote)
@@ -202,17 +215,47 @@ impl Storage {
         Ok(promise)
     }
 
-    /// Denial-only fence for canonical writes that could change the base of
-    /// an outstanding vote. Only the actual signed accepted epoch can prove
-    /// that the promised generation is no longer in the future.
-    pub(crate) fn ensure_recovery_promise_superseded_locked(&self, world: WorldId) -> Result<(), StorageError> {
+    /// Denial-only fence for ordinary canonical writes. A replica may have
+    /// durably staged a majority certificate without having cast a vote itself
+    /// (interruption between proof and epoch publication). Both durable forms
+    /// must block the predecessor, not only the local promise.
+    pub(crate) fn ensure_recovery_evidence_superseded_locked(&self, world: WorldId) -> Result<(), StorageError> {
         let promise = match self.load_recovery_promise(world) {
-            Ok(promise) => promise,
-            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(promise) => Some(promise),
+            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
+        let certificates = self.load_recovery_certificates(world)?;
+        if promise.is_none() && certificates.iter().all(Option::is_none) {
+            return Ok(());
+        }
         let epoch = self.load_epoch_record(world)?;
-        self.validate_recovery_promise_supersession(&epoch, &promise)
+        if let Some(promise) = promise.as_ref() {
+            self.validate_recovery_promise_supersession(&epoch, promise)?;
+        }
+        for proof in certificates.iter().flatten() {
+            let ballot = &proof.ballot;
+            // Neither component may move backwards. A certificate at the
+            // accepted generation must match that accepted Recovery record.
+            if ballot.target_epoch > epoch.epoch_number
+                || ballot.target_fencing_token > epoch.fencing_token
+                || ((ballot.target_epoch == epoch.epoch_number || ballot.target_fencing_token == epoch.fencing_token)
+                    && !crate::recovery_v2::matches_recovery_epoch(proof, &epoch))
+            {
+                return Err(StorageError::WorldMetadataMismatch);
+            }
+        }
+        Ok(())
+    }
+
+    /// Observe current recovery fences under the canonical world lock. This is
+    /// a denial check, not a live authority grant or an old-writer exit proof.
+    pub fn require_recovery_transition_clear(&self, expected: &EpochRecordV1) -> Result<(), StorageError> {
+        let _guard = self.lock_world_transaction(expected.world_id)?;
+        if self.load_epoch_record(expected.world_id)? != *expected {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        self.ensure_recovery_evidence_superseded_locked(expected.world_id)
     }
 
     fn validate_recovery_promise_supersession(
@@ -315,6 +358,7 @@ impl Storage {
             return Err(StorageError::WorldMetadataMismatch);
         }
 
+        self.ensure_recovery_evidence_superseded_locked(config.world_id)?;
         let accepted_epoch = match self.load_epoch_record(config.world_id) {
             Ok(epoch) => Some(epoch),
             Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => None,

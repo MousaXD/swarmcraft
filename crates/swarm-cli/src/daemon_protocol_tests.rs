@@ -26,6 +26,10 @@ fn member(identity: &PeerIdentity) -> WorldMemberV1 {
 }
 
 fn fixture() -> Fixture {
+    fixture_with_extra_member(None)
+}
+
+fn fixture_with_extra_member(extra: Option<&PeerIdentity>) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let storage = Storage::open(temp.path()).unwrap();
     let authority = PeerIdentity::from_secret_bytes([41; 32]);
@@ -41,6 +45,9 @@ fn fixture() -> Fixture {
         datapacks: Vec::new(),
     };
     let mut initial_membership = vec![authority.peer_id(), member_identity.peer_id()];
+    if let Some(extra) = extra {
+        initial_membership.push(extra.peer_id());
+    }
     initial_membership.sort();
     let genesis = WorldGenesisV1 {
         protocol_version: PROTOCOL_VERSION,
@@ -62,6 +69,9 @@ fn fixture() -> Fixture {
         .unwrap();
 
     let mut members = vec![member(&authority), member(&member_identity)];
+    if let Some(extra) = extra {
+        members.push(member(extra));
+    }
     members.sort_by_key(|value| value.peer_id);
     storage
         .save_world_descriptor(&WorldDescriptorV1 {
@@ -586,6 +596,11 @@ fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
     assert!(storage.clear_recovery_promise_after_epoch_advance(world, 1).is_err());
     assert_eq!(storage.load_recovery_promise(world).unwrap(), persisted);
     assert_eq!(storage.load_epoch_record(world).unwrap(), prior);
+    let mut ordinary = recovery.clone();
+    ordinary.mode = EpochMode::Quorum;
+    ordinary.signature = fixture.authority.sign(&ordinary.signing_bytes().unwrap());
+    assert!(storage.publish_non_recovery_epoch_at(Some(&prior), &ordinary).is_err());
+    assert_eq!(storage.load_epoch_record(world).unwrap(), prior);
 
     assert!(storage.stage_recovery_certificate_at(&prior, &duplicate, true).is_err());
     assert!(storage.publish_recovery_epoch_at(&prior, &wrong_parent, &certificate, true).is_err());
@@ -593,16 +608,151 @@ fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
     storage.stage_recovery_certificate_at(&prior, &certificate, true).unwrap();
     assert_eq!(storage.load_epoch_record(world).unwrap(), prior);
     assert_eq!(storage.load_pending_recovery_certificate(&prior).unwrap(), Some(certificate.clone()));
+    assert_eq!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).unwrap(), RecoveryPromiseResult::Idempotent);
+    let mut later = ballot.clone();
+    later.round += 1;
+    sign_recovery_ballot(&fixture.authority, &mut later).unwrap();
+    let mut later_vote = vote.clone();
+    later_vote.round = later.round;
+    later_vote.ballot_hash = later.ballot_hash().unwrap();
+    sign_recovery_vote(&fixture.authority, &mut later_vote).unwrap();
+    assert!(storage.promise_recovery_ballot_at(&prior, &later, &later_vote).is_err());
+    assert_eq!(storage.load_recovery_promise(world).unwrap(), persisted);
+    assert_eq!(storage.load_pending_recovery_certificate(&prior).unwrap(), Some(certificate.clone()));
+    assert_eq!(recovery_rejection_floor(Some(&certificate), Some(&persisted), later.round), Some(0));
+    assert_eq!(recovery_rejection_floor(None, Some(&persisted), later.round), Some(later.round));
+    assert_eq!(recovery_rejection_floor(Some(&certificate), None, later.round), None);
     let mut reordered = certificate.clone();
     reordered.votes.reverse();
     assert!(storage.stage_recovery_certificate_at(&prior, &reordered, true).is_err());
     assert!(storage.publish_recovery_epoch_at(&prior, &recovery, &reordered, false).is_err());
     storage.publish_recovery_epoch_at(&prior, &recovery, &certificate, true).unwrap();
     assert_eq!(storage.load_epoch_record(world).unwrap(), recovery);
+    assert!(ensure_recovery_allows_lease(storage, &recovery).is_ok());
     assert!(storage.publish_recovery_epoch_at(&prior, &recovery, &certificate, true).is_err());
     assert!(storage.clear_recovery_promise_after_epoch_advance(world, 1).unwrap());
     assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).is_err());
     assert!(storage.load_recovery_promise(world).is_err());
+}
+
+#[test]
+fn staged_majority_without_local_vote_fences_predecessor_and_resumes_exactly() {
+    let third = PeerIdentity::from_secret_bytes([48; 32]);
+    let fixture = fixture_with_extra_member(Some(&third));
+    let storage = &fixture.storage;
+    let world = fixture.world;
+    let source = fixture._temp.path().join("staged-proof-without-vote");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("level.dat"), b"canonical predecessor").unwrap();
+    let mut base = storage
+        .snapshot_directory(
+            &source,
+            SnapshotContext {
+                world,
+                snapshot_number: 1,
+                epoch: 0,
+                sequence: 1,
+                previous_snapshot_hash: None,
+                authority_peer_id: fixture.authority.peer_id(),
+                authority_public_key: fixture.authority.public_key(),
+            },
+        )
+        .unwrap();
+    fixture.authority.sign_snapshot(&mut base).unwrap();
+    storage.commit_snapshot(&base).unwrap();
+    let prior = storage.load_epoch_record(world).unwrap();
+    let initial_config = config(&fixture, &fixture.authority);
+    storage.save_world_config(&initial_config).unwrap();
+    assert!(ensure_recovery_allows_lease(storage, &prior).is_ok());
+
+    let (mut ballot, mut vote) = signed_recovery_ballot_and_vote(&fixture);
+    ballot.base_snapshot_hash = base.manifest_hash().unwrap();
+    ballot.base_state_hash = base.state_root;
+    ballot.candidate_peer_id = fixture.member.peer_id();
+    ballot.candidate_public_key = fixture.member.public_key();
+    sign_recovery_ballot(&fixture.member, &mut ballot).unwrap();
+    vote.ballot_hash = ballot.ballot_hash().unwrap();
+    vote.candidate_peer_id = ballot.candidate_peer_id;
+    sign_recovery_vote(&fixture.member, &mut vote).unwrap();
+    let mut other = vote.clone();
+    sign_recovery_vote(&third, &mut other).unwrap();
+    let certificate = RecoveryCertificateV1 { ballot: ballot.clone(), votes: vec![vote.clone(), other] };
+    assert!(!certificate.votes.iter().any(|v| v.voter_peer_id == fixture.authority.peer_id()));
+
+    let mut ordinary = EpochRecordV1 {
+        epoch_number: 1,
+        fencing_token: 1,
+        previous_epoch_hash: Some(prior.record_hash().unwrap()),
+        base_state_hash: base.state_root,
+        signature: Vec::new(),
+        ..prior.clone()
+    };
+    ordinary.signature = fixture.authority.sign(&ordinary.signing_bytes().unwrap());
+    let mut recovery = ordinary.clone();
+    recovery.mode = EpochMode::Recovery;
+    recovery.authority_peer_id = fixture.member.peer_id();
+    recovery.authority_public_key = fixture.member.public_key();
+    recovery.signature = fixture.member.sign(&recovery.signing_bytes().unwrap());
+
+    // A receiving replica can crash after storing the proof and before
+    // accepting the epoch, without ever having cast its own recovery vote.
+    storage.stage_recovery_certificate_at(&prior, &certificate, false).unwrap();
+    let reopened = Storage::open(fixture._temp.path()).unwrap();
+    assert_eq!(reopened.load_pending_recovery_certificate(&prior).unwrap(), Some(certificate.clone()));
+    assert!(reopened.load_recovery_promise(world).is_err());
+    assert!(ensure_recovery_allows_lease(&reopened, &prior).is_err());
+    assert!(reopened.publish_non_recovery_epoch_at(Some(&prior), &ordinary).is_err());
+
+    let mut local_vote = vote.clone();
+    sign_recovery_vote(&fixture.authority, &mut local_vote).unwrap();
+    assert!(reopened.promise_recovery_ballot_at(&prior, &ballot, &local_vote).is_err());
+    assert!(reopened.load_recovery_promise(world).is_err());
+
+    let mut changed_config = initial_config.clone();
+    changed_config.sequence += 1;
+    changed_config.previous_config_hash = Some(initial_config.config_hash().unwrap());
+    changed_config.presentation.name = "competing config".into();
+    sign_world_config(&fixture.authority, &mut changed_config).unwrap();
+    assert!(reopened.save_world_config(&changed_config).is_err());
+    assert_eq!(reopened.load_world_config(world).unwrap(), initial_config);
+    let mut changed_descriptor = reopened.load_world_descriptor(world).unwrap();
+    changed_descriptor.members.retain(|m| m.peer_id != third.peer_id());
+    assert!(reopened.save_world_descriptor(&changed_descriptor).is_err());
+    std::fs::write(source.join("level.dat"), b"competing predecessor checkpoint").unwrap();
+    let mut head = reopened
+        .snapshot_directory(
+            &source,
+            SnapshotContext {
+                world,
+                snapshot_number: 2,
+                epoch: 0,
+                sequence: 2,
+                previous_snapshot_hash: Some(base.manifest_hash().unwrap()),
+                authority_peer_id: fixture.authority.peer_id(),
+                authority_public_key: fixture.authority.public_key(),
+            },
+        )
+        .unwrap();
+    fixture.authority.sign_snapshot(&mut head).unwrap();
+    assert!(reopened.commit_snapshot(&head).is_err());
+    assert_eq!(reopened.load_epoch_record(world).unwrap(), prior);
+
+    // Corruption must not be silently interpreted as no proof.
+    let path = reopened.world_dir(world).join("metadata/recovery-certificate.postcard");
+    let exact = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"unreadable staged certificate").unwrap();
+    assert!(ensure_recovery_allows_lease(&reopened, &prior).is_err());
+    assert!(reopened.publish_non_recovery_epoch_at(Some(&prior), &ordinary).is_err());
+    assert!(reopened.publish_recovery_epoch_at(&prior, &recovery, &certificate, false).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"unreadable staged certificate");
+    std::fs::write(&path, exact).unwrap();
+
+    reopened.publish_recovery_epoch_at(&prior, &recovery, &certificate, false).unwrap();
+    assert_eq!(reopened.load_epoch_record(world).unwrap(), recovery);
+    assert_eq!(reopened.load_recovery_certificate(world).unwrap(), certificate);
+    assert!(reopened.load_pending_recovery_certificate(&recovery).unwrap().is_none());
+    assert!(ensure_recovery_allows_lease(&reopened, &prior).is_err());
+    assert!(ensure_recovery_allows_lease(&reopened, &recovery).is_ok());
 }
 
 #[test]
@@ -763,7 +913,11 @@ fn durable_recovery_vote_fences_lease_renewal_across_restart() {
     let mut successor = epoch.clone();
     successor.epoch_number = ballot.target_epoch;
     successor.fencing_token = ballot.target_fencing_token;
-    assert!(ensure_recovery_allows_lease(&reopened, &successor).is_ok());
+    assert!(ensure_recovery_allows_lease(&reopened, &successor).is_err(), "unaccepted observation is not a successor");
+    successor.previous_epoch_hash = Some(epoch.record_hash().unwrap());
+    successor.signature = fixture.authority.sign(&successor.signing_bytes().unwrap());
+    assert!(reopened.save_epoch_record(&successor).is_err());
+    assert!(ensure_recovery_allows_lease(&reopened, &epoch).is_err());
     assert_eq!(reopened.load_recovery_promise(fixture.world).unwrap(), original);
 }
 

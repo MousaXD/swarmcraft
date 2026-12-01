@@ -58,6 +58,6 @@ pub fn establish_initial_epoch(
         signature: Vec::new(),
     };
     epoch.signature = identity.sign(&epoch.signing_bytes()?);
-    storage.save_epoch_record(&epoch)?;
+    storage.publish_non_recovery_epoch_at(None, &epoch)?;
     Ok(())
 }

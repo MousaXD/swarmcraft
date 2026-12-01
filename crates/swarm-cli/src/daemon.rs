@@ -1557,12 +1557,8 @@ fn sign_local_live_quorum_vote(
     if launch_guard::load_sleep_record_fail_closed(storage, world)?.is_some() {
         return Ok(None);
     }
-    if let Some(promise) = load_optional_recovery_promise(storage, world)? {
-        if (promise.ballot.target_epoch, promise.ballot.target_fencing_token)
-            > (epoch.epoch_number, epoch.fencing_token)
-        {
-            return Ok(None);
-        }
+    if storage.require_recovery_transition_clear(&epoch).is_err() {
+        return Ok(None);
     }
     swarm_cli::live_authority::require_conflict_free_live_history(storage, world)?;
     swarm_cli::live_authority::require_live_recovery_reservation(storage, world, &epoch)?;
@@ -2554,13 +2550,7 @@ fn ensure_active_recovery_promise(storage: &Storage, ballot: &RecoveryBallotV1) 
 /// authority. The lease path must enforce the same fence as live route votes,
 /// including after daemon restart. Unreadable or invalid promises deny renewal.
 fn ensure_recovery_allows_lease(storage: &Storage, epoch: &EpochRecordV1) -> Result<()> {
-    if let Some(promise) = load_optional_recovery_promise(storage, epoch.world_id)? {
-        if (promise.ballot.target_epoch, promise.ballot.target_fencing_token)
-            > (epoch.epoch_number, epoch.fencing_token)
-        {
-            bail!("higher durable recovery promise fences authority lease");
-        }
-    }
+    storage.require_recovery_transition_clear(epoch).context("durable recovery evidence fences authority lease")?;
     swarm_cli::live_authority::require_live_recovery_reservation(storage, epoch.world_id, epoch)?;
     Ok(())
 }
@@ -2582,6 +2572,22 @@ fn same_recovery_value(a: &RecoveryBallotV1, b: &RecoveryBallotV1) -> bool {
         && swarm_consensus::same_canonical_base(a, b)
         && a.candidate_peer_id == b.candidate_peer_id
         && a.candidate_public_key == b.candidate_public_key
+}
+
+/// An observed rejection is not authority to supersede an already staged
+/// certificate. Preserve the exact chosen local ballot if its durable vote
+/// is included; an inconsistent certificate/promise remains a denial.
+fn recovery_rejection_floor(
+    pending: Option<&RecoveryCertificateV1>,
+    durable: Option<&DurableRecoveryPromiseV1>,
+    rejected_round: u64,
+) -> Option<u64> {
+    match pending {
+        None => Some(rejected_round),
+        Some(proof) => {
+            durable.filter(|promise| promise.ballot == proof.ballot && proof.votes.contains(&promise.vote)).map(|_| 0)
+        }
+    }
 }
 
 fn drive_recovery_ballot(
@@ -2641,16 +2647,13 @@ fn drive_recovery_ballot(
             return Ok(());
         }
     }
-    if let Some(proof) = pending.as_ref() {
-        if durable.as_ref().is_none_or(|promise| {
-            !same_recovery_value(&proof.ballot, &promise.ballot) || proof.ballot.round > promise.ballot.round
-        }) {
-            // Never silently replace an unrelated or newer persisted proof.
-            return Ok(());
-        }
-    }
     let durable_round = durable.as_ref().map_or(0, |promise| promise.ballot.round);
-    let rejected_round = runtime.recovery_round_floor.get(&world).copied().unwrap_or(0);
+    let observed_rejection = runtime.recovery_round_floor.get(&world).copied().unwrap_or(0);
+    let Some(rejected_round) = recovery_rejection_floor(pending.as_ref(), durable.as_ref(), observed_rejection) else {
+        // Never silently replace a persisted proof with a different local
+        // promise or a round inferred from a rejection.
+        return Ok(());
+    };
     let floor = rejected_round.max(durable_round);
     let active_is_usable = runtime.recovery_ballots.get(&world).is_some_and(|ballot| {
         same_recovery_value(ballot, &template)
@@ -2943,7 +2946,7 @@ fn promote_solo_to_quorum(
         signature: Vec::new(),
     };
     next.signature = context.identity.sign(&next.signing_bytes()?);
-    context.storage.save_epoch_record(&next)?;
+    context.storage.publish_non_recovery_epoch_at(Some(context.epoch), &next)?;
     let generation = AuthorityGeneration { epoch: next.epoch_number, fencing_token: next.fencing_token };
     for (transport_peer, application_peer) in &runtime.authenticated_peers {
         let Some(member) = context.descriptor.member(*application_peer) else { continue };
@@ -5695,8 +5698,9 @@ fn handle_request(
                 return Err(anyhow!("recovery epoch requires a durable quorum certificate"));
             }
             authorize_epoch(storage, application_peer, &record)?;
-            if let Some(current) = load_optional_epoch_record(storage, record.world_id)? {
-                if record == current {
+            let current = load_optional_epoch_record(storage, record.world_id)?;
+            if let Some(current) = current.as_ref() {
+                if &record == current {
                     node.respond(
                         channel,
                         WireResponse::EpochAccepted { epoch: record.epoch_number, fencing_token: record.fencing_token },
@@ -5709,17 +5713,17 @@ fn handle_request(
                         .context("accepted authority generation is exhausted")?;
                 if record.epoch_number != expected_generation.epoch
                     || record.fencing_token != expected_generation.fencing_token
-                    || record.previous_epoch_hash != Some(epoch_record_hash(&current)?)
+                    || record.previous_epoch_hash != Some(epoch_record_hash(current)?)
                 {
                     return Err(anyhow!("epoch and fencing token must advance exactly once from the accepted epoch"));
                 }
-                validate_non_recovery_epoch_transition(storage, &current, &record)?;
+                validate_non_recovery_epoch_transition(storage, current, &record)?;
             } else if let Some(latest) = storage.latest_snapshot(record.world_id)? {
                 if record.epoch_number < latest.epoch || record.fencing_token == 0 {
                     return Err(anyhow!("epoch record is older than the local canonical snapshot"));
                 }
             }
-            storage.save_epoch_record(&record)?;
+            storage.publish_non_recovery_epoch_at(current.as_ref(), &record)?;
             storage.clear_sleep_record(record.world_id)?;
             node.respond(
                 channel,

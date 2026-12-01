@@ -214,7 +214,10 @@ impl Storage {
         }
         let certificates = self.load_recovery_certificates(world)?;
         let generation = (predecessor.epoch_number, predecessor.fencing_token);
-        let mut pending = certificates.into_iter().flatten().filter(|proof| certificate_generation(proof) > generation);
+        let mut pending = certificates.into_iter().flatten().filter(|proof| {
+            let target = certificate_generation(proof);
+            target.0 > generation.0 || target.1 > generation.1
+        });
         let Some(proof) = pending.next() else { return Ok(None) };
         if proof.ballot.base_epoch != generation.0
             || proof.ballot.base_fencing_token != generation.1
@@ -321,7 +324,7 @@ fn latest_certificate(certificates: &[Option<RecoveryCertificateV1>]) -> Option<
         .max_by_key(|certificate| (certificate_generation(certificate), certificate.ballot.round))
 }
 
-fn matches_recovery_epoch(certificate: &RecoveryCertificateV1, epoch: &EpochRecordV1) -> bool {
+pub(crate) fn matches_recovery_epoch(certificate: &RecoveryCertificateV1, epoch: &EpochRecordV1) -> bool {
     epoch.mode == EpochMode::Recovery
         && certificate_generation(certificate) == (epoch.epoch_number, epoch.fencing_token)
         && epoch.authority_peer_id == certificate.ballot.candidate_peer_id

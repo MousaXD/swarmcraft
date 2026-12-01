@@ -2002,7 +2002,7 @@ pub fn activate_manual_transfer(paths: &DataPaths, storage: &Storage, world: Wor
     next.signature = identity.sign(&next.signing_bytes()?);
     hosting_budget::with_consent_guarded_operation(paths, world, &consent, || {
         storage.save_transfer_record(&committed)?;
-        storage.save_epoch_record(&next)?;
+        storage.publish_non_recovery_epoch_at(Some(&current), &next)?;
         storage.clear_sleep_record(world)?;
         Ok(())
     })?;
@@ -2053,7 +2053,7 @@ pub fn observe_manual_transfer_epoch(paths: &DataPaths, storage: &Storage, world
     if latest.state_root != next.base_state_hash || latest.manifest_hash()? != transfer.base_snapshot_hash {
         bail!("manual epoch does not use the committed canonical checkpoint");
     }
-    storage.save_epoch_record(&next)?;
+    storage.publish_non_recovery_epoch_at(Some(&current), &next)?;
     storage.clear_sleep_record(world)?;
     if identity.peer_id() == current.authority_peer_id {
         publish_status(
@@ -2304,7 +2304,7 @@ fn prepare_authority_epoch(
             signature: Vec::new(),
         };
         next.signature = identity.sign(&next.signing_bytes()?);
-        storage.save_epoch_record(&next)?;
+        storage.publish_non_recovery_epoch_at(Some(&previous), &next)?;
         storage.clear_sleep_record(world)?;
         ensure_authority_artifacts(storage, identity, &next)?;
         return Ok(next);
@@ -2337,7 +2337,7 @@ fn prepare_authority_epoch(
                 signature: Vec::new(),
             };
             epoch.signature = identity.sign(&epoch.signing_bytes()?);
-            storage.save_epoch_record(&epoch)?;
+            storage.publish_non_recovery_epoch_at(None, &epoch)?;
             Ok(epoch)
         }
         Err(error) => Err(error.into()),

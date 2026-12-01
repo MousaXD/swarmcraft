@@ -90,31 +90,71 @@ impl FirstContactReplayV1 {
 }
 
 impl Storage {
+    /// Low-level canonical record writer, also used by historical/fixture
+    /// setup. Even ordinary low-level writes retain the recovery evidence
+    /// fence. Production transitions additionally use the checked CAS below.
     pub fn save_epoch_record(&self, record: &EpochRecordV1) -> Result<(), StorageError> {
         let _guard = self.lock_world_transaction(record.world_id)?;
         if record.mode != EpochMode::Recovery {
             let world = record.world_id;
             let path = self.control_path(world, "epoch.postcard");
-            if canonical_file_exists(&path)? {
-                let current = self.load_epoch_record(world)?;
-                if current != *record {
-                    // An ordinary successor cannot consume a durable recovery
-                    // vote or outrun a staged majority proof. Check under the
-                    // same transaction lock as vote/proof publication.
-                    self.ensure_recovery_promise_superseded_locked(world)?;
-                    if self.load_pending_recovery_certificate_locked(&current)?.is_some() {
-                        return Err(StorageError::WorldMetadataMismatch);
-                    }
-                }
-            } else {
-                // Missing accepted state is not a license to bootstrap over
-                // surviving recovery evidence.
-                self.ensure_recovery_promise_superseded_locked(world)?;
-                if self.load_recovery_certificates(world)?.iter().any(Option::is_some) {
-                    return Err(StorageError::WorldMetadataMismatch);
-                }
+            if !canonical_file_exists(&path)? || self.load_epoch_record(world)? != *record {
+                self.ensure_recovery_evidence_superseded_locked(world)?;
             }
         }
+        self.save_epoch_record_locked(record)
+    }
+
+    /// Commit an ordinary (non-Recovery) epoch only if its expected accepted
+    /// predecessor still matches and neither a local vote nor a staged
+    /// recovery certificate fences it. The caller's transition/transfer and
+    /// checkpoint authorization remains mandatory.
+    pub fn publish_non_recovery_epoch_at(
+        &self,
+        expected: Option<&EpochRecordV1>,
+        record: &EpochRecordV1,
+    ) -> Result<(), StorageError> {
+        let world = record.world_id;
+        let _guard = self.lock_world_transaction(world)?;
+        record.validate_semantics()?;
+        if record.mode == EpochMode::Recovery {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        let accepted = match self.load_epoch_record(world) {
+            Ok(epoch) => Some(epoch),
+            Err(StorageError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if accepted.as_ref() != expected {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        swarm_core::verify_signature(
+            record.authority_peer_id,
+            record.authority_public_key,
+            &record.signing_bytes()?,
+            &record.signature,
+        )
+        .map_err(|_| StorageError::WorldMetadataMismatch)?;
+        if let Some(previous) = expected {
+            if previous == record {
+                return Ok(());
+            }
+            swarm_core::verify_signature(
+                previous.authority_peer_id,
+                previous.authority_public_key,
+                &previous.signing_bytes()?,
+                &previous.signature,
+            )
+            .map_err(|_| StorageError::WorldMetadataMismatch)?;
+            if previous.world_id != world
+                || Some(record.epoch_number) != previous.epoch_number.checked_add(1)
+                || Some(record.fencing_token) != previous.fencing_token.checked_add(1)
+                || record.previous_epoch_hash != Some(previous.record_hash()?)
+            {
+                return Err(StorageError::WorldMetadataMismatch);
+            }
+        }
+        self.ensure_recovery_evidence_superseded_locked(world)?;
         self.save_epoch_record_locked(record)
     }
 
@@ -255,14 +295,14 @@ impl Storage {
             if existing == *transfer {
                 return Ok(());
             }
-            self.ensure_recovery_promise_superseded_locked(transfer.world_id)?;
+            self.ensure_recovery_evidence_superseded_locked(transfer.world_id)?;
             self.archive_history_locked(
                 existing.world_id,
                 &transfer_history_name(&existing, existing.phase),
                 &postcard::to_allocvec(&existing)?,
             )?;
         }
-        self.ensure_recovery_promise_superseded_locked(transfer.world_id)?;
+        self.ensure_recovery_evidence_superseded_locked(transfer.world_id)?;
         self.ensure_no_device_retirement_locked(transfer.world_id)?;
         let bytes = postcard::to_allocvec(transfer)?;
         durable_atomic_write(&path, &bytes)
@@ -310,8 +350,10 @@ impl Storage {
             if existing == *record {
                 return Ok(());
             }
+            self.ensure_recovery_evidence_superseded_locked(record.world_id)?;
             self.archive_sleep_locked(&existing)?;
         }
+        self.ensure_recovery_evidence_superseded_locked(record.world_id)?;
         durable_atomic_write(&path, &postcard::to_allocvec(record)?)
     }
 
@@ -329,6 +371,7 @@ impl Storage {
     pub fn clear_sleep_record(&self, world: WorldId) -> Result<(), StorageError> {
         let _guard = self.lock_world_transaction(world)?;
         self.ensure_no_device_retirement_locked(world)?;
+        self.ensure_recovery_evidence_superseded_locked(world)?;
         let path = self.control_path(world, "sleep.postcard");
         if canonical_file_exists(&path)? {
             self.archive_sleep_locked(&self.load_sleep_record(world)?)?;

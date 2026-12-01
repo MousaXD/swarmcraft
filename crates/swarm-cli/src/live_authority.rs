@@ -691,17 +691,9 @@ fn require_current_canonical_generation(
         Err(error) => return Err(error.into()),
     }
     require_conflict_free_live_history(storage, world)?;
-    match storage.load_recovery_promise(world) {
-        Ok(promise)
-            if (promise.ballot.target_epoch, promise.ballot.target_fencing_token)
-                > (proof.epoch.epoch_number, proof.epoch.fencing_token) =>
-        {
-            bail!("higher recovery promise fences the offered authority")
-        }
-        Ok(_) => {}
-        Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    storage
+        .require_recovery_transition_clear(&proof.epoch)
+        .context("durable recovery evidence fences the offered authority")?;
     require_live_recovery_reservation(storage, world, &proof.epoch)?;
     match storage.load_transfer_record(world) {
         Ok(transfer) => {

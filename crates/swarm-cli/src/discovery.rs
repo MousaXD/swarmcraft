@@ -802,13 +802,11 @@ fn canonical_recovery_promise_allows_freshness(
     authority_epoch: u64,
     fencing_token: u64,
 ) -> bool {
-    match storage.load_recovery_promise(world) {
-        Ok(promise) => {
-            (promise.ballot.target_epoch, promise.ballot.target_fencing_token) <= (authority_epoch, fencing_token)
-        }
-        Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    }
+    storage.load_epoch_record(world).is_ok_and(|epoch| {
+        epoch.epoch_number == authority_epoch
+            && epoch.fencing_token == fencing_token
+            && storage.require_recovery_transition_clear(&epoch).is_ok()
+    })
 }
 
 fn local_state_matches_freshness_challenge(
@@ -2681,6 +2679,8 @@ mod tests {
         membership1.signature.clear();
         a.sign_membership(&mut membership1).unwrap();
 
+        let checkpoint_source = tempfile::tempdir().unwrap();
+        fs::write(checkpoint_source.path().join("level.dat"), b"signed discovery recovery checkpoint").unwrap();
         for store in &stores {
             store.create_world(&metadata).unwrap();
             store
@@ -2694,9 +2694,28 @@ mod tests {
                 .unwrap();
             store.save_membership_record(&initial).unwrap();
             store.save_world_config(&config1).unwrap();
-            store.save_epoch_record(&epoch1).unwrap();
+            let mut snapshot = store
+                .snapshot_directory(
+                    checkpoint_source.path(),
+                    swarm_storage::SnapshotContext {
+                        world,
+                        snapshot_number: 1,
+                        epoch: epoch1.epoch_number,
+                        sequence: 1,
+                        previous_snapshot_hash: None,
+                        authority_peer_id: a.peer_id(),
+                        authority_public_key: a.public_key(),
+                    },
+                )
+                .unwrap();
+            a.sign_snapshot(&mut snapshot).unwrap();
+            epoch1.base_state_hash = snapshot.state_root;
+            epoch1.signature = a.sign(&epoch1.signing_bytes().unwrap());
+            store.publish_non_recovery_epoch_at(None, &epoch1).unwrap();
+            store.commit_snapshot(&snapshot).unwrap();
             store.save_membership_record(&membership1).unwrap();
         }
+        let base = stores[0].latest_snapshot(world).unwrap().unwrap();
 
         let stale = DiscoveryFreshnessChallengeV1 {
             protocol_version: PROTOCOL_VERSION,
@@ -2712,7 +2731,7 @@ mod tests {
             fencing_token: epoch1.fencing_token,
             config_sequence: config1.sequence,
             config_hash: config1.config_hash().unwrap(),
-            canonical_head: None,
+            canonical_head: discovery_head(&stores[0], world).unwrap(),
             issued_unix_ms: 1,
             expires_unix_ms: 2,
         };
@@ -2728,12 +2747,13 @@ mod tests {
             round: 1,
             candidate_peer_id: b.peer_id(),
             candidate_public_key: b.public_key(),
-            base_snapshot_hash: Hash32([39; 32]),
+            base_snapshot_hash: base.manifest_hash().unwrap(),
             base_state_hash: epoch1.base_state_hash,
             membership_hash: membership1.record_hash().unwrap(),
             signature: Vec::new(),
         };
         sign_recovery_ballot(&b, &mut ballot).unwrap();
+        let mut votes = Vec::new();
         for (store, voter) in [(&stores[1], &b), (&stores[2], &c)] {
             let mut vote = RecoveryVoteV1 {
                 protocol_version: PROTOCOL_VERSION,
@@ -2749,10 +2769,12 @@ mod tests {
             };
             sign_recovery_vote(voter, &mut vote).unwrap();
             assert_eq!(
-                store.promise_recovery_ballot(&ballot, &vote).unwrap(),
+                store.promise_recovery_ballot_at(&epoch1, &ballot, &vote).unwrap(),
                 swarm_storage::RecoveryPromiseResult::Accepted
             );
+            votes.push(vote);
         }
+        let certificate = swarm_protocol::RecoveryCertificateV1 { ballot: ballot.clone(), votes };
         assert!(!local_state_matches_freshness_challenge(&stores[1], &b, &stale).unwrap());
         assert!(!local_state_matches_freshness_challenge(&stores[2], &c, &stale).unwrap());
 
@@ -2760,11 +2782,11 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             world_id: world,
             epoch_number: ballot.target_epoch,
-            previous_epoch_hash: None,
+            previous_epoch_hash: Some(epoch1.record_hash().unwrap()),
             base_state_hash: epoch1.base_state_hash,
             authority_peer_id: b.peer_id(),
             authority_public_key: b.public_key(),
-            mode: EpochMode::Quorum,
+            mode: EpochMode::Recovery,
             fencing_token: ballot.target_fencing_token,
             reason: "durable freshness recovery".into(),
             signature: Vec::new(),
@@ -2781,11 +2803,16 @@ mod tests {
         config2.previous_config_hash = Some(config1.config_hash().unwrap());
         config2.signature.clear();
         sign_world_config(&b, &mut config2).unwrap();
-        for store in [&stores[1], &stores[2]] {
-            store.save_epoch_record(&epoch2).unwrap();
+        for (store, candidate) in [(&stores[1], true), (&stores[2], false)] {
+            let mut ordinary = epoch2.clone();
+            ordinary.mode = EpochMode::Quorum;
+            ordinary.signature = b.sign(&ordinary.signing_bytes().unwrap());
+            assert!(store.save_epoch_record(&ordinary).is_err());
+            store.publish_recovery_epoch_at(&epoch1, &epoch2, &certificate, candidate).unwrap();
             store.save_membership_record(&membership2).unwrap();
             store.save_world_config(&config2).unwrap();
             assert!(store.clear_recovery_promise_after_epoch_advance(world, epoch2.epoch_number).unwrap());
+            crate::migration::ensure_authority_artifacts(store, &b, &epoch2).unwrap();
         }
         let current = DiscoveryFreshnessChallengeV1 {
             protocol_version: PROTOCOL_VERSION,
@@ -2801,7 +2828,7 @@ mod tests {
             fencing_token: epoch2.fencing_token,
             config_sequence: config2.sequence,
             config_hash: config2.config_hash().unwrap(),
-            canonical_head: None,
+            canonical_head: discovery_head(&stores[1], world).unwrap(),
             issued_unix_ms: 3,
             expires_unix_ms: 4,
         };
@@ -2820,6 +2847,7 @@ mod tests {
         cached_public.membership_hash = membership2.record_hash().unwrap();
         cached_public.authority_epoch = epoch2.epoch_number;
         cached_public.fencing_token = epoch2.fencing_token;
+        cached_public.canonical_head = current.canonical_head;
         sign_world_announcement(&b, &mut cached_public).unwrap();
         assert!(published_announcement_is_current(&stores[1], &cached_public));
         for field in 0..5 {
@@ -2975,6 +3003,23 @@ mod recovery_freshness_fail_closed_tests {
         let temp = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp.path()).unwrap();
         let world = WorldId([0xb1; 32]);
+        assert!(!canonical_recovery_promise_allows_freshness(&storage, world, 1, 1));
+        let identity = PeerIdentity::from_secret_bytes([51; 32]);
+        let mut epoch = EpochRecordV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            epoch_number: 1,
+            previous_epoch_hash: None,
+            base_state_hash: swarm_protocol::Hash32([12; 32]),
+            authority_peer_id: identity.peer_id(),
+            authority_public_key: identity.public_key(),
+            mode: EpochMode::Quorum,
+            fencing_token: 1,
+            reason: "freshness fixture".into(),
+            signature: Vec::new(),
+        };
+        epoch.signature = identity.sign(&epoch.signing_bytes().unwrap());
+        storage.save_epoch_record(&epoch).unwrap();
         assert!(canonical_recovery_promise_allows_freshness(&storage, world, 1, 1));
 
         let metadata = storage.world_dir(world).join("metadata");

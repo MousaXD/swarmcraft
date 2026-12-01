@@ -68,7 +68,7 @@ impl Storage {
         replica_membership: Option<(Hash32, Hash32, swarm_protocol::PeerId)>,
     ) -> Result<SnapshotCommitTransaction, StorageError> {
         let guard = self.lock_world_transaction(manifest.world_id)?;
-        self.ensure_recovery_promise_superseded_locked(manifest.world_id)?;
+        self.ensure_recovery_evidence_superseded_locked(manifest.world_id)?;
         let current = self.load_or_initialize_canonical_head_locked(manifest.world_id)?;
         let previous = current.head;
         validate_direct_extension(previous, manifest)?;
