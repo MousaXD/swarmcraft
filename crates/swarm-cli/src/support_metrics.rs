@@ -330,13 +330,49 @@ fn typed<T: DeserializeOwned>(path: &Path, max: u64) -> Result<Option<T>> {
     bounded(path, max)?.map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into)).transpose()
 }
 
-fn load(paths: &DataPaths) -> Result<Store> {
-    if !entry(&paths.root, true, true)? || !entry(&paths.root.join(STATE_FILE), false, true)? {
-        return Ok(Store::default());
-    }
-    let state: Store = typed(&paths.root.join(STATE_FILE), MAX_STORE_BYTES)?.context("support store disappeared")?;
+// Linux pathname metadata can refer to an inode that has just been
+// unlinked by a legitimate atomic replacement. Validate and read the same
+// open file instead: an unlinked, held snapshot is not a hard-linked file.
+#[cfg(target_os = "linux")]
+fn read_open_store(file: File) -> Result<Store> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.mode() & 0o022 == 0 && meta.nlink() <= 1,
+        "unsafe writable or hard-linked support store"
+    );
+    ensure!(meta.uid() == crate::machine_hosting::linux::uid(), "support store owner mismatch");
+    let mut bytes = Vec::new();
+    file.take(MAX_STORE_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_STORE_BYTES, "oversized support store");
+    let state: Store = serde_json::from_slice(&bytes)?;
     state.validate()?;
     Ok(state)
+}
+
+fn load(paths: &DataPaths) -> Result<Store> {
+    if !entry(&paths.root, true, true)? {
+        return Ok(Store::default());
+    }
+    let path = paths.root.join(STATE_FILE);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
+            Ok(file) => read_open_store(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Store::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !entry(&path, false, true)? {
+            return Ok(Store::default());
+        }
+        let state: Store = typed(&path, MAX_STORE_BYTES)?.context("support store disappeared")?;
+        state.validate()?;
+        Ok(state)
+    }
 }
 
 fn lock(paths: &DataPaths, create: bool) -> Result<File> {
@@ -876,6 +912,71 @@ mod tests {
         change(&paths, None, true).unwrap();
         assert!(!append(&paths, enabled.revision, [event(Metric::CheckpointVerify, Outcome::Failed)]).unwrap());
         assert!(load(&paths).unwrap().events.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atomic_replacement_preserves_safe_open_snapshot_and_refuses_linked_or_writable_files() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(&temp);
+        let original = change(&paths, Some(true), false).unwrap();
+        let state_path = paths.root.join(STATE_FILE);
+        let old = File::open(&state_path).unwrap();
+        let next = change(&paths, Some(false), false).unwrap();
+        assert_eq!(old.metadata().unwrap().nlink(), 0);
+        let snapshot = read_open_store(old).unwrap();
+        assert!(snapshot.enabled);
+        assert_eq!(snapshot.revision, original.revision);
+        let current = load(&paths).unwrap();
+        assert!(!current.enabled);
+        assert_eq!(current.revision, next.revision);
+
+        let link = paths.root.join("hard-linked-support");
+        fs::hard_link(&state_path, &link).unwrap();
+        assert!(load(&paths).is_err());
+        fs::remove_file(link).unwrap();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(load(&paths).is_err());
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load(&paths).unwrap().revision, next.revision);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_atomic_publications_are_complete_validated_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(&temp);
+        let original = change(&paths, Some(true), false).unwrap();
+        let revision = original.revision;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let result = (|| -> Result<()> {
+                    for _ in 0..256 {
+                        ensure!(
+                            append(&paths, revision, [event(Metric::CheckpointVerify, Outcome::Completed)])?,
+                            "expected consent remains active"
+                        );
+                    }
+                    Ok(())
+                })();
+                done.store(true, std::sync::atomic::Ordering::Release);
+                result.unwrap();
+            });
+            let mut count = 0;
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let state = load(&paths).unwrap();
+                assert!(state.enabled);
+                assert_eq!(state.revision, revision);
+                assert!(state.events.len() >= count);
+                count = state.events.len();
+            }
+            writer.join().unwrap();
+        });
+        let state = load(&paths).unwrap();
+        assert_eq!(state.events.len(), MAX_EVENTS);
+        assert!(state.older_events_dropped);
     }
 
     #[test]

@@ -266,3 +266,32 @@ under the initial shell umask, and one LAN handshake timeout. The
 focused lost-device case passed under private umask 077, matching the
 hosted runner. The failed broad log is retained; this is not a claim of
 a clean local integration suite.
+
+## Sixth hosted run (0e456fe)
+
+[Run 46661284281](https://github.com/MousaXD/swarmcraft/actions/runs/46661284281)
+on `0e456fe7d198314bc286208c04fe61db2f6f98c4` passed 13/14
+execution jobs, independently verified all nine real JVM scenario labels
+and all eleven strict recovery cases, with no omitted cases. The aggregate
+correctly failed: the operational support integration test could not read
+its support store during live publication. All three fifth-run failed
+jobs now passed. Actual Fabric wrong-epoch, wrong-fence and regressing
+heartbeat rejection markers were retained, including 49 replay samples.
+Each signed runtime receipt proves old JVM exit before successor birth.
+Observed fault-to-old-exit / successor-route seconds: daemon crash
+0.370 / 39.077; quorum loss 9.422 / 47.889; daemon suspension
+6.264 / 48.366; stale replay 7.348 / 45.342; suspend/resume
+12.743 / 54.035. Single-runtime orphan and hung post-resume exit
+intervals were 425.596 and 403.095 ms.
+
+Isolated Linux reproduction observed 24,779 zero-link pathname metadata
+samples during ordinary atomic file replacement (751,200 one-link samples).
+The corrective support-store reader opens with O_NOFOLLOW and O_NONBLOCK,
+validates and reads the same held regular file descriptor, and accepts a
+safely unlinked snapshot while still refusing hard-linked, writable,
+wrong-owner, malformed or oversized files. The reader does not change
+collection consent or the revision barrier. Local 8/8 support unit tests,
+the exact failing real-daemon integration regression (including redaction,
+lease denial, signed checkpoint, restore and consent checks), and strict
+targeted Clippy passed. No platform outside Linux is claimed newly tested.
+The next exact-head hosted run must repeat all mandatory gates.

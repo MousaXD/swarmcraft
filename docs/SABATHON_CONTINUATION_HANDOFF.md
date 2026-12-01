@@ -621,3 +621,18 @@ Four scoped local code commits, not pushed:
   explicit denial observations after renewed mutual authentication.
   Preserve existing deadlines and all safety gates. Requalify exact
   source on free hosted runners; do not promote prior receipts.
+
+## 1 December: sixth hosted run and atomic support snapshot correction
+
+- [46661284281](https://github.com/MousaXD/swarmcraft/actions/runs/46661284281)
+  on 0e456fe: 13/14 execution jobs passed, nine actual JVM scenario labels
+  and 11/11 strict recovery independently verified, final aggregate failed
+  on operational support store unavailable during real daemon replication.
+  Earlier fifth-run failures cleared. See hosted qualification document
+  for exact fault, exit and successor observations.
+- Reproduced Linux zero-link stat race under legitimate atomic replacement.
+  Read and validate one no-follow open descriptor rather than separately
+  checking and opening a pathname; refuse unsafe links, permissions,
+  ownership, malformed and oversized inputs. Consent/revision gates intact.
+  Local 8/8 support tests and exact failed integration regression passed;
+  strict targeted Clippy passed. Requalify new exact head.
