@@ -60,6 +60,24 @@ Do not mix versions that use different local coordination rules.
   wait, not an exit-code sentinel; account-wide coordination and platform
   process-birth tracking are not yet claimed there.
 
+### Read-only ownership preflight
+
+On Linux, run the current build's `swarmcraft-runtime hosting-ownership`
+before a runtime qualification gate. This command inspects the trusted
+account-wide ownership record and existing lock without creating a profile,
+creating a missing lock, deleting a record, or admitting a runtime. A successful
+observation is not a reservation: the actual launch still performs its own
+locked admission. A same-boot ambiguous record is a refusal, not a signal to
+reset the record. If a reboot is necessary, it must be an operator-controlled
+reboot of the same machine after saving work.
+
+Consensus-only partition and recovery-certificate restart fixtures use a
+debug-only daemon option to omit the runtime supervisor. They still exercise
+real daemon transport, durable votes, epoch publication and authority permits;
+they do not exercise JVM launch, runtime termination or game routes. Actual
+runtime process gates perform the real account-wide ownership preflight and
+fail if admission is blocked.
+
 ## Automated evidence
 
 Linux tests use disposable roots and separate child-process handles to

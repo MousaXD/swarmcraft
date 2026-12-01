@@ -56,6 +56,13 @@ A replica accepts the lease only when protocol, membership, identity and generat
 
 The authority counts fresh acknowledgements from non-banned canonical members. A local `authority.permit` heartbeat is refreshed only while the required quorum is fresh.
 
+Acknowledgement freshness is measured from the outbound request's local
+monotonic send time, not the time its response arrives. A delayed response
+cannot restart a lease's freshness window. Current authority/generation and
+durable recovery fences are checked on acknowledgement; an old rejection
+cannot remove a newer unrelated acknowledgement. This is not a proof that a
+previous JVM has exited.
+
 The Fabric bridge watches this permit for multi-member worlds. If the permit stops changing, the Minecraft process is fenced and terminated rather than being allowed to continue writing as if it still held canonical authority.
 
 This permit is a local runtime enforcement mechanism. It does not replace the signed canonical epoch/lease state.
@@ -144,6 +151,23 @@ Once the candidate collects a quorum of valid votes matching the ballot, it buil
 The runtime validates the certificate shape against canonical membership and verifies the included signatures.
 
 The certificate is persisted **before** the new recovery epoch is promoted.
+
+Production recovery vote writes, certificate staging and direct successor
+publication revalidate the exact signed predecessor, canonical snapshot
+manifest and signed membership under the storage world transaction lock.
+Ordinary new checkpoint, membership prepare/record/descriptor, and transfer
+writes refuse an unresolved future recovery promise under that same lock.
+The checked publication path validates unique canonical voter signatures and
+the original majority threshold, and refuses to replace a different pending
+certificate. Local promotion additionally requires the candidate's exact
+durable vote in the certificate. Proof and successor publication are
+serialized; a crash between their durable writes leaves the proof staged.
+The caller still checks runtime eligibility, consent and payload integrity.
+A promise is consumed only after checking the actual signed accepted epoch
+and fencing token, and its exact signed bytes are archived before removal.
+These guards do not implement arbitrary conflicting-promise reconciliation,
+nor do they certify every non-recovery control transition or old-writer exit.
+
 
 That ordering matters: a crash after the certificate write but before epoch promotion can resume the exact durable signed ballot and certificate. The candidate still needs its matching local promise, the exact accepted predecessor, verified checkpoint, committed membership, visible quorum, runtime capability and local hosting consent. Every certificate signature is rechecked. Neither stored certificate presence nor restart grants a live permit.
 
