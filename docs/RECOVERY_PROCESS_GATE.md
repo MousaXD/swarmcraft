@@ -39,6 +39,14 @@ multi-test transcripts cannot qualify. Output includes the source revision,
 exact command, raw logs and per-second memory samples. Memory samples are
 diagnostic, not proof of admission or old-writer termination.
 
+The certificate-restart fixture also samples the disposable candidate's
+actual contribution check and host memory during critical waits. These are
+observer-side checks, not the daemon's own admission result. Initial and
+restarted daemon logs use separate files; the pre-crash candidate log is
+included in the transcript, and an early exit or timeout reports the relevant
+daemon log. The final restart marker follows the original authority's
+convergence and no-permit assertion, not merely candidate promotion.
+
 The extra completion markers are printed only after the corresponding
 existing scenario assertions succeed. The gate changes no authority,
 quorum, consent, resource or runtime ownership policy.

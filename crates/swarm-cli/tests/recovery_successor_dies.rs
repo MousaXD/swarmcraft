@@ -109,9 +109,15 @@ fn transport_address(peer: &PeerFixture) -> String {
     format!("/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{}", peer.port, peer.transport_peer)
 }
 
-fn spawn_daemon(peer: &PeerFixture, application_peers: &[String], pause_after_certificate: bool) -> ManagedChild {
-    let log_path = peer.paths.root.join("recovery-acceptance-daemon.log");
-    let log = fs::File::create(&log_path).unwrap();
+fn spawn_daemon(
+    peer: &PeerFixture,
+    application_peers: &[String],
+    pause_after_certificate: bool,
+    phase: &str,
+) -> ManagedChild {
+    // Keep the pre-crash log separate from the restarted process's log.
+    let log_path = peer.paths.root.join(format!("recovery-acceptance-daemon-{phase}.log"));
+    let log = fs::File::create_new(&log_path).unwrap();
     let log_err = log.try_clone().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_swarmcraft"));
     command
@@ -150,10 +156,28 @@ fn wait_until_with_daemon(
     label: &str,
     timeout: Duration,
     daemon: &mut ManagedChild,
+    peer: &PeerFixture,
+    world: WorldId,
     mut predicate: impl FnMut() -> bool,
 ) {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut next_sample = started;
     while Instant::now() < deadline {
+        if Instant::now() >= next_sample {
+            // Exercise the same consent/capacity check used by the daemon's
+            // readiness producer on this disposable profile. This observation
+            // is diagnostic only, not the daemon's actual admission decision.
+            let budget = swarm_cli::hosting_budget::require_contribution(&peer.paths, world)
+                .map(|_| "allowed".to_string())
+                .unwrap_or_else(|error| format!("denied: {error:#}"));
+            let memory = swarm_cli::hosting_budget::memory_snapshot();
+            eprintln!(
+                "RECOVERY_DIAGNOSTIC phase={label:?} elapsed_ms={} contribution_probe={budget:?} memory={memory:?}",
+                started.elapsed().as_millis(),
+            );
+            next_sample = Instant::now() + Duration::from_secs(1);
+        }
         if predicate() {
             return;
         }
@@ -407,35 +431,50 @@ fn formed_recovery_certificate_locks_value_until_certified_candidate_resumes() {
     let first_successor_id = survivors.iter().map(|peer| peer.identity.peer_id()).min().unwrap();
     let first_index = survivors.iter().position(|peer| peer.identity.peer_id() == first_successor_id).unwrap();
 
-    let mut daemon_a = spawn_daemon(&a, &[], false);
+    let mut daemon_a = spawn_daemon(&a, &[], false, "initial");
     thread::sleep(Duration::from_secs(1));
     let mut survivor_daemons = Vec::new();
     for (index, peer) in survivors.iter().enumerate() {
         let mut bootstraps = Vec::with_capacity(index + 1);
         bootstraps.push(a_addr.clone());
         bootstraps.extend(survivor_addrs.iter().take(index).cloned());
-        survivor_daemons.push(spawn_daemon(peer, &bootstraps, index == first_index));
+        survivor_daemons.push(spawn_daemon(peer, &bootstraps, index == first_index, "initial"));
         thread::sleep(Duration::from_millis(350));
     }
 
-    wait_until("initial five-member authority quorum permit", Duration::from_secs(30), || {
-        permit_generation(&a, world)
-            .is_some_and(|(epoch, fencing, heartbeat)| epoch == 1 && fencing == 1 && heartbeat >= 2)
-    });
+    wait_until_with_daemon(
+        "initial five-member authority quorum permit",
+        Duration::from_secs(30),
+        &mut daemon_a,
+        &a,
+        world,
+        || {
+            permit_generation(&a, world)
+                .is_some_and(|(epoch, fencing, heartbeat)| epoch == 1 && fencing == 1 && heartbeat >= 2)
+        },
+    );
     daemon_a.stop();
 
     let first_successor = survivors[first_index];
-    wait_until("first successor persisting round-one quorum certificate", Duration::from_secs(40), || {
-        first_successor.storage.load_recovery_certificate(world).is_ok_and(|certificate| {
-            certificate.ballot.round == 1 && certificate.ballot.candidate_peer_id == first_successor_id
-        })
-    });
+    wait_until_with_daemon(
+        "first successor persisting round-one quorum certificate",
+        Duration::from_secs(40),
+        &mut survivor_daemons[first_index],
+        first_successor,
+        world,
+        || {
+            first_successor.storage.load_recovery_certificate(world).is_ok_and(|certificate| {
+                certificate.ballot.round == 1 && certificate.ballot.candidate_peer_id == first_successor_id
+            })
+        },
+    );
     assert_eq!(first_successor.storage.load_epoch_record(world).unwrap().epoch_number, 1);
     survivor_daemons[first_index].stop();
     let chosen = first_successor.storage.load_recovery_certificate(world).unwrap();
     let original_promise = first_successor.storage.load_recovery_promise(world).unwrap();
     assert_eq!(chosen.ballot, original_promise.ballot);
     assert!(chosen.votes.contains(&original_promise.vote));
+    eprintln!("RECOVERY_DIAGNOSTIC pre-crash candidate log:\n{}", survivor_daemons[first_index].log());
 
     let remaining = survivors
         .iter()
@@ -464,11 +503,13 @@ fn formed_recovery_certificate_locks_value_until_certified_candidate_resumes() {
     // certificate must be sufficient to finish the exact value it previously won,
     // and every live voter must converge on that one Recovery epoch.
     let remaining_addrs = remaining.iter().map(|peer| transport_address(peer)).collect::<Vec<_>>();
-    let mut restarted_first = spawn_daemon(first_successor, &remaining_addrs, false);
+    let mut restarted_first = spawn_daemon(first_successor, &remaining_addrs, false, "restart");
     wait_until_with_daemon(
         "certified first successor resuming chosen recovery value",
         Duration::from_secs(40),
         &mut restarted_first,
+        first_successor,
+        world,
         || {
             first_successor.storage.load_epoch_record(world).is_ok_and(|record| {
                 record.epoch_number == 2
@@ -488,24 +529,31 @@ fn formed_recovery_certificate_locks_value_until_certified_candidate_resumes() {
             })
         })
     });
-    wait_until("resumed certified successor live permit", Duration::from_secs(30), || {
-        permit_generation(first_successor, world)
-            .is_some_and(|(epoch, fencing, heartbeat)| epoch == 2 && fencing == 2 && heartbeat >= 2)
-    });
+    wait_until_with_daemon(
+        "resumed certified successor live permit",
+        Duration::from_secs(30),
+        &mut restarted_first,
+        first_successor,
+        world,
+        || {
+            permit_generation(first_successor, world)
+                .is_some_and(|(epoch, fencing, heartbeat)| epoch == 2 && fencing == 2 && heartbeat >= 2)
+        },
+    );
     assert_eq!(first_successor.storage.load_recovery_certificate(world).unwrap(), chosen);
     for peer in &remaining {
         assert!(permit_generation(peer, world).is_none());
         assert_eq!(peer.storage.load_recovery_certificate(world).unwrap(), chosen);
     }
-    eprintln!("EXACT_DURABLE_CERTIFICATE_RESUMED");
-
     let authority_addr = transport_address(first_successor);
     let authority_bootstrap = vec![authority_addr];
-    let mut restarted_a = spawn_daemon(&a, &authority_bootstrap, false);
+    let mut restarted_a = spawn_daemon(&a, &authority_bootstrap, false, "restart");
     wait_until_with_daemon(
         "original stale authority adopting the chosen recovery value",
         Duration::from_secs(40),
         &mut restarted_a,
+        &a,
+        world,
         || {
             a.storage.load_epoch_record(world).is_ok_and(|record| {
                 record.epoch_number == 2 && record.fencing_token == 2 && record.authority_peer_id == first_successor_id
@@ -515,4 +563,5 @@ fn formed_recovery_certificate_locks_value_until_certified_candidate_resumes() {
     assert!(permit_generation(&a, world).is_none());
     restarted_a.stop();
     restarted_first.stop();
+    eprintln!("EXACT_DURABLE_CERTIFICATE_RESUMED");
 }
