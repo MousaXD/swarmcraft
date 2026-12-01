@@ -61,3 +61,41 @@ All 221 lightweight checks passed on isolated HEAD c1456a1 (54 release,
 checks passed. A Git merge-tree dry run with 63d0f4e reported no conflict.
 Actual integration and Rust compilation of the isolated test changes
 remain pending. No remote changes made during this follow-up.
+
+## Integrated qualification — 2026-12-01 07:07 +04
+
+At 07:02:21 the prior coordinator released its lock; Prime #2 acquired
+exclusive coordinator flock PID 1400365. The clean tracked integration
+baseline matched remote cb794a5. All four isolated commits cherry-picked
+without conflict as e77d036, f3b600a, 938ab9e and c8f65c4.
+
+Exact integrated revision `c8f65c41ce1c0751ada86b5452689aff218cca7e`:
+both Rust process test binaries compiled offline with the shared Cargo lock
+and one build job. The actual complete strict eight-case gate then passed
+with no skipped or omitted cases. Retained evidence:
+`/tmp/swarmcraft-prime2-full-gate.kX3ao6/evidence/result.json`
+(SHA256 `83f8334d248333db5cbc834c1189c140a90f773f2f330003e579a6474c503e00`).
+
+| Case | Result | Test time |
+| --- | --- | --- |
+| certificate-restart | PASS | 49.38s |
+| three | PASS | 20.17s |
+| five | PASS | 20.14s |
+| promise-fence | PASS | 27.54s |
+| membership-churn | PASS | 15.40s |
+| withdrawn-successors | PASS | 12.78s |
+| divergent-membership | PASS | 13.30s |
+| removed-voter | PASS | 11.74s |
+
+Every case's exact suite, name, marker, exit status and successful summary
+qualified. The report explicitly has full_matrix_qualified=true and
+not_run=[]. Candidate restart diagnostics ran and the final marker followed
+the stale predecessor convergence/no-permit assertion. Minimum sampled
+host available memory across the run was 4966 MiB. The 221 lightweight
+tests were repeated successfully on the integrated revision; workflow,
+version, Rust formatting and diff checks passed. No production Rust source
+changed from the prior coordinator's verified 63d0f4e code checkpoint.
+No further live Minecraft test was attempted: read-only ownership probe
+still refuses, with the unchanged ambiguous record hash
+7d3712784b1079b451a657218c7a02d8b136ced52553526faf91b95a0c635bbf.
+The outstanding real-runtime and external release gates remain open.
