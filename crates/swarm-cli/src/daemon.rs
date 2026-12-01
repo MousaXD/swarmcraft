@@ -1551,6 +1551,8 @@ fn sign_local_live_quorum_vote(
             return Ok(None);
         }
     }
+    swarm_cli::live_authority::require_conflict_free_live_history(storage, world)?;
+    swarm_cli::live_authority::require_live_recovery_reservation(storage, world, &epoch)?;
     let config = storage.load_world_config(world)?;
     verify_world_config_signature(&config)?;
     if config.authority_peer_id != epoch.authority_peer_id || config.authority_public_key != epoch.authority_public_key
@@ -7617,6 +7619,53 @@ mod live_quorum_vote_context_tests {
         assert!(sign_local_live_quorum_vote(&storage, &authority, PeerId([9; 32]), &challenge, 2_000)
             .unwrap()
             .is_none());
+
+        let signed = || sign_local_live_quorum_vote(&storage, &authority, requester.peer_id(), &challenge, 2_000);
+        let mut branch = swarm_protocol::SoloBranchV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            base_snapshot_hash: head.manifest_hash,
+            base_epoch: 1,
+            head_snapshot_hash: head.manifest_hash,
+            head_epoch: 1,
+            head_sequence: 1,
+            state_hash: snapshot.state_root,
+            authority_peer_id: authority.peer_id(),
+            authority_public_key: authority.public_key(),
+            signature: Vec::new(),
+        };
+        swarm_core::sign_solo_branch(&authority, &mut branch).unwrap();
+        storage.save_solo_branch(&branch).unwrap();
+        assert!(signed().is_err(), "remote voter must refuse a durable solo branch");
+        let branch_path = storage.world_dir(world).join("metadata/solo-branch.postcard");
+        std::fs::write(&branch_path, b"corrupt branch").unwrap();
+        assert!(signed().is_err(), "remote voter must refuse an unreadable solo branch");
+        std::fs::remove_file(branch_path).unwrap();
+        assert!(signed().unwrap().is_some());
+        let conflict = storage.preserve_solo_conflict(&branch).unwrap();
+        assert!(signed().is_err(), "remote voter must refuse unresolved conflict history");
+        std::fs::write(&conflict, b"corrupt conflict").unwrap();
+        assert!(signed().is_err(), "remote voter must refuse an unreadable conflict ledger");
+        std::fs::remove_file(conflict).unwrap();
+        assert!(signed().unwrap().is_some());
+
+        let mut reservation = swarm_protocol::AuthorityLeaseGrantV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            epoch: 2,
+            fencing_token: 2,
+            lease_duration_ms: 5_000,
+            authority_peer_id: requester.peer_id(),
+            authority_public_key: requester.public_key(),
+            nonce: [71; 32],
+            signature: Vec::new(),
+        };
+        requester.sign_lease(&mut reservation).unwrap();
+        storage.save_recovery_reservation(&reservation).unwrap();
+        assert!(signed().is_err(), "remote voter must refuse a higher recovery reservation");
+        let reservation_path = storage.world_dir(world).join("metadata/recovery-reservation.postcard");
+        std::fs::remove_file(reservation_path).unwrap();
+        assert!(signed().unwrap().is_some());
 
         let mut sleeping = SleepRecordV1 {
             protocol_version: PROTOCOL_VERSION,

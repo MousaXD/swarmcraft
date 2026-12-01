@@ -624,6 +624,40 @@ impl SignedLiveAuthoritySource {
     }
 }
 
+/// Apply the same durable conflict fence to local verification and remote voting.
+pub fn require_conflict_free_live_history(storage: &Storage, world: WorldId) -> Result<()> {
+    // Signed votes cannot silently hide a surviving solo branch or an
+    // unresolved conflict preserved on this device. A corrupt conflict
+    // ledger is also a denial, not an empty history.
+    if !storage.list_solo_conflicts(world)?.is_empty() {
+        bail!("unresolved solo world-history conflicts block the game route");
+    }
+    match storage.load_solo_branch(world) {
+        Ok(_) => bail!("solo-unreplicated world history cannot authorize a quorum game route"),
+        Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// A durable recovery reservation cannot authorize an older or conflicting authority.
+pub fn require_live_recovery_reservation(storage: &Storage, world: WorldId, epoch: &EpochRecordV1) -> Result<()> {
+    match storage.load_recovery_reservation(world) {
+        Ok(reservation) => {
+            swarm_core::verify_lease_signature(&reservation)?;
+            if (reservation.epoch, reservation.fencing_token) > (epoch.epoch_number, epoch.fencing_token)
+                || (reservation.epoch, reservation.fencing_token) == (epoch.epoch_number, epoch.fencing_token)
+                    && reservation.authority_peer_id != epoch.authority_peer_id
+            {
+                bail!("a recovery reservation fences this authority");
+            }
+        }
+        Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 /// Compare the entire accepted canonical generation and every durable fence
 /// both before and after verification. Never accept a missing/corrupt file as
 /// permission to fall back to an earlier epoch or a persisted Ready status.
@@ -656,17 +690,7 @@ fn require_current_canonical_generation(
         Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    // Signed votes cannot silently hide a surviving solo branch or an
-    // unresolved conflict preserved on this device. A corrupt conflict
-    // ledger is also a denial, not an empty history.
-    if !storage.list_solo_conflicts(world)?.is_empty() {
-        bail!("unresolved solo world-history conflicts block the game route");
-    }
-    match storage.load_solo_branch(world) {
-        Ok(_) => bail!("solo-unreplicated world history cannot authorize a quorum game route"),
-        Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    require_conflict_free_live_history(storage, world)?;
     match storage.load_recovery_promise(world) {
         Ok(promise)
             if (promise.ballot.target_epoch, promise.ballot.target_fencing_token)
@@ -678,20 +702,7 @@ fn require_current_canonical_generation(
         Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    match storage.load_recovery_reservation(world) {
-        Ok(reservation) => {
-            swarm_core::verify_lease_signature(&reservation)?;
-            if (reservation.epoch, reservation.fencing_token) > (proof.epoch.epoch_number, proof.epoch.fencing_token)
-                || (reservation.epoch, reservation.fencing_token)
-                    == (proof.epoch.epoch_number, proof.epoch.fencing_token)
-                    && reservation.authority_peer_id != proof.epoch.authority_peer_id
-            {
-                bail!("a recovery reservation fences this authority");
-            }
-        }
-        Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    require_live_recovery_reservation(storage, world, &proof.epoch)?;
     match storage.load_transfer_record(world) {
         Ok(transfer) => {
             swarm_core::verify_transfer_signature(&transfer)?;
