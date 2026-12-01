@@ -54,6 +54,31 @@ class LocalFirstPolicyTests(unittest.TestCase):
     def test_final_gate_requires_exact_sha(self):
         self.reject_change("required-validation.yml", 'test "$LOCAL_SHA" = "$GITHUB_SHA"', "true")
 
+    def test_commented_or_echoed_gate_commands_do_not_count(self):
+        for command in (
+            'test "$LOCAL_SHA" = "$GITHUB_SHA"',
+            'test "$PREFLIGHT_RESULT" = success',
+            'test "$NATIVE_RESULT" = success',
+        ):
+            for replacement in ("# " + command, "echo '" + command + "'"):
+                with self.subTest(command=command, replacement=replacement):
+                    self.reject_change("required-validation.yml", command, replacement)
+
+    def test_commented_attestation_and_runner_do_not_count(self):
+        self.reject_change("required-validation.yml", "LOCAL_SHA: ${{ inputs.local_validation_sha }}",
+                           "# LOCAL_SHA: ${{ inputs.local_validation_sha }}")
+        self.reject_change("release.yml", "runs-on: [self-hosted, linux, swarmcraft-release]",
+                           "# runs-on: [self-hosted, linux, swarmcraft-release]")
+
+    def test_commented_signing_commands_do_not_count(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        for command in (
+            "./scripts/ci-release/verify_windows_signing.ps1",
+            "run: bash scripts/ci-release/verify_macos_signing.sh",
+        ):
+            with self.subTest(command=command), self.assertRaises(SystemExit):
+                check_native_signing_receipts(release.replace(command, "# " + command, 1))
+
     def test_certification_is_manual_only(self):
         self.reject_change("three-machine-certification.yml", "on:\n", "on:\n  push:\n")
 

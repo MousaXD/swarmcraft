@@ -30,6 +30,16 @@ ALLOWED_EVENTS = {
 DOCS_IGNORE = {"docs/**", "*.md", "**/*.md"}
 
 
+def active_lines(text: str) -> str:
+    """Ignore comment-only lines, not the version comments on action pins."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def has_command_line(text: str, command: str) -> bool:
+    """Require the reviewed literal shell command, not a comment or echo."""
+    return any(line.strip() in (command, "run: " + command) for line in active_lines(text).splitlines())
+
+
 def top_level_block(text: str, name: str) -> str:
     """Require the repository's explicit, block-style workflow structure.
 
@@ -113,13 +123,15 @@ def check_local_first(path: Path, text: str) -> None:
         if set(blocks) != {"preflight", "native", "gate"}:
             fail(f"{path.name}: final validation must have preflight, native and gate jobs")
         preflight, native, gate = (blocks[n] for n in ("preflight", "native", "gate"))
-        for required in ('test "$LOCAL_SHA" = "$GITHUB_SHA"', "inputs.local_validation_sha"):
-            if required not in preflight:
-                fail(f"{path.name}: missing exact-SHA local-first attestation")
+        if not has_command_line(preflight, 'test "$LOCAL_SHA" = "$GITHUB_SHA"') or not any(
+            line.strip() == 'LOCAL_SHA: ${{ inputs.local_validation_sha }}' for line in preflight.splitlines()
+        ):
+            fail(f"{path.name}: missing exact-SHA local-first attestation")
         if "needs: preflight" not in native or "os: [windows-latest, macos-latest]" not in native:
             fail(f"{path.name}: native verification must follow preflight and use Windows/macOS only")
         if ("name: Required validation gate" not in gate or "needs: [preflight, native]" not in gate
-            or 'test "$PREFLIGHT_RESULT" = success' not in gate or 'test "$NATIVE_RESULT" = success' not in gate):
+            or not has_command_line(gate, 'test "$PREFLIGHT_RESULT" = success')
+            or not has_command_line(gate, 'test "$NATIVE_RESULT" = success')):
             fail(f"{path.name}: final status must require successful preflight and native verification")
     elif path.name in {"main-installers.yml", "release.yml"}:
         for job in ("linux", "fabric"):
@@ -145,7 +157,7 @@ def fail(message: str) -> None:
 
 
 def job_blocks(text: str) -> dict[str, str]:
-    lines = text.splitlines()
+    lines = active_lines(text).splitlines()
     in_jobs = False
     current: str | None = None
     blocks: dict[str, list[str]] = {}
@@ -267,7 +279,11 @@ def check_native_signing_receipts(release: str) -> None:
     ):
         block = blocks.get(name, "")
         upload = block.find("uses: actions/upload-artifact@")
-        check = block.find(command)
+        check = next(
+            (match.start() for match in re.finditer(r"(?m)^.*$", block)
+             if match.group().strip() in (command, "run: " + command)),
+            -1,
+        )
         if check < 0 or upload < 0 or check >= upload:
             fail(f"release.yml: {name} must verify exact staged package before artifact upload")
     if "EXPECTED_SIGNER_THUMBPRINT: ${{ steps.windows-signer.outputs.thumbprint }}" not in blocks["windows"]:
@@ -294,13 +310,15 @@ def main() -> None:
         WORKFLOWS / "release.yml", ("linux", "windows", "macos", "fabric", "publish")
     )
 
-    release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    release = active_lines((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
     check_native_signing_receipts(release)
     if "release_tag: ${{ github.ref_name }}" not in release:
         fail("release.yml must bind the exact tag name into release identity validation")
-    if "python3 scripts/check_release_credentials.py" not in release:
+    if not has_command_line(release, "python3 scripts/check_release_credentials.py"):
         fail("release.yml must fail closed through the production credential policy")
-    if 'test "$GITHUB_REF_TYPE" = tag' not in release or 'test "$LOCAL_SHA" = "$GITHUB_SHA"' not in release:
+    if not has_command_line(release, 'test "$GITHUB_REF_TYPE" = tag') or not has_command_line(
+        release, 'test "$LOCAL_SHA" = "$GITHUB_SHA"'
+    ):
         fail("release.yml must require a version tag and exact local-validation attestation")
     # Presence of credentials alone does not certify the produced binaries.
     # Verify Authenticode and Apple's developer identity/stapled tickets
