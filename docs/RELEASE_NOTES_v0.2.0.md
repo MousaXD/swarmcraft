@@ -2,7 +2,13 @@
 
 SwarmCraft 0.2.0 moves the project from its initial preview foundation toward a safer, more usable distributed-world runtime while preserving the core rule that stale, partitioned or failed peers must not silently rewrite canonical history.
 
-## Recovery ballots close the abandoned-successor liveness hole
+## Recovery ballots and abandoned successors
+
+> Current implementation clarification (2026-12-01): the historical description
+> below overstates cross-candidate liveness. The current durable promise rule
+> never permits changing an already promised candidate by raising the round.
+> An exact certified candidate can resume, but arbitrary abandoned/competing
+> promises remain unresolved. See [Authority recovery](AUTHORITY_RECOVERY.md).
 
 Crash recovery now uses signed, durable, monotonic recovery ballots instead of permanently locking one next-generation successor.
 

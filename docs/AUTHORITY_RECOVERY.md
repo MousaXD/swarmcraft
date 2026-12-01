@@ -128,8 +128,8 @@ A recovery promise prevents a peer from later helping an older/incompatible roun
 Important properties:
 
 - the round is monotonic for the same recovery base;
-- a higher valid round can supersede an abandoned earlier candidate/round;
-- old rounds become stale once an intersecting majority has moved forward;
+- a higher valid round can renew the same candidate on the same canonical base, but cannot change an already promised candidate identity;
+- a voter rejects stale rounds; an already formed certificate is not proved absent merely by observing a higher round;
 - a ballot on a different canonical base is not interchangeable with the current recovery attempt;
 - votes are signed and bound to the ballot/candidate/round.
 
@@ -145,7 +145,7 @@ The runtime validates the certificate shape against canonical membership and ver
 
 The certificate is persisted **before** the new recovery epoch is promoted.
 
-That ordering matters: a crash after the certificate write but before epoch promotion can retry safely without granting an older recovery round authority.
+That ordering matters: a crash after the certificate write but before epoch promotion can resume the exact durable signed ballot and certificate. The candidate still needs its matching local promise, the exact accepted predecessor, verified checkpoint, committed membership, visible quorum, runtime capability and local hosting consent. Every certificate signature is rechecked. Neither stored certificate presence nor restart grants a live permit.
 
 ---
 
@@ -184,15 +184,58 @@ This keeps three separate concepts distinct:
 
 ## What happens if the elected successor dies?
 
-This changed materially from v0.1.
+The current implementation deliberately locks an already accepted recovery
+value (candidate, key, canonical base and target generation), including when
+the candidate disappears. Raising the round does not authorize changing that
+value. The process-level `recovery_successor_dies` regression kills a candidate
+after it has persisted a majority certificate, verifies that another candidate
+cannot obtain a conflicting permit, restarts the certified candidate and
+requires the exact original certificate to be adopted. It does not demonstrate
+takeover by a different candidate while the certified one stays unavailable.
 
-The old preview could safely stall if a successor died after durable reservation but before recovery completed.
+A durable vote for the next generation also fences renewal of the predecessor's
+authority lease, even after voter restart. A dissenting voter does not count
+toward an old-generation lease or fresh game-route proof; independently signed
+majorities are still required. Corrupt or unreadable promises deny renewal.
 
-Current 0.2.x recovery uses monotonic ballots/promises. If an earlier recovery attempt is abandoned, a later valid candidate can propose a **strictly higher round on the same canonical base** and collect a new majority certificate.
+### Incomplete competing promises — unresolved boundary
 
-Majority intersection plus durable promises prevents the abandoned older round from later becoming valid again after an intersecting quorum has advanced.
+An interrupted election can persist minority promises without a locally
+available complete certificate. Absence of a certificate on the observing
+device does not prove that another device never collected one. In a three-voter
+world, for example, A's vote for candidate X may be the only such vote, or B
+may already have signed X as well. A cannot distinguish those histories by
+waiting for a timeout. Clearing its vote or allowing a new candidate at a
+higher round could destroy the majority-intersection protection.
 
-This behavior is covered by the process-level `recovery_successor_dies` acceptance test and is treated as a permanent regression gate.
+A safe continuation must distinguish a known certified value from an election
+for which no certificate can possibly exist. This requires a separately
+reviewed, durably recorded and authenticated reconciliation protocol; a new
+round, missing file, stale status, disconnected candidate or clock timeout is
+not such evidence. A valid exact-base majority certificate may provide a
+narrower reconciliation path for dissenting minority promises, but current
+direct and historical publication rules still reject some such local promises.
+Do not claim that this path is implemented for arbitrary conflicts.
+
+Before activating a reconciliation transition, independently verify:
+
+- one exact predecessor, checkpoint, signed voter set, generation and value;
+- non-equivocating durable votes and proof that previously issued votes cannot
+  form a competing certificate, including votes from unavailable peers;
+- serialization of snapshot publication, membership/transfer preparation and
+  recovery promises under the appropriate canonical transaction boundaries;
+- old-writer quiescence: voter lease expiry is not by itself proof of managed
+  Minecraft process exit, and delayed lease responses and permit watchdog
+  timing must be included in the proof;
+- preservation of signed evidence across interruption/restart and authenticated
+  replay, with no automatic timeout clearing or mixed-version bypass;
+- full negative process tests and independent real-machine partition,
+  predecessor-exit and saved-marker acceptance.
+
+Until that protocol is qualified, retain conflicting promises, withhold
+uncertified authority and offer the separately documented verified
+recovered-copy workflow when it applies. It creates a different private world,
+not a takeover of the original.
 
 ---
 

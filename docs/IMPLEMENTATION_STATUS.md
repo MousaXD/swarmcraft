@@ -102,7 +102,7 @@ One important safety limitation is intentional: a two-voter world cannot automat
 - Quorum-backed recovery election.
 - Durable signed recovery ballots and votes.
 - Persisted recovery certificates.
-- Later recovery rounds can supersede an abandoned successor while remaining anchored to the same canonical base.
+- Exact durable candidate/ballot/certificate resumption after restart; later rounds cannot change a promised candidate or canonical base. Arbitrary abandoned-value reconciliation is not implemented. Durable next-generation votes also fence predecessor lease renewal. See [Authority recovery](AUTHORITY_RECOVERY.md).
 - Recovery epoch replication.
 - Stale returning peers cannot continue writing with an old authority generation.
 - Three-daemon hard-kill recovery is a permanent process-level acceptance gate.
