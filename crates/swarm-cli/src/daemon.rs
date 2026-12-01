@@ -2515,12 +2515,14 @@ fn select_recovery_attempt(
     previous: &EpochRecordV1,
     candidates: &[AuthorityCandidate],
 ) -> Result<Option<RecoverySelection>> {
-    if elect_authority(candidates)? == identity.peer_id() {
+    let preferred = elect_authority(candidates)?;
+    if preferred == identity.peer_id() {
         return Ok(Some(RecoverySelection { required_certificate: None }));
     }
     if !candidates.iter().any(|candidate| {
         candidate.peer_id == identity.peer_id() && elect_authority(std::slice::from_ref(candidate)).is_ok()
     }) {
+        tracing::debug!(world = %previous.world_id, %preferred, "recovery ranking observes ready remote candidate while local candidate is unavailable");
         return Ok(None);
     }
 
@@ -2816,6 +2818,9 @@ fn drive_recovery_ballot(
         }
         promote_recovery_epoch(storage, identity, previous, latest, &certificate, wake)
     })?;
+    if selection.required_certificate.is_some() {
+        info!(%world, peer = %identity.peer_id(), round = ballot.round, epoch = next.epoch_number, "resumed exact certified recovery despite changed candidate ranking");
+    }
     if wake {
         finish_recovery_retry_sleep_cleanup(storage, &next, &certificate)?;
         clear_world_wake_request(paths, world)?;

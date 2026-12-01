@@ -13,14 +13,18 @@ use swarm_cli::{
     host_readiness,
     migration::{save_runtime_config, RuntimeLaunchConfig},
 };
-use swarm_core::{create_world_genesis_with_fingerprint, sign_world_config, DataPaths, PeerIdentity};
+use swarm_core::{
+    create_world_genesis_with_fingerprint, sign_recovery_ballot, sign_recovery_vote, sign_world_config, DataPaths,
+    PeerIdentity,
+};
 use swarm_network::load_or_create_transport_key;
 use swarm_protocol::{
-    AuthorityPolicyV1, EpochMode, EpochRecordV1, MembershipPolicyV1, MembershipRecordV1,
-    RuntimeCompatibilityManifestV1, SnapshotManifestV1, WorldConfigV1, WorldDescriptorV1, WorldId, WorldMemberV1,
-    WorldPresentationV1, WorldVisibilityV1, PROTOCOL_VERSION, STORAGE_SCHEMA_VERSION,
+    AuthorityPolicyV1, EpochMode, EpochRecordV1, MembershipPolicyV1, MembershipRecordV1, RecoveryBallotV1,
+    RecoveryCertificateV1, RecoveryVoteV1, RuntimeCompatibilityManifestV1, SnapshotManifestV1, WorldConfigV1,
+    WorldDescriptorV1, WorldId, WorldMemberV1, WorldPresentationV1, WorldVisibilityV1, PROTOCOL_VERSION,
+    STORAGE_SCHEMA_VERSION,
 };
-use swarm_storage::{SnapshotContext, Storage, WorldMetadataV1};
+use swarm_storage::{RecoveryPromiseResult, SnapshotContext, Storage, WorldMetadataV1};
 use tempfile::TempDir;
 
 const WAIT_STEP: Duration = Duration::from_millis(200);
@@ -127,7 +131,7 @@ fn spawn_daemon(
         .arg("--test-consensus-only")
         .arg("--listen")
         .arg(format!("/ip4/127.0.0.1/udp/{}/quic-v1", peer.port))
-        .env("RUST_LOG", "info")
+        .env("RUST_LOG", if phase == "changed-rank" { "info,swarmcraft::daemon=debug" } else { "info" })
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
     // Explicit world peers authenticate as applications, never as bootstrap
@@ -301,6 +305,15 @@ fn permit_generation(peer: &PeerFixture, world: WorldId) -> Option<(u64, u64, u6
 
 #[test]
 fn formed_recovery_certificate_locks_value_until_certified_candidate_resumes() {
+    recovery_successor_case(false);
+}
+
+#[test]
+fn staged_certificate_resumes_when_a_higher_ranked_candidate_is_ready() {
+    recovery_successor_case(true);
+}
+
+fn recovery_successor_case(changed_ranking: bool) {
     if !hosting_capacity_for_process_test() {
         return;
     }
@@ -423,6 +436,11 @@ fn formed_recovery_certificate_locks_value_until_certified_candidate_resumes() {
     };
     for peer in peers {
         install_canonical_replica(peer, &seed);
+    }
+
+    if changed_ranking {
+        assert_staged_certificate_resumes_with_higher_rank(&seed, [&b, &c, &d, &e]);
+        return;
     }
 
     let a_addr = transport_address(&a);
@@ -564,4 +582,141 @@ fn formed_recovery_certificate_locks_value_until_certified_candidate_resumes() {
     restarted_a.stop();
     restarted_first.stop();
     eprintln!("EXACT_DURABLE_CERTIFICATE_RESUMED");
+}
+
+fn assert_staged_certificate_resumes_with_higher_rank(
+    seed: &CanonicalReplicaSeed<'_>,
+    mut survivors: [&PeerFixture; 4],
+) {
+    survivors.sort_by_key(|peer| peer.identity.peer_id());
+    let [preferred, candidate, voter, _offline] = survivors;
+    let world = seed.metadata.world_id;
+    let previous = seed.epoch;
+    let membership = candidate.storage.load_membership_record(world).unwrap();
+    let mut ballot = RecoveryBallotV1 {
+        protocol_version: PROTOCOL_VERSION,
+        world_id: world,
+        base_epoch: previous.epoch_number,
+        base_fencing_token: previous.fencing_token,
+        target_epoch: previous.epoch_number + 1,
+        target_fencing_token: previous.fencing_token + 1,
+        round: 1,
+        candidate_peer_id: candidate.identity.peer_id(),
+        candidate_public_key: candidate.identity.public_key(),
+        base_snapshot_hash: seed.manifest.manifest_hash().unwrap(),
+        base_state_hash: seed.manifest.state_root,
+        membership_hash: membership.record_hash().unwrap(),
+        signature: Vec::new(),
+    };
+    sign_recovery_ballot(&candidate.identity, &mut ballot).unwrap();
+    let mut votes = Vec::new();
+    // Seed a genuine chosen majority and exact local promises, not a
+    // fabricated permit. The predecessor and fourth survivor stay offline.
+    for peer in [candidate, preferred, voter] {
+        let mut vote = RecoveryVoteV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            ballot_hash: ballot.ballot_hash().unwrap(),
+            base_epoch: ballot.base_epoch,
+            target_epoch: ballot.target_epoch,
+            round: ballot.round,
+            candidate_peer_id: ballot.candidate_peer_id,
+            voter_peer_id: peer.identity.peer_id(),
+            voter_public_key: peer.identity.public_key(),
+            signature: Vec::new(),
+        };
+        sign_recovery_vote(&peer.identity, &mut vote).unwrap();
+        assert_eq!(
+            peer.storage.promise_recovery_ballot_at(previous, &ballot, &vote).unwrap(),
+            RecoveryPromiseResult::Accepted
+        );
+        votes.push(vote);
+    }
+    let proof = RecoveryCertificateV1 { ballot, votes };
+    candidate.storage.stage_recovery_certificate_at(previous, &proof, &candidate.identity, true).unwrap();
+    let original_promise = candidate.storage.load_recovery_promise(world).unwrap();
+    // Keep the certified candidate ineligible until its own daemon has
+    // actually observed a visible quorum with the higher-ranked peer ready.
+    swarm_cli::hosting_budget::set_contribution(&candidate.paths, world, 0).unwrap();
+    let mut preferred_daemon = spawn_daemon(preferred, &[], false, "rank-preferred");
+    let mut voter_daemon = spawn_daemon(voter, &[transport_address(preferred)], false, "rank-voter");
+    let mut candidate_daemon =
+        spawn_daemon(candidate, &[transport_address(preferred), transport_address(voter)], false, "changed-rank");
+    let log_path = candidate_daemon.log_path.clone();
+    let preferred_id = preferred.identity.peer_id().to_string();
+    wait_until_with_daemon(
+        "certified candidate observing higher-ranked ready peer with visible quorum",
+        Duration::from_secs(40),
+        &mut candidate_daemon,
+        candidate,
+        world,
+        || {
+            fs::read_to_string(&log_path).unwrap().lines().any(|line| {
+                line.contains("recovery ranking observes ready remote candidate while local candidate is unavailable")
+                    && line.contains(&preferred_id)
+            })
+        },
+    );
+    for peer in [preferred, candidate, voter] {
+        assert_eq!(peer.storage.load_epoch_record(world).unwrap(), *previous);
+        assert!(permit_generation(peer, world).is_none());
+    }
+    assert_eq!(candidate.storage.load_recovery_promise(world).unwrap(), original_promise);
+    assert_eq!(candidate.storage.load_pending_recovery_certificate(previous).unwrap(), Some(proof.clone()));
+    // Normal consent update invalidates readiness. Re-record the existing
+    // test-only runtime proof via the same fixture used by the original gate.
+    configure_host_capability(candidate, world);
+    wait_until_with_daemon(
+        "exact certified recovery publication under changed ranking",
+        Duration::from_secs(40),
+        &mut candidate_daemon,
+        candidate,
+        world,
+        || {
+            candidate.storage.load_epoch_record(world).is_ok_and(|record| {
+                record.epoch_number == 2
+                    && record.fencing_token == 2
+                    && record.authority_peer_id == candidate.identity.peer_id()
+                    && record.mode == EpochMode::Recovery
+            })
+        },
+    );
+    wait_until("both other live voters adopting exact recovery value", Duration::from_secs(40), || {
+        [preferred, voter].iter().all(|peer| {
+            peer.storage.load_epoch_record(world).is_ok_and(|record| {
+                record.epoch_number == 2
+                    && record.fencing_token == 2
+                    && record.authority_peer_id == candidate.identity.peer_id()
+            })
+        })
+    });
+    wait_until_with_daemon(
+        "certified successor live permit after changed ranking",
+        Duration::from_secs(30),
+        &mut candidate_daemon,
+        candidate,
+        world,
+        || {
+            permit_generation(candidate, world)
+                .is_some_and(|(epoch, fence, heartbeat)| epoch == 2 && fence == 2 && heartbeat >= 2)
+        },
+    );
+    for peer in [candidate, preferred, voter] {
+        assert_eq!(peer.storage.load_recovery_certificate(world).unwrap(), proof);
+        if peer.identity.peer_id() != candidate.identity.peer_id() {
+            assert!(permit_generation(peer, world).is_none());
+        }
+    }
+    // Wait for the actual permit before reading the log: the epoch can
+    // become visible immediately before the promotion diagnostic is emitted.
+    // An ordinary ranking win is not evidence of the path under test.
+    assert!(
+        candidate_daemon.log().contains("resumed exact certified recovery despite changed candidate ranking"),
+        "changed-ranking override was not exercised:\n{}",
+        candidate_daemon.log()
+    );
+    candidate_daemon.stop();
+    preferred_daemon.stop();
+    voter_daemon.stop();
+    eprintln!("EXACT_CERTIFIED_CHANGED_RANK_RESUMED");
 }
