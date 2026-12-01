@@ -50,6 +50,11 @@ minority dissent; no integration files were edited by this continuation.
   shared Cargo lock. All 15 tests passed (including the new replay
   regression). Evidence /tmp/swarmcraft-prime2-permit-rust.dWAAZK/result.log.
   This is scoped module evidence, not a whole-Cargo or live-runtime build.
+  The exact same new regression was inserted into a disposable copy of
+  the original 2088e03 module and compiled against the same real dependency
+  artifacts: it FAILED at the replay refusal assertion (exit 101),
+  independently reproducing the old false acceptance. Retained log:
+  /tmp/swarmcraft-prime2-permit-before-after.I8VVnN/original.log.
 - 54 release tests, workflow/version checks, CLI formatting and diff
   checks passed. No hosted CI or release mutation.
 
