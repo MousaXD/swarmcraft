@@ -907,36 +907,7 @@ impl SwarmNode {
                                         .send_request(&peer, WireRequest::HelloProof(Box::new(proof)));
                                 }
                                 WireRequest::HelloProof(proof) => {
-                                    let expected = self.pending_challenges.remove(&peer);
-                                    let Some((challenge_connection, expected_challenge, _issued_at)) = expected else {
-                                        let _ = self.respond(
-                                            channel,
-                                            WireResponse::Error {
-                                                code: "PEER_AUTHENTICATION_FAILED".into(),
-                                                message: "no live receiver challenge exists for this proof".into(),
-                                            },
-                                        );
-                                        continue;
-                                    };
-                                    if challenge_connection != connection_id
-                                        || self.active_connections.get(&peer).is_none_or(|active| *active != connection_id)
-                                        || self.connection_counts.get(&peer).copied() != Some(1)
-                                    {
-                                        let _ = self.respond(
-                                            channel,
-                                            WireResponse::Error {
-                                                code: "PEER_AUTHENTICATION_FAILED".into(),
-                                                message: "connection was replaced before proof verification".into(),
-                                            },
-                                        );
-                                        continue;
-                                    }
-                                    match verify_peer_hello_proof(
-                                        &proof,
-                                        expected_challenge,
-                                        &peer,
-                                        self.swarm.local_peer_id(),
-                                    ) {
+                                    match self.verify_pending_auth_proof(peer, connection_id, &proof) {
                                         Ok(()) => {
                                             self.authenticated.insert(peer, (proof.hello.peer_id, connection_id, proof.hello.capabilities.clone()));
                                             self.game_authenticated.write().expect("game auth registry poisoned").insert(peer, proof.hello.peer_id);
@@ -1182,6 +1153,32 @@ impl SwarmNode {
         }
     }
 
+    fn verify_pending_auth_proof(
+        &mut self,
+        peer: TransportPeerId,
+        connection_id: ConnectionId,
+        proof: &crate::wire::PeerHelloProofV1,
+    ) -> Result<()> {
+        let (challenge_connection, expected_challenge, issued_at) = self
+            .pending_challenges
+            .get(&peer)
+            .copied()
+            .ok_or_else(|| anyhow!("no live receiver challenge exists for this proof"))?;
+        if challenge_connection != connection_id
+            || self.active_connections.get(&peer).is_none_or(|active| *active != connection_id)
+            || self.connection_counts.get(&peer).copied() != Some(1)
+            || auth_challenge_expired(issued_at, Instant::now())
+        {
+            return Err(anyhow!("connection was replaced or challenge expired before proof verification"));
+        }
+        // Reject stale or invalid proofs without consuming the current
+        // challenge or resetting its deadline. Only a verified proof may
+        // consume it; silent/invalid peers still expire under existing limits.
+        verify_peer_hello_proof(proof, expected_challenge, &peer, self.swarm.local_peer_id())?;
+        self.pending_challenges.remove(&peer);
+        Ok(())
+    }
+
     fn issue_auth_challenge(&mut self, peer: TransportPeerId, connection_id: ConnectionId) -> Result<()> {
         let mut challenge = [0_u8; 32];
         OsRng.fill_bytes(&mut challenge);
@@ -1324,6 +1321,59 @@ fn transport_peer_from_address(address: &Multiaddr) -> Option<TransportPeerId> {
 #[cfg(test)]
 mod connectivity_path_tests {
     use super::*;
+    use ed25519_dalek::Signer;
+    use swarm_protocol::peer_id_from_public_key;
+
+    fn signed_hello() -> (PeerHelloV1, SigningKey) {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let public_key = key.verifying_key().to_bytes();
+        let mut hello = PeerHelloV1 {
+            peer_id: peer_id_from_public_key(&public_key),
+            public_key,
+            protocol_versions: vec![PROTOCOL_VERSION],
+            capabilities: vec!["snapshot-replication-v1".into()],
+            nonce: [7; 32],
+            signature: Vec::new(),
+        };
+        hello.signature = key.sign(&hello.signing_bytes().unwrap()).to_bytes().to_vec();
+        (hello, key)
+    }
+
+    #[tokio::test]
+    async fn rejected_proof_preserves_current_challenge_and_deadline() {
+        let (hello, key) = signed_hello();
+        let mut node = SwarmNode::new(Keypair::generate_ed25519(), hello.clone(), key.clone()).unwrap();
+        let peer = Keypair::generate_ed25519().public().to_peer_id();
+        let local = *node.swarm.local_peer_id();
+        let active = ConnectionId::new_unchecked(11);
+        let superseded = ConnectionId::new_unchecked(10);
+        let challenge = [9; 32];
+        let issued = Instant::now();
+        let pending = (active, challenge, issued);
+        node.active_connections.insert(peer, active);
+        node.connection_counts.insert(peer, 1);
+        node.pending_challenges.insert(peer, pending);
+        let valid = build_peer_hello_proof(&hello, &key, challenge, &peer, &local).unwrap();
+        let stale = build_peer_hello_proof(&hello, &key, [8; 32], &peer, &local).unwrap();
+        let mut invalid = valid.clone();
+        invalid.signature[0] ^= 1;
+        for (connection, proof) in [(superseded, &valid), (active, &stale), (active, &invalid)] {
+            assert!(node.verify_pending_auth_proof(peer, connection, proof).is_err());
+            assert_eq!(node.pending_challenges.get(&peer), Some(&pending));
+            assert!(node.application_peer(&peer).is_none());
+        }
+        node.verify_pending_auth_proof(peer, active, &valid).unwrap();
+        assert!(!node.pending_challenges.contains_key(&peer));
+        assert!(node.verify_pending_auth_proof(peer, active, &valid).is_err());
+
+        let expired = (active, challenge, Instant::now() - AUTH_CHALLENGE_TIMEOUT);
+        node.pending_challenges.insert(peer, expired);
+        assert!(node.verify_pending_auth_proof(peer, active, &valid).is_err());
+        assert_eq!(node.pending_challenges.get(&peer), Some(&expired));
+        node.expire_stale_auth_challenges();
+        assert!(!node.pending_challenges.contains_key(&peer));
+        assert!(!node.active_connections.contains_key(&peer));
+    }
 
     #[test]
     fn bootstrap_and_relay_infrastructure_are_isolated_from_application_paths() {
