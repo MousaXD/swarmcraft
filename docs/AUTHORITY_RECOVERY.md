@@ -294,6 +294,14 @@ not belong to a voter included in the competing certificate. This does not
 authorize a new vote, arbitrary conflict resolution, or takeover without a
 known certificate.
 
+A separately scoped [certificate-exclusion reference](rfcs/recovery-certificate-exclusion.md)
+now specifies a conservative bound over irreversible frozen reports from the
+original voter set, including all missing voters and superseded rounds. Its
+finite model validates one possible no-known-certificate path under a fixed
+canonical base and ideal durable authenticated journals. It does not implement
+production freeze records, a new voting phase, mixed-version fencing or
+old-writer quiescence, and does not authorize clearing real promises.
+
 Before activating a reconciliation transition, independently verify:
 
 - one exact predecessor, checkpoint, signed voter set, generation and value;
