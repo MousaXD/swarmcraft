@@ -215,6 +215,7 @@ fi
 echo "AGENT6_ORPHAN_FENCE=PASS old_java_pid=$OLD_JAVA_PID daemon_pid=$DAEMON_PID sentinel=preserved"
 
 if [[ -n "$EVIDENCE" ]]; then
+  python3 scripts/ci-p0/runtime_identity.py stamp "$EVIDENCE/orphan/resume-request.json"
   python3 scripts/ci-p0/runtime_identity.py signal "$EVIDENCE/orphan/identity.json" CONT
   wait "$OBSERVER_PID"
   OBSERVER_PID=""
@@ -275,6 +276,7 @@ if [[ -n "$EVIDENCE" ]]; then
   echo "AGENT6_HUNG_SHUTDOWN_FENCE=PASS world=$WORLD"
   # The timeout did not confirm a save. Observe actual exit after resuming,
   # and reject a manufactured canonical checkpoint or signed sleep record.
+  python3 scripts/ci-p0/runtime_identity.py stamp "$EVIDENCE/hung/resume-request.json"
   python3 scripts/ci-p0/runtime_identity.py signal "$EVIDENCE/hung/identity.json" CONT
   wait "$OBSERVER_PID"
   OBSERVER_PID=""

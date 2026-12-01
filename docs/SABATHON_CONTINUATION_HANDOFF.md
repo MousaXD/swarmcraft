@@ -581,3 +581,27 @@ Four scoped local code commits, not pushed:
   unrelated disposable process checked during hung-runtime fault.
 - Exact candidate rerun required; no promotion of past receipts, no
   change to acceptance tracker, field/native or release authority.
+
+
+## 1 December: complete fourth hosted run and strengthened final receipts
+
+- [46653169491](https://github.com/MousaXD/swarmcraft/actions/runs/46653169491)
+  passed every job plus aggregate on e405149d. Independent receipt
+  verification: 11/11 strict recovery, 9/9 runtime labels. Storage 178,
+  CLI lib/bins 291, player/control 16, other CLI integration 137,
+  network/core/consensus/protocol/etc. 359 enabled top-level tests,
+  excluding nested libtest and separately repeated strict matrix cases;
+  total 981, zero failed, 20 separately ignored out-of-scope cases.
+  Fabric, dependency audits, formatting, strict lints and all verifier
+  suites passed. See P0 hosted qualification document for exact timings.
+- All five signed fault variants prove original JVM exit before successor
+  birth, exact signed recovery and three-way signed checkpoint convergence.
+  Orphan/relaunch and hung checkpoint refusal including unrelated process
+  survival passed. No physical-machine or authenticated gameplay claim.
+- Follow-up extends actual negative replay variants, terminal heartbeat/
+  deadline receipts, post-expiry suspended-JVM replay and exact retired
+  signed checkpoint rejection by the real canonical publication boundary.
+  Current-head final receipts and job URLs belong on PR #143; do not
+  treat earlier green evidence as a pass of this changed source.
+- Preserve historical failure runs and all authority, resource, consent,
+  process ownership and canonical publication gates. No merge/release.

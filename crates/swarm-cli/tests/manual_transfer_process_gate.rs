@@ -856,10 +856,29 @@ mod hosted_live {
             .contains(&fault.as_str()));
         let mut observer = None;
         if let Some(root) = &p0_evidence {
+            // Capture the last observed positive application operation and
+            // exact canonical boundary before faulting the genuinely live host.
+            let live_endpoint = verified_route(&carol, world, &bob, 2, &peers);
+            assert_eq!(live_endpoint, endpoint);
+            minecraft_status(&live_endpoint);
+            let last_route = run_cli_ok(&carol, &["world", "game-route-status", &world_id, "--json"]);
+            let last_status: GameRouteStatusV1 = serde_json::from_str(&last_route).unwrap();
+            assert!(last_status.route_verified && last_status.server_ready && last_status.quorum_verified);
+            assert_eq!(last_status.authority_peer_id.as_deref(), Some(bob.identity.peer_id().to_string().as_str()));
+            assert_eq!(last_status.epoch, Some(2));
+            assert_eq!(last_status.snapshot_hash.as_deref(), Some(accepted.to_string().as_str()));
+            fs::write(root.join("old-last-route.json"), last_route).unwrap();
             // Kill only the old authority daemon, not its process group or JVM.
             // The independent pidfd observer must already hold the live JVM.
             let record = bob.paths.root.join("control").join(world.to_hex()).join("runtime-process.json");
             let observer_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/ci-p0/runtime_identity.py");
+            assert!(Command::new("python3")
+                .arg(&observer_script)
+                .arg("stamp")
+                .arg(root.join("old-last-operation.json"))
+                .status()
+                .unwrap()
+                .success());
             let child = Command::new("python3")
                 .arg(&observer_script)
                 .arg("observe")
@@ -947,6 +966,32 @@ mod hosted_live {
                     .unwrap()
                     .success());
                 fs::write(root.join("suspended-route.json"), serde_json::to_vec_pretty(&denied).unwrap()).unwrap();
+                // Explicitly re-publish the exact captured old permit after
+                // the observation deadline, while the JVM remains suspended.
+                assert!(Command::new("python3")
+                    .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/ci-p0/replay_permit.py"))
+                    .arg(swarm_cli::authority_permit::permit_path(&bob.paths, world))
+                    .arg(root.join("old-permit.txt"))
+                    .arg(root.join("old-jvm"))
+                    .arg(root.join("expired-replay.json"))
+                    .arg("--expired-once")
+                    .status()
+                    .unwrap()
+                    .success());
+                let after_replay: GameRouteStatusV1 = serde_json::from_slice(
+                    &run_cli(&carol, &["world", "game-route-status", &world_id, "--json"]).stdout,
+                )
+                .unwrap();
+                assert!(!after_replay.route_verified && !after_replay.server_ready);
+                fs::write(root.join("expired-replay-route.json"), serde_json::to_vec_pretty(&after_replay).unwrap())
+                    .unwrap();
+                assert!(Command::new("python3")
+                    .arg(&observer_script)
+                    .arg("stamp")
+                    .arg(root.join("resume-request.json"))
+                    .status()
+                    .unwrap()
+                    .success());
                 assert!(Command::new("python3")
                     .arg(&observer_script)
                     .arg("signal")
@@ -1077,6 +1122,61 @@ mod hosted_live {
             )
             .unwrap();
             fs::write(root.join("old-operation-denial.txt"), denied.stderr).unwrap();
+            let returned_route = run_cli(&bob, &["world", "game-route-status", &world_id, "--json"]);
+            let returned_status: GameRouteStatusV1 = serde_json::from_slice(&returned_route.stdout).unwrap();
+            assert!(
+                !returned_status.route_verified
+                    || (returned_status.epoch == Some(epoch.epoch_number)
+                        && returned_status.fencing_token == Some(epoch.fencing_token)
+                        && returned_status.authority_peer_id.as_deref()
+                            == Some(alice.identity.peer_id().to_string().as_str()))
+            );
+            fs::write(root.join("old-reconnected-route.json"), returned_route.stdout).unwrap();
+            // On the actual recovered world, attempt a structurally valid
+            // direct extension of each current head, genuinely signed by the
+            // retired authority. The same production canonical publication
+            // boundary used by migration must reject the old generation.
+            let predecessor: EpochRecordV1 =
+                serde_json::from_slice(&fs::read(root.join("old-epoch.json")).unwrap()).unwrap();
+            let mut checkpoint_denials = Vec::new();
+            for peer in peers {
+                assert_eq!(peer.storage.load_epoch_record(world).unwrap(), epoch);
+                let before = peer.storage.canonical_snapshot_head(world).unwrap();
+                let mut stale = peer.storage.latest_snapshot(world).unwrap().unwrap();
+                stale.previous_snapshot_hash = Some(stale.manifest_hash().unwrap());
+                stale.snapshot_number += 1;
+                stale.sequence += 1;
+                stale.epoch = predecessor.epoch_number;
+                bob.identity.sign_snapshot(&mut stale).unwrap();
+                swarm_core::verify_snapshot_signature(&stale).unwrap();
+                let result = peer.storage.commit_snapshot_fenced(
+                    &stale,
+                    swarm_storage::SnapshotCommitFence {
+                        expected_epoch: predecessor.epoch_number,
+                        expected_fencing_token: predecessor.fencing_token,
+                        expected_head: before.head,
+                    },
+                );
+                assert!(
+                    matches!(result, Err(swarm_storage::StorageError::SnapshotFenceMismatch { .. })),
+                    "retired signed direct extension was not rejected by generation fence: {result:?}"
+                );
+                let after = peer.storage.canonical_snapshot_head(world).unwrap();
+                assert_eq!(before, after, "rejected old publication altered canonical head");
+                checkpoint_denials.push(serde_json::json!({
+                    "peer": peer.identity.peer_id(),
+                    "old_signed_manifest": stale,
+                    "before": before,
+                    "after": after,
+                    "denial": result.unwrap_err().to_string(),
+                }));
+            }
+            fs::write(
+                root.join("stale-checkpoint-denials.json"),
+                serde_json::to_vec_pretty(&checkpoint_denials).unwrap(),
+            )
+            .unwrap();
+            println!("\nP0_STALE_CHECKPOINT_REJECTED");
             println!("\nP0_OLD_HOST_RECONNECT_FENCED");
             Some(returned)
         } else {

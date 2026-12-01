@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import os
-from qualification import SUITES, SIGNED_FAULTS, RUNTIME_SCENARIOS, digest, file_manifest, verify_suite, verify_exit, BUNDLE_FILES, fabric_bundle_receipt, create_fabric_bundle
+from qualification import SUITES, SIGNED_FAULTS, RUNTIME_SCENARIOS, digest, file_manifest, verify_suite, verify_exit, verify_terminal_evidence, verify_resume_exit, BUNDLE_FILES, fabric_bundle_receipt, create_fabric_bundle
 
 SHA = "a" * 40
 
@@ -117,3 +117,36 @@ class EvidenceTests(unittest.TestCase):
         death["machine_id_sha256"] = "b"
         (p / "exit.json").write_text(json.dumps(death))
         with self.assertRaises(ValueError): verify_exit(p)
+
+
+    def test_terminal_evidence_requires_real_last_heartbeat_and_exact_generation(self):
+        p = self.root / "terminal"
+        p.mkdir()
+        birth = {"pid": 42, "start_ticks": 123, "observed_monotonic_ns": 1}
+        death = dict(birth, observed_monotonic_ns=8_000_000_001)
+        line = "SwarmCraft terminal shutdown armed: lost; best-effort local save"
+        log = "SwarmCraft terminal authority evidence: epoch=2 fence=3 last_live_heartbeat=40 last_advance_age_ms=6001 permit_expired=true"
+        (p / "identity.json").write_text(json.dumps(birth))
+        (p / "fabric.log").write_text(log + "\n" + line + "\n")
+        observation = dict(birth, observed_monotonic_ns=7_000_000_001,
+                           observed_before_pidfd_exit=True, log_line=line)
+        (p / "fence-observed.json").write_text(json.dumps(observation))
+        self.assertEqual(verify_terminal_evidence(p, death, 2, 3, True)["last_live_heartbeat"], 40)
+        with self.assertRaises(ValueError):
+            verify_terminal_evidence(p, death, 2, 4, True)
+        (p / "fabric.log").write_text(log.replace("6001", "5999") + "\n" + line + "\n")
+        with self.assertRaises(ValueError):
+            verify_terminal_evidence(p, death, 2, 3, True)
+        (p / "fabric.log").write_text(log + "\n" + line + "\n")
+        observation["start_ticks"] += 1
+        (p / "fence-observed.json").write_text(json.dumps(observation))
+        with self.assertRaises(ValueError):
+            verify_terminal_evidence(p, death, 2, 3, True)
+
+    def test_resume_bound_is_not_the_observer_timeout(self):
+        p = self.root / "resume"
+        p.mkdir()
+        (p / "resume-request.json").write_text(json.dumps({"observed_monotonic_ns": 1}))
+        self.assertEqual(verify_resume_exit(p, {"observed_monotonic_ns": 2_000_000_001}), 2000)
+        with self.assertRaises(ValueError):
+            verify_resume_exit(p, {"observed_monotonic_ns": 12_000_000_002})

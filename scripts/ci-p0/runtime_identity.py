@@ -52,6 +52,7 @@ def observe(record, output, timeout, fabric_log=None):
         # disposable runtime immediately after the old JVM exits.
         if fabric_log is not None:
             fabric = fabric_log.open("rb")
+            fabric.seek(0, os.SEEK_END)
         actual["observed_monotonic_ns"] = time.monotonic_ns()
         actual["observed_boottime_ns"] = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         actual["clock_ticks_per_second"] = os.sysconf("SC_CLK_TCK")
@@ -60,15 +61,38 @@ def observe(record, output, timeout, fabric_log=None):
         write_json(output / "identity.json", actual)
         poll = select.poll()
         poll.register(fd, select.POLLIN)
-        events = poll.poll(timeout * 1000)
-        if not events or not events[0][1] & select.POLLIN:
-            write_json(output / "timeout.json", {
-                "pid": actual["pid"], "start_ticks": actual["start_ticks"],
-                "observed_monotonic_ns": time.monotonic_ns(), "pidfd_readable": False,
-            })
-            raise TimeoutError("exact JVM did not exit before observer deadline")
-        exited = time.monotonic_ns()
-        exited_boot = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        deadline = time.monotonic_ns() + timeout * 1_000_000_000
+        fence_marker = b"SwarmCraft terminal shutdown armed:"
+        pending = b""
+        fenced = False
+        while True:
+            remaining_ms = max(0, (deadline - time.monotonic_ns() + 999_999) // 1_000_000)
+            events = poll.poll(min(100, remaining_ms))
+            exited = time.monotonic_ns()
+            exited_boot = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+            dead = bool(events and events[0][1] & select.POLLIN)
+            if fabric is not None and not fenced:
+                pending = (pending + fabric.read(1024 * 1024))[-1024 * 1024:]
+                # Only retain a complete observed log line, not a prefix
+                # from a concurrent logger write at the current EOF.
+                complete = pending.split(b"\n")[:-1]
+                line = next((line.rstrip(b"\r") for line in complete if fence_marker in line), None)
+                if line is not None:
+                    write_json(output / "fence-observed.json", {
+                        "pid": actual["pid"], "start_ticks": actual["start_ticks"],
+                        "observed_monotonic_ns": time.monotonic_ns(),
+                        "observed_before_pidfd_exit": not dead,
+                        "log_line": line.decode("utf-8", errors="replace"),
+                    })
+                    fenced = True
+            if dead:
+                break
+            if exited >= deadline:
+                write_json(output / "timeout.json", {
+                    "pid": actual["pid"], "start_ticks": actual["start_ticks"],
+                    "observed_monotonic_ns": exited, "pidfd_readable": False,
+                })
+                raise TimeoutError("exact JVM did not exit before observer deadline")
         write_json(output / "exit.json", {
             "pid": actual["pid"], "start_ticks": actual["start_ticks"], "boot_id": actual["boot_id"],
             "machine_id_sha256": actual["machine_id_sha256"],

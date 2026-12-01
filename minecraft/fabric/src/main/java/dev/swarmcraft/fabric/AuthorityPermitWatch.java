@@ -18,6 +18,8 @@ final class AuthorityPermitWatch {
     private static final long START_NANOS = Duration.ofSeconds(15).toNanos();
     private static final long LIVE_NANOS = Duration.ofSeconds(6).toNanos();
 
+    enum Observation { INVALID, WRONG_EPOCH, WRONG_FENCE, REGRESSING, REPEATED, BASELINE, ADVANCED, EXPIRED }
+
     private record Generation(long epoch, long fence) {}
     private record Permit(Generation generation, long heartbeat) {}
 
@@ -25,6 +27,7 @@ final class AuthorityPermitWatch {
     private final long started;
     private Long highest;
     private Long lastAdvance;
+    private Long lastLiveHeartbeat;
     private boolean baseline;
     private boolean live;
     private boolean expired;
@@ -74,25 +77,45 @@ final class AuthorityPermitWatch {
         }
     }
 
-    synchronized void observe(String text, long now) {
-        if (expired(now)) return;
+    synchronized Observation observe(String text, long now) {
+        if (expired(now)) return Observation.EXPIRED;
         Permit permit = parse(text);
-        if (expected == null || permit == null || !expected.equals(permit.generation)) {
+        if (expected == null || permit == null) {
             invalidate();
-            return;
+            return Observation.INVALID;
+        }
+        if (expected.epoch != permit.generation.epoch) {
+            invalidate();
+            return Observation.WRONG_EPOCH;
+        }
+        if (expected.fence != permit.generation.fence) {
+            invalidate();
+            return Observation.WRONG_FENCE;
         }
         if (highest != null && Long.compareUnsigned(permit.heartbeat, highest) < 0) {
             invalidate();
-            return;
+            return Observation.REGRESSING;
         }
-        if (highest != null && permit.heartbeat == highest) return;
+        if (highest != null && permit.heartbeat == highest) return Observation.REPEATED;
         highest = permit.heartbeat;
         if (!baseline) {
             baseline = true;
-            return;
+            return Observation.BASELINE;
         }
         lastAdvance = now;
+        lastLiveHeartbeat = permit.heartbeat;
         live = true;
+        return Observation.ADVANCED;
+    }
+
+    /** Denial-only diagnostic; never used to grant readiness or extend a deadline. */
+    synchronized String terminalEvidence(long now) {
+        long origin = lastAdvance == null ? started : lastAdvance;
+        return "epoch=" + (expected == null ? "none" : Long.toUnsignedString(expected.epoch))
+            + " fence=" + (expected == null ? "none" : Long.toUnsignedString(expected.fence))
+            + " last_live_heartbeat=" + (lastLiveHeartbeat == null ? "none" : Long.toUnsignedString(lastLiveHeartbeat))
+            + " last_advance_age_ms=" + Duration.ofNanos(Math.max(0, now - origin)).toMillis()
+            + " permit_expired=" + expired(now);
     }
 
     private void invalidate() {

@@ -158,6 +158,9 @@ public final class SwarmCraftMod implements ModInitializer {
         }
 
         private void watchLoop() {
+            // At most one log per rejection kind per JVM. Diagnostic-only;
+            // no extra authority decisions or repeated log amplification.
+            var reported = java.util.EnumSet.noneOf(AuthorityPermitWatch.Observation.class);
             while (!closed.get()) {
                 if (watch.expired(System.nanoTime())) {
                     expire("authority permit observation deadline expired");
@@ -169,7 +172,15 @@ public final class SwarmCraftMod implements ModInitializer {
                 } catch (IOException | SecurityException | UnsupportedOperationException ignored) {
                     // Missing, malformed or unreadable evidence denies readiness.
                 }
-                watch.observe(observed, System.nanoTime());
+                var result = watch.observe(observed, System.nanoTime());
+                switch (result) {
+                    case WRONG_EPOCH, WRONG_FENCE, REGRESSING -> {
+                        if (reported.add(result)) {
+                            LOGGER.warn("SwarmCraft rejected authority permit: {} sample={}", result, observed.trim().replaceAll("\\s+", " "));
+                        }
+                    }
+                    default -> {}
+                }
                 if (watch.expired(System.nanoTime())) {
                     expire("authority permit observation deadline expired");
                     return;
@@ -461,14 +472,19 @@ public final class SwarmCraftMod implements ModInitializer {
         // controller or required advancing permit. It never acknowledges a
         // canonical save, and no later IPC/permit update can revive it.
         TERMINAL_FENCE.begin(server::execute, () -> {
-            LOGGER.error("SwarmCraft terminal shutdown armed: {}; best-effort local save, noncanonical exit within {} seconds",
-                reason, TerminalRuntimeFence.SAVE_GRACE.toSeconds());
             try {
                 saveEverything(server);
             } catch (Exception saveError) {
                 LOGGER.error("Unable to complete local save while failing closed after {}", reason, saveError);
             }
-        }, exitCode);
+        }, exitCode, () -> {
+            var guard = permitGuard;
+            if (guard != null) {
+                LOGGER.error("SwarmCraft terminal authority evidence: {}", guard.watch.terminalEvidence(System.nanoTime()));
+            }
+            LOGGER.error("SwarmCraft terminal shutdown armed: {}; best-effort local save, noncanonical exit within {} seconds",
+                reason, TerminalRuntimeFence.SAVE_GRACE.toSeconds());
+        });
     }
 
     private static void saveEverything(MinecraftServer server) throws Exception {

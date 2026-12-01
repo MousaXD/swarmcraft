@@ -20,6 +20,10 @@ final class TerminalRuntimeFence {
     }
 
     void begin(Executor server, Runnable save, int exitCode) {
+        begin(server, save, exitCode, () -> {});
+    }
+
+    void begin(Executor server, Runnable save, int exitCode, Runnable armed) {
         if (exitCode == 0) throw new IllegalArgumentException("terminal fence requires nonzero exit");
         if (!started.compareAndSet(false, true)) return;
         final long deadline = System.nanoTime() + SAVE_GRACE.toNanos();
@@ -34,6 +38,7 @@ final class TerminalRuntimeFence {
         }, "swarmcraft-terminal-exit-deadline");
         deadlineThread.setDaemon(false);
         deadlineThread.start();
+        armed.run();
         // Arm the independent deadline BEFORE submitting the save.
         server.execute(() -> {
             try {

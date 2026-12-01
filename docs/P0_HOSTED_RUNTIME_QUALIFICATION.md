@@ -165,3 +165,65 @@ measured. The repeated stale-permit runtime injection covers captured
 heartbeat replay; wrong-generation, regressing-counter and terminal
 replay policy also have Java-level tests, not yet separate real-server
 fault receipts. Do not conflate those scopes.
+
+
+## Fourth hosted run (e405149d)
+
+[Run 46653169491](https://github.com/MousaXD/swarmcraft/actions/runs/46653169491)
+completed successfully: all 14 mandatory execution jobs and the evidence
+aggregator passed on `e405149d7cf00a949a819dad639a76160ab8ef24`.
+Independent artifact verification confirmed all nine scenario labels and
+all eleven strict recovery cases (no omitted or capacity-skipped cases).
+Top-level libtest counts (nested subprocess summaries excluded): storage
+178 passed / 2 ignored; CLI library and binaries 291 / 8; player/control
+16 / 0; other CLI integration 137 / 6; network/protocol/consensus/core/
+IPC/catalog 359 / 4. These are 981 enabled top-level tests, zero failed;
+the strict matrix re-executes some of those tests, so do not add its
+eleven cases to the distinct count. Metadata checks passed (61 policy/
+release, 118 field-evidence, 8 recovery verifier, 17 hosted harness
+tests), as did dependency audit, both strict Rust lints, formatting,
+Fabric policy and three terminal-fence subprocess tests. Historical
+ignored live-provider/manual/benchmark/native cases remain outside scope.
+
+Observed fault-to-old-pidfd-exit and fault-to-sampled-successor-route
+intervals (seconds), respectively:
+
+| Actual signed runtime fault | Exit | Successor route |
+| --- | ---: | ---: |
+| Daemon crash | 0.373 | 54.196 |
+| Quorum loss | 9.474 | 69.280 |
+| Daemon suspension | 5.788 | 38.346 |
+| Repeated stale permit | 9.457 | 58.344 |
+| Suspend/resume | 12.480 | 39.027 |
+
+Each successor birth was independently proven after old JVM exit; no
+JVM lifetime overlap observed. The single-peer orphan and hung shutdown
+observers measured 5.565 and 31.413 seconds from observer arm,
+respectively, including intentional suspension/barrier waiting. The hung
+case confirmed the exact pending marker and unchanged signed checkpoint,
+and a separate unrelated process remained unaffected. Local terminal
+fencing and reconnect fixes therefore have positive current-source
+hosted runtime evidence. This run's repeated-old-permit evidence still
+does not exercise every requested wrong-generation and regression
+variant against the actual server, or explicitly record every stale
+checkpoint rejection.
+
+The follow-up candidate strengthens the same genuine runtime gate:
+capture the last observed positive Minecraft status exchange and route,
+retain actual Fabric's last advancing live heartbeat and terminal
+diagnostic, sample the first terminal log line on the original held
+inode, and enforce the existing 5-second majority lease, 6-second
+steady permit and 10-second terminal-save grace with a 2-second
+observer/scheduler tolerance. Capture explicit resume request and bound
+post-resume exit. The isolated replay now exposes the exact captured
+permit and intentionally lower epoch, fencing token and heartbeat
+values, requiring actual Fabric rejection markers, and replays the
+captured bytes after the suspend/resume expiry interval. No synthetic
+valid heartbeat, generation or quorum is constructed. After the signed
+successor is active, genuinely old-authority-signed direct extensions
+are refused by the production canonical commit fence in all three
+actual replica stores, with unchanged canonical heads. The returned
+host cannot restore a verified old route. These are additional mandatory
+receipts, not a weakening of the already passing tests. Final exact-head
+run links and verified counts are recorded centrally on
+[draft PR #143](https://github.com/MousaXD/swarmcraft/pull/143).

@@ -278,6 +278,42 @@ def verify_runtime_artifacts(output: Path, scope: Path, signed: bool) -> None:
         if data["swarmcraft_fabric"]["sha256"] != inputs["jars"]["server-bridge.jar"]:
             raise ValueError("runtime receipt disagrees with exact-run bridge")
 
+def verify_terminal_evidence(scope: Path, death: dict, epoch=None, fence=None, require_expired=False) -> dict:
+    """Real log observations from the original JVM inode; monotonic bounds, not exact event times."""
+    log = (scope / "fabric.log").read_text(errors="replace")
+    matches = re.findall(r"SwarmCraft terminal authority evidence: epoch=(\d+) fence=(\d+) last_live_heartbeat=(\d+) last_advance_age_ms=(\d+) permit_expired=(true|false)", log)
+    if len(matches) != 1:
+        raise ValueError("missing unique terminal permit observation with last live heartbeat")
+    e, f, heartbeat, age = map(int, matches[0][:4])
+    expired = matches[0][4] == "true"
+    if min(e, f, heartbeat) < 1 or (epoch is not None and (e, f) != (epoch, fence)):
+        raise ValueError("terminal permit evidence does not match live authority generation")
+    if (require_expired and not expired) or (expired and age < 6000):
+        raise ValueError("terminal permit expiry not established")
+    observed = json.loads((scope / "fence-observed.json").read_text())
+    born = json.loads((scope / "identity.json").read_text())["observed_monotonic_ns"]
+    observed_ns = observed["observed_monotonic_ns"]
+    exit_ns = death["observed_monotonic_ns"]
+    if (observed["pid"], observed["start_ticks"]) != (death["pid"], death["start_ticks"]) or (
+        "SwarmCraft terminal shutdown armed:" not in observed["log_line"]
+        or observed["log_line"] not in log
+        or not born <= observed_ns <= exit_ns + 2_000_000_000
+        or observed["observed_before_pidfd_exit"] is not (observed_ns < exit_ns)
+        or exit_ns - observed_ns > 12_000_000_000
+    ):
+        raise ValueError("terminal fence observation does not bind exact JVM or bounded exit")
+    return {"fence_observed_monotonic_ns": observed_ns, "fence_observed_before_exit": observed["observed_before_pidfd_exit"],
+            "last_live_heartbeat": heartbeat, "last_advance_age_ms": age, "permit_expired": expired}
+
+
+def verify_resume_exit(scope: Path, death: dict) -> float:
+    resumed = json.loads((scope / "resume-request.json").read_text())["observed_monotonic_ns"]
+    elapsed = (death["observed_monotonic_ns"] - resumed) / 1e6
+    if not 0 <= elapsed <= 12_000:
+        raise ValueError("exact JVM did not exit within bounded post-resume terminal contract")
+    return elapsed
+
+
 def verify_runtime_scope(output: Path, suite: str) -> set[str]:
     if suite == "runtime":
         log = (output / "real-runtime.log").read_text()
@@ -290,6 +326,8 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
         scope = output / "runtime"
         verify_runtime_artifacts(output, scope, False)
         death = verify_exit(scope / "orphan")
+        verify_terminal_evidence(scope / "orphan", death)
+        orphan_resume_ms = verify_resume_exit(scope / "orphan", death)
         new = json.loads((scope / "relaunch.json").read_text())
         if (new["pid"], new["start_ticks"]) == (death["pid"], death["start_ticks"]):
             raise ValueError("relaunch reused old JVM identity")
@@ -302,6 +340,9 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
             or frozen["observed_monotonic_ns"] >= death["observed_monotonic_ns"]):
             raise ValueError("missing exact frozen orphan negative observation")
         hung_death = verify_exit(scope / "hung")
+        verify_terminal_evidence(scope / "hung", hung_death, require_expired=True)
+        hung_resume_ms = verify_resume_exit(scope / "hung", hung_death)
+        print(json.dumps({"orphan_resume_to_exit_ms": orphan_resume_ms, "hung_resume_to_exit_ms": hung_resume_ms}))
         hung = json.loads((scope / "hung/frozen.json").read_text())
         status = json.loads((scope / "hung/status.json").read_text())
         if (any(hung[k] != hung_death[k] for k in ("pid", "start_ticks", "machine_id_sha256", "boot_id", "pid_namespace"))
@@ -331,7 +372,7 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
         log = (output / "signed-runtime.log").read_text()
         for marker in ("HOSTED_LIVE_GATEWAY_INITIAL_PASS", "HOSTED_LIVE_GATEWAY_HANDOFF_PASS",
                        "P0_OLD_JVM_ALIVE_AFTER_FAULT", "P0_OLD_JVM_EXIT_OBSERVED",
-                       "P0_OLD_HOST_RECONNECT_FENCED", "HOSTED_LIVE_GATEWAY_RECOVERY_PASS"):
+                       "P0_OLD_HOST_RECONNECT_FENCED", "P0_STALE_CHECKPOINT_REJECTED", "HOSTED_LIVE_GATEWAY_RECOVERY_PASS"):
             if log.splitlines().count(marker) != 1:
                 raise ValueError("missing exact signed runtime marker: " + marker)
         if len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", log, re.MULTILINE)) != 1:
@@ -357,6 +398,8 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
             new_epoch["fencing_token"] != old_epoch["fencing_token"] + 1 or
             new_epoch["authority_peer_id"] == old_epoch["authority_peer_id"]):
             raise ValueError("successor generation not advanced")
+        terminal = verify_terminal_evidence(scope / "old-jvm", death, old_epoch["epoch_number"],
+                                            old_epoch["fencing_token"], mode in {"quorum-loss", "stale-permit-replay", "suspend-resume"})
         certificate = json.loads((scope / "recovery-certificate.json").read_text())
         if len(certificate["votes"]) < 2:
             raise ValueError("missing signed quorum certificate")
@@ -365,8 +408,25 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
         if (any(alive[k] != death[k] for k in ("pid", "start_ticks", "machine_id_sha256", "boot_id", "pid_namespace"))
             or not fault <= alive["observed_monotonic_ns"] < death["observed_monotonic_ns"]):
             raise ValueError("old JVM not proven alive after daemon-only fault")
-        if not (scope / "old-permit.txt").stat().st_size:
-            raise ValueError("missing old permit evidence")
+        old_permit = (scope / "old-permit.txt").read_text()
+        permit_epoch, permit_fence, permit_counter = map(int, old_permit.split())
+        if (permit_epoch, permit_fence) != (old_epoch["epoch_number"], old_epoch["fencing_token"]) or permit_counter < 1:
+            raise ValueError("missing exact old permit evidence")
+        last_route = json.loads((scope / "old-last-route.json").read_text())
+        last_operation = json.loads((scope / "old-last-operation.json").read_text())["observed_monotonic_ns"]
+        old_peer = "scpeer:" + bytes(old_epoch["authority_peer_id"]).hex()
+        if (not all(last_route[k] is True for k in ("route_verified", "server_ready", "quorum_verified"))
+            or (last_route["epoch"], last_route["fencing_token"], last_route["authority_peer_id"]) !=
+                (permit_epoch, permit_fence, old_peer)
+            or not last_operation < fault
+            or not last_route.get("snapshot_hash")):
+            raise ValueError("missing last positively observed actual operation before fault")
+        if mode != "suspend-resume":
+            # Existing 5 s majority lease, 6 s permit, 10 s save grace,
+            # plus 2 s observer/scheduler tolerance; not a larger product timeout.
+            bound_ms = 23_000 if mode in {"quorum-loss", "stale-permit-replay"} else 18_000
+            if (death["observed_monotonic_ns"] - fault) / 1e6 > bound_ms:
+                raise ValueError("old JVM exit exceeded documented terminal bound")
         fabric_log = (scope / "old-fabric.log").read_text()
         if not any(marker in fabric_log for marker in ("SwarmCraft authority permit lost:", "SwarmCraft controller ownership lost:")):
             raise ValueError("missing independent Fabric fail-closed observation")
@@ -378,12 +438,24 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
                 raise ValueError("missing actual permit-expiry evidence with old controller alive")
         if mode == "stale-permit-replay":
             replay = json.loads((scope / "replay.json").read_text())
-            expected = digest(scope / "old-permit.txt")
-            if (replay["count"] != len(replay["samples"]) or
-                sum(fault <= r["monotonic_ns"] < death["observed_monotonic_ns"]
-                    for r in replay["samples"]) < 2 or
-                any(r["sha256"] != expected for r in replay["samples"])):
-                raise ValueError("missing repeated exact stale permit exposure")
+            expected = {
+                "repeated": old_permit.strip(),
+                "wrong_epoch": f"{permit_epoch - 1} {permit_fence} {permit_counter}",
+                "wrong_fence": f"{permit_epoch} {permit_fence - 1} {permit_counter}",
+                "regressing": f"{permit_epoch} {permit_fence} {permit_counter - 1}",
+            }
+            live_samples = [r for r in replay["samples"] if fault <= r["monotonic_ns"] < death["observed_monotonic_ns"]]
+            if (replay["count"] != len(replay["samples"]) or {r["kind"] for r in live_samples} != set(expected)
+                or sum(r["kind"] == "repeated" for r in live_samples) < 2):
+                raise ValueError("missing full actual stale permit exposure before JVM exit")
+            for sample in replay["samples"]:
+                value = expected[sample["kind"]]
+                expected_sha = digest(scope / "old-permit.txt") if sample["kind"] == "repeated" else hashlib.sha256((value + "\n").encode()).hexdigest()
+                if sample["permit"] != value or sample["sha256"] != expected_sha:
+                    raise ValueError("stale injection does not bind captured exact old bytes or strictly lower variants")
+            for kind in ("wrong_epoch", "wrong_fence", "regressing"):
+                if f"SwarmCraft rejected authority permit: {kind.upper()} sample={expected[kind]}" not in fabric_log:
+                    raise ValueError("actual Fabric rejection missing: " + kind)
         if mode == "suspend-resume":
             suspended = json.loads((scope / "suspended-jvm.json").read_text())
             denied = json.loads((scope / "suspended-route.json").read_text())
@@ -392,10 +464,39 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
                 or not fault + 10_000_000_000 <= suspended["observed_monotonic_ns"] < death["observed_monotonic_ns"]
                 or denied["route_verified"] is not False or denied["server_ready"] is not False):
                 raise ValueError("missing real suspended-JVM denial before resume")
+            expired_replay = json.loads((scope / "expired-replay.json").read_text())
+            replay_route = json.loads((scope / "expired-replay-route.json").read_text())
+            resumed = json.loads((scope / "resume-request.json").read_text())["observed_monotonic_ns"]
+            if (expired_replay["count"] != 1 or len(expired_replay["samples"]) != 1
+                or expired_replay["samples"][0]["kind"] != "expired_replay"
+                or expired_replay["samples"][0]["sha256"] != digest(scope / "old-permit.txt")
+                or expired_replay["samples"][0]["permit"] != old_permit.strip()
+                or not suspended["observed_monotonic_ns"] <= expired_replay["samples"][0]["monotonic_ns"] <= resumed
+                or replay_route["route_verified"] is not False or replay_route["server_ready"] is not False):
+                raise ValueError("missing explicit expired replay and sustained route denial")
+            verify_resume_exit(scope, death)
         if json.loads((scope / "reconnected-epoch.json").read_text()) != new_epoch:
             raise ValueError("old host did not converge to exact signed successor epoch")
         if "only the current authority may request a safe world stop" not in (scope / "old-operation-denial.txt").read_text():
             raise ValueError("old canonical operation was not specifically denied")
+        returned_route = json.loads((scope / "old-reconnected-route.json").read_text())
+        successor_peer = "scpeer:" + bytes(new_epoch["authority_peer_id"]).hex()
+        if returned_route["route_verified"] and (returned_route["epoch"], returned_route["fencing_token"], returned_route["authority_peer_id"]) != (
+            new_epoch["epoch_number"], new_epoch["fencing_token"], successor_peer):
+            raise ValueError("returned old host restored stale route")
+        denials = json.loads((scope / "stale-checkpoint-denials.json").read_text())
+        if len(denials) != 3 or len({bytes(row["peer"]) for row in denials}) != 3:
+            raise ValueError("missing all three stale canonical publication denials")
+        for row in denials:
+            stale = row["old_signed_manifest"]
+            head = row["before"]["head"]
+            if (row["before"] != row["after"] or stale["epoch"] != old_epoch["epoch_number"]
+                or stale["authority_peer_id"] != old_epoch["authority_peer_id"]
+                or not stale["signature"] or stale["snapshot_number"] != head["snapshot_number"] + 1
+                or stale["sequence"] != head["sequence"] + 1
+                or stale["previous_snapshot_hash"] != head["manifest_hash"]
+                or "snapshot authority fence mismatch" not in row["denial"]):
+                raise ValueError("old signed direct extension was not proven rejected with unchanged head")
         route = json.loads((scope / "successor-route.json").read_text())
         if (not all(route[k] is True for k in ("route_verified", "server_ready", "quorum_verified", "hosting_consent_verified"))
             or route["epoch"] != new_epoch["epoch_number"] or route["fencing_token"] != new_epoch["fencing_token"]):
@@ -405,6 +506,8 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
         checkpoints = json.loads((scope / "checkpoints.json").read_text())
         if not all(checkpoints.get(k) for k in ("predecessor_converged", "successor_at_route", "old_peer", "successor_peer")):
             raise ValueError("missing checkpoint identities")
+        if bytes(checkpoints["predecessor_converged"]).hex() != last_route["snapshot_hash"]:
+            raise ValueError("last observed old route does not bind exact canonical checkpoint")
         # Same boot only: process birth is rounded down to one clock tick;
         # pidfd observation is an upper bound on actual old process exit.
         # Refuse an ambiguous overlap instead of subtracting unlike clocks.
@@ -414,7 +517,10 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
         print(json.dumps({"fault_to_old_exit_ms": (death["observed_monotonic_ns"] - fault) / 1e6,
                           "fault_to_successor_route_observed_ms": (new["observed_monotonic_ns"] - fault) / 1e6,
                           "successor_start_before_observed_old_exit": False,
-                          "timing_scope": "observed pidfd exit and sampled successor readiness; not exact fencing time"}))
+                          "fault_to_fence_log_observed_ms": (terminal["fence_observed_monotonic_ns"] - fault) / 1e6,
+                          "last_live_heartbeat": terminal["last_live_heartbeat"],
+                          "last_advance_age_at_fence_ms": terminal["last_advance_age_ms"],
+                          "timing_scope": "sampled terminal log, pidfd exit and successor readiness; not exact event times"}))
         return {mode, "successor-failover", "old-host-reconnect"}
 
 def verify_suite(root: Path, suite: str, sha: str, run_id: str, attempt: str) -> set[str]:
