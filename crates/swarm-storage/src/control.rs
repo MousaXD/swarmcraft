@@ -1120,7 +1120,10 @@ impl Storage {
                 && self.load_membership_record(world)? == *membership
                 && self.load_world_descriptor(world)?.members == membership.members
             {
-                Ok(())
+                // The final rename may have been visible even though its
+                // directory synchronization failed. An exact retry must
+                // confirm the commit marker, not merely read it back.
+                durable_write_exact_or_absent(&epoch_path, &postcard::to_allocvec(epoch)?)
             } else {
                 Err(StorageError::WorldMetadataMismatch)
             };
@@ -1280,7 +1283,7 @@ impl Storage {
         )?;
         durable_atomic_write(&self.control_path(world, "membership.postcard"), &postcard::to_allocvec(membership)?)?;
         // The epoch file is the commit marker. It is deliberately last.
-        durable_atomic_write(&epoch_path, &postcard::to_allocvec(epoch)?)
+        durable_write_exact_or_absent(&epoch_path, &postcard::to_allocvec(epoch)?)
     }
 
     fn history_path(&self, world: WorldId, name: &str) -> Result<PathBuf, StorageError> {
@@ -1684,6 +1687,61 @@ mod tests {
         assert_eq!(fs::read(legacy).unwrap(), encoded);
         assert_eq!(joining.load_first_contact_replay(world).unwrap().unwrap().proof, proof);
         assert!(joining.load_epoch_record(world).is_err());
+    }
+
+    #[test]
+    fn first_contact_publication_retry_confirms_exact_epoch_durability() {
+        use crate::transaction::fail_next_directory_sync_for_test;
+        let (temp, store, anchor, proof, second_manifest) = replay_retry_fixture();
+        let world = proof.world_id;
+        let joining = Storage::open(temp.path().join("publishing-joining")).unwrap();
+        joining.create_world(&store.load_world(world).unwrap()).unwrap();
+        durable_atomic_write(
+            &joining.control_path(world, "membership.postcard"),
+            &postcard::to_allocvec(&anchor.membership).unwrap(),
+        )
+        .unwrap();
+        joining.save_world_descriptor(&anchor.descriptor).unwrap();
+        joining
+            .stage_historical_replay_proof(
+                world,
+                anchor.membership.record_hash().unwrap(),
+                &postcard::to_allocvec(&proof).unwrap(),
+            )
+            .unwrap();
+        for manifest in [store.load_snapshot(world, 1).unwrap(), second_manifest] {
+            for blob in joining.missing_blobs(&manifest) {
+                let (bytes, finished) = store
+                    .read_encoded_blob_chunk(world, &blob, 0, usize::try_from(blob.encoded_size).unwrap())
+                    .unwrap();
+                assert!(finished);
+                joining.receive_blob_chunk(world, &blob, 0, &bytes, true).unwrap();
+            }
+            joining.finalize_replica(&manifest).unwrap();
+        }
+        assert!(joining.load_epoch_record(world).is_err());
+        joining.publish_verified_historical_replay(&proof).unwrap();
+        let epoch_path = joining.control_path(world, "epoch.postcard");
+        let bytes = fs::read(&epoch_path).unwrap();
+        // Model a prior final rename whose file is readable but whose
+        // namespace sync did not complete. The exact retry must propagate
+        // another sync error without replacing the accepted record.
+        for directory in [epoch_path.parent().unwrap(), epoch_path.parent().unwrap().parent().unwrap()] {
+            fail_next_directory_sync_for_test(directory);
+            assert!(joining
+                .publish_verified_historical_replay(&proof)
+                .unwrap_err()
+                .to_string()
+                .contains("injected directory sync failure"));
+            assert_eq!(fs::read(&epoch_path).unwrap(), bytes);
+        }
+        joining.publish_verified_historical_replay(&proof).unwrap();
+        let mut conflict = proof.clone();
+        conflict.epochs.last_mut().unwrap().reason = "conflicting epoch".into();
+        assert!(joining.publish_verified_historical_replay(&conflict).is_err());
+        assert_eq!(fs::read(&epoch_path).unwrap(), bytes);
+        assert_eq!(joining.load_epoch_record(world).unwrap(), *proof.epochs.last().unwrap());
+        assert_eq!(joining.load_membership_record(world).unwrap(), *proof.membership.last().unwrap());
     }
 
     #[test]
