@@ -505,3 +505,18 @@ Four scoped local code commits, not pushed:
 - Audited all local agent branch tips not ancestors of integration using patch equivalence. All unique agent commits were already represented by equivalent patches except 6e882a4/8f6a5fe, whose combined patch-id exactly equals integrated 4a97a45. Examined tracked modifications in detached preparation worktrees: lease-acceptance exact file contents match cb3ec2e; certified-dissent matches 0bbbc9b apart from additional integrated diagnostics and helper visibility; lease-publication matches 4da49da with stronger integrated freshness checks; recovery-fence matches 63d0f4e with strengthened ordinary-write fence and fixtures. Do not reapply stale preparation changes. Unrelated older local main worktree deletions and backup/local-work branch remain untouched; local untracked QA artifacts deliberately retained without staging. No new agent merge required; only the interrupted integration patch and this checkpoint record require publication.
 - Shared integration history contains 108 commits in the measured pre-checkpoint interval 2026-12-01 03:09:35–15:09:35 +04, including work by other coordinators, not attributable solely to Prime 3. Prime 3 delivered native negative-route and retry proof coverage, Debian identity and pinned installed-executable provenance, readiness receipt validation, replay and canonical-head durability, exact control retry/read/absence barriers, outsider/retired probe and authentication challenge fixes, signed survivor diagnostics, exact certified recovery under changed ranking, expanded eleven-case strict process qualification and dependent player/control integration. Earlier same-day coordinated lease, certificate, Fabric, crypto and release hardening remain integrated.
 - Operator request ur_yj022mrq0rk1 OPEN, expected receipt absent, actual runtime ownership refuses ambiguous prior launch. Tracker unchanged 55/68 scoped locally verified (10 in progress, two externally blocked, one not started); P0 NOT CERTIFIED. No forced restart, JVM, ownership mutation, safety bypass, main merge, hosted dispatch, release or unrelated cleanup. Publish checkpoint once, verify local/remote synchronization and release coordinator; stop.
+
+## 1 December: authorized free-hosted P0 qualification infrastructure
+
+- Operator explicitly approved the narrow permanent hosted exception for PR
+  #143; no merge or release authorization. Starting checkpoint 04a4c8a.
+- Added exact-PR-head owner-label workflow, policy guard and scoped
+  regression/recovery/Fabric/runtime evidence runner. Actual runtime scopes
+  extend the existing single-peer orphan and signed three-peer gateway
+  recovery tests; use pinned runtime input checks and Linux pidfd
+  observations. No production authority, storage or runtime guard changes.
+- Nine-case actual-runtime matrix remains incomplete; aggregator must
+  refuse full P0 certification. Hosted runs and final evidence are not
+  claimed by this source checkpoint. Existing 55/68 scoped tracker status
+  and physical-device/native/player/release blockers remain unchanged.
+  See docs/P0_HOSTED_RUNTIME_QUALIFICATION.md and PR #143 for run receipts.

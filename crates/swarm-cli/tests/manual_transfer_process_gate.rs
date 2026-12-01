@@ -512,14 +512,16 @@ mod hosted_live {
     };
     use swarm_cli::game_route_api::GameRouteStatusV1;
 
-    struct LiveDaemon(Child, std::path::PathBuf);
+    struct LiveDaemon(Child, std::path::PathBuf, bool);
 
     impl Drop for LiveDaemon {
         fn drop(&mut self) {
             // This process group was created solely for this disposable peer.
             // Kill its JVM too on a failed assertion or a simulated crash.
-            let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", self.0.id())]).status();
-            let _ = self.0.wait();
+            if self.2 {
+                let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", self.0.id())]).status();
+                let _ = self.0.wait();
+            }
             if std::thread::panicking() {
                 let log = fs::read_to_string(&self.1).unwrap_or_default();
                 let lines = log.lines().rev().take(100).collect::<Vec<_>>();
@@ -556,7 +558,7 @@ mod hosted_live {
         for address in addresses {
             command.arg("--peer").arg(address);
         }
-        LiveDaemon(command.spawn().unwrap(), log_path)
+        LiveDaemon(command.spawn().unwrap(), log_path, true)
     }
 
     fn runtime(peer: &PeerFixture, args: &[&str]) -> String {
@@ -572,6 +574,22 @@ mod hosted_live {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        if args.first() == Some(&"install") {
+            if let Some(root) = std::env::var_os("SWARMCRAFT_P0_SIGNED_EVIDENCE") {
+                let id: WorldId = args[1].parse().unwrap();
+                let lock = peer.paths.root.join("runtime-components").join(id.to_hex()).join("runtime-lock.json");
+                let bridge = std::env::var_os("SWARMCRAFT_FABRIC_MOD_JAR").unwrap();
+                let receipt = Command::new("python3")
+                    .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/ci-p0/runtime_inputs.py"))
+                    .arg(lock)
+                    .arg(bridge)
+                    .output()
+                    .unwrap();
+                assert!(receipt.status.success(), "runtime input pins: {}", String::from_utf8_lossy(&receipt.stderr));
+                fs::write(Path::new(&root).join(format!("{}-artifacts.json", peer.identity.peer_id())), receipt.stdout)
+                    .unwrap();
+            }
+        }
         String::from_utf8(output.stdout).unwrap()
     }
 
@@ -763,7 +781,7 @@ mod hosted_live {
         let addresses = peers.iter().zip(&ports).map(|(peer, port)| daemon_address(peer, *port)).collect::<Vec<_>>();
         drop(sockets);
         let _alice = spawn(&alice, ports[0], &[]);
-        let bob_daemon = spawn(&bob, ports[1], &addresses[..1]);
+        let mut bob_daemon = spawn(&bob, ports[1], &addresses[..1]);
         let _carol = spawn(&carol, ports[2], &addresses[..2]);
         eventually("player gateway selection", &peers, || {
             run_cli(&carol, &["world", "game-route-select", &world_id]).status.success()
@@ -804,7 +822,57 @@ mod hosted_live {
                         .is_ok_and(|c| c.authority_peer_id == bob.identity.peer_id())
             })
         });
-        drop(bob_daemon); // Simulated host crash, including its real JVM.
+        let p0_evidence = std::env::var_os("SWARMCRAFT_P0_SIGNED_EVIDENCE").map(std::path::PathBuf::from);
+        let mut observer = None;
+        if let Some(root) = &p0_evidence {
+            // Kill only the old authority daemon, not its process group or JVM.
+            // The independent pidfd observer must already hold the live JVM.
+            let record = bob.paths.root.join("control").join(world.to_hex()).join("runtime-process.json");
+            let observer_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/ci-p0/runtime_identity.py");
+            let child = Command::new("python3")
+                .arg(&observer_script)
+                .arg("observe")
+                .arg(record)
+                .arg(root.join("old-jvm"))
+                .args(["--timeout", "90"])
+                .spawn()
+                .unwrap();
+            observer = Some(child);
+            let identity = root.join("old-jvm/identity.json");
+            eventually("independent observer holds exact JVM", &peers, || identity.is_file());
+            let old_epoch = bob.storage.load_epoch_record(world).unwrap();
+            let permit = fs::read_to_string(swarm_cli::authority_permit::permit_path(&bob.paths, world)).unwrap();
+            fs::write(root.join("old-permit.txt"), permit).unwrap();
+            fs::write(root.join("old-epoch.json"), serde_json::to_vec_pretty(&old_epoch).unwrap()).unwrap();
+            assert!(Command::new("python3")
+                .arg(&observer_script)
+                .arg("stamp")
+                .arg(root.join("fault-start.json"))
+                .status()
+                .unwrap()
+                .success());
+            bob_daemon.0.kill().unwrap();
+            bob_daemon.0.wait().unwrap();
+            assert!(
+                Command::new("python3")
+                    .arg(&observer_script)
+                    .arg("check")
+                    .arg(&identity)
+                    .arg("--output")
+                    .arg(root.join("fault-jvm-alive.json"))
+                    .status()
+                    .unwrap()
+                    .success(),
+                "daemon-only fault did not leave the exact JVM alive"
+            );
+            println!("\nP0_DAEMON_ONLY_CRASH_JVM_ALIVE");
+        } else {
+            // Historical host-crash variant deliberately kills the entire
+            // disposable process group. It is NOT product termination evidence.
+            let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", bob_daemon.0.id())]).status();
+            let _ = bob_daemon.0.wait();
+            bob_daemon.2 = false;
+        }
         let recovered = verified_route(&carol, world, &alice, 3, &peers);
         assert_eq!(recovered, endpoint);
         minecraft_status(&recovered);
@@ -813,6 +881,39 @@ mod hosted_live {
         let epoch = alice.storage.load_epoch_record(world).unwrap();
         assert_eq!(epoch.mode, EpochMode::Recovery);
         swarm_cli::live_authority::verify_playable_epoch(&alice.storage, &epoch).unwrap();
+        if let Some(root) = &p0_evidence {
+            let record = alice.paths.root.join("control").join(world.to_hex()).join("runtime-process.json");
+            let observer_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/ci-p0/runtime_identity.py");
+            assert!(Command::new("python3")
+                .arg(&observer_script)
+                .arg("capture")
+                .arg(record)
+                .arg(root.join("successor-jvm.json"))
+                .status()
+                .unwrap()
+                .success());
+            assert!(observer.take().unwrap().wait().unwrap().success(), "old JVM did not exit independently");
+            bob_daemon.2 = false;
+            let certificate = alice.storage.load_recovery_certificate(world).unwrap();
+            fs::write(root.join("successor-epoch.json"), serde_json::to_vec_pretty(&epoch).unwrap()).unwrap();
+            fs::write(root.join("recovery-certificate.json"), serde_json::to_vec_pretty(&certificate).unwrap())
+                .unwrap();
+            let successor_checkpoint = alice.storage.latest_snapshot(world).unwrap().unwrap().manifest_hash().unwrap();
+            fs::write(
+                root.join("checkpoints.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "predecessor_converged": accepted,
+                    "successor_at_route": successor_checkpoint,
+                    "old_peer": bob.identity.peer_id(),
+                    "successor_peer": alice.identity.peer_id(),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let log = bob.paths.root.join("runtime").join(world.to_hex()).join("logs/latest.log");
+            fs::copy(log, root.join("old-fabric.log")).unwrap();
+            println!("\nP0_DAEMON_ONLY_CRASH_OLD_JVM_EXIT_OBSERVED");
+        }
         run_cli_ok(&alice, &["world", "stop", &world_id]);
         eventually("real recovered JVM safe checkpoint", &peers, || alice.storage.load_sleep_record(world).is_ok());
         let saved = alice.storage.load_sleep_record(world).unwrap();

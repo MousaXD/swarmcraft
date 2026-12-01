@@ -25,9 +25,34 @@ DAEMON_LOG="$TMP/daemon.log"
 SUP_PID=""
 DAEMON_PID=""
 OLD_JAVA_PID=""
+EVIDENCE="${SWARMCRAFT_P0_RUNTIME_EVIDENCE:-}"
+OBSERVER_PID=""
+if [[ -n "$EVIDENCE" ]]; then
+  mkdir -m 700 "$EVIDENCE"
+  java -version >"$EVIDENCE/java-version.log" 2>&1
+  sha256sum "$SWARM" "$RUNTIME" "$FABRIC_JAR" >"$EVIDENCE/binary-sha256.txt"
+fi
 cleanup() {
   set +e
-  [[ -n "$OLD_JAVA_PID" ]] && kill -CONT "$OLD_JAVA_PID" 2>/dev/null || true
+  # Stop the evidence observer before any teardown signal: cleanup is never
+  # evidence of product-enforced exit.
+  if [[ -n "$OBSERVER_PID" ]]; then
+    kill "$OBSERVER_PID" 2>/dev/null || true
+    wait "$OBSERVER_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$EVIDENCE" ]]; then
+    if [[ -f "$EVIDENCE/orphan/identity.json" ]]; then
+      python3 scripts/ci-p0/runtime_identity.py signal "$EVIDENCE/orphan/identity.json" CONT 2>/dev/null || true
+    fi
+    for file in "$LAUNCH_LOG" "$CHAOS_LOG" "$DAEMON_LOG" "$TMP/install.json" "$TMP/verify.json"; do
+      [[ ! -f "$file" ]] || cp "$file" "$EVIDENCE/"
+    done
+    if [[ -n "${RUNTIME_DIR:-}" && -f "$RUNTIME_DIR/logs/latest.log" ]]; then
+      cp "$RUNTIME_DIR/logs/latest.log" "$EVIDENCE/latest.log"
+    fi
+  else
+    [[ -n "$OLD_JAVA_PID" ]] && kill -CONT "$OLD_JAVA_PID" 2>/dev/null || true
+  fi
   [[ -n "$SUP_PID" ]] && kill "$SUP_PID" 2>/dev/null || true
   [[ -n "$DAEMON_PID" ]] && kill "$DAEMON_PID" 2>/dev/null || true
   rm -rf "$TMP"
@@ -95,6 +120,9 @@ assert value['required_java_major'] >= 25, value
 assert value['ready'] is True, value
 PY
 
+if [[ -n "$EVIDENCE" ]]; then
+  python3 scripts/ci-p0/runtime_inputs.py "$DATA/runtime-components/$WORLD_HEX/runtime-lock.json" "$FABRIC_JAR" >"$EVIDENCE/artifacts.json"
+fi
 echo "AGENT6_RUNTIME_INSTALL=PASS world=$WORLD java=$JAVA_MAJOR fabric_bridge=$FABRIC_JAR"
 
 # Normal real supported launch: authenticated Fabric handshake -> Ready, then safe stop/checkpoint.
@@ -128,7 +156,19 @@ DAEMON_PID=$!
 sleep 2
 kill -0 "$DAEMON_PID"
 
-kill -STOP "$OLD_JAVA_PID"
+if [[ -n "$EVIDENCE" ]]; then
+  python3 scripts/ci-p0/runtime_identity.py observe "$PROCESS_RECORD" "$EVIDENCE/orphan" --timeout 70 &
+  OBSERVER_PID=$!
+  for ((i=0; i<100; i++)); do
+    [[ -s "$EVIDENCE/orphan/identity.json" ]] && break
+    kill -0 "$OBSERVER_PID"
+    sleep 0.1
+  done
+  [[ -s "$EVIDENCE/orphan/identity.json" ]]
+  python3 scripts/ci-p0/runtime_identity.py signal "$EVIDENCE/orphan/identity.json" STOP
+else
+  kill -STOP "$OLD_JAVA_PID"
+fi
 kill -KILL "$SUP_PID"
 wait "$SUP_PID" 2>/dev/null || true
 SUP_PID=""
@@ -148,17 +188,35 @@ fi
 echo "AGENT6_ORPHAN_FENCE=PASS old_java_pid=$OLD_JAVA_PID daemon_pid=$DAEMON_PID sentinel=preserved"
 
 # Resume the orphan. Fabric must observe controller loss, save, and stop itself.
-kill -CONT "$OLD_JAVA_PID"
+if [[ -n "$EVIDENCE" ]]; then
+  python3 scripts/ci-p0/runtime_identity.py signal "$EVIDENCE/orphan/identity.json" CONT
+else
+  kill -CONT "$OLD_JAVA_PID"
+fi
 BRIDGE_LOSS=0
 for ((i=0; i<300; i++)); do
   if [[ -f "$RUNTIME_DIR/logs/latest.log" ]] && grep -q "SwarmCraft controller ownership lost:.*Saving and stopping server" "$RUNTIME_DIR/logs/latest.log"; then
     BRIDGE_LOSS=1
+    if [[ -n "$EVIDENCE" ]]; then
+      cp "$RUNTIME_DIR/logs/latest.log" "$EVIDENCE/orphan-fabric.log"
+    fi
   fi
-  kill -0 "$OLD_JAVA_PID" 2>/dev/null || break
+  if [[ -n "$EVIDENCE" ]]; then
+    [[ ! -s "$EVIDENCE/orphan/exit.json" ]] || break
+  else
+    kill -0 "$OLD_JAVA_PID" 2>/dev/null || break
+  fi
   sleep 0.1
 done
 [[ "$BRIDGE_LOSS" == 1 ]] || { echo "Fabric controller-loss save/stop evidence not observed" >&2; exit 1; }
-wait_pid_dead "$OLD_JAVA_PID" 30 || { echo "orphan Java did not terminate after Fabric fail-closed controller loss" >&2; exit 1; }
+if [[ -n "$EVIDENCE" ]]; then
+  wait "$OBSERVER_PID"
+  OBSERVER_PID=""
+  [[ -s "$EVIDENCE/orphan/exit.json" ]]
+  [[ -s "$EVIDENCE/orphan-fabric.log" ]]
+else
+  wait_pid_dead "$OLD_JAVA_PID" 30 || { echo "orphan Java did not terminate after Fabric fail-closed controller loss" >&2; exit 1; }
+fi
 OLD_JAVA_PID=""
 
 # Daemon may now clear the stale dead-PID fence, reset safely, and relaunch a new Java runtime.
@@ -167,6 +225,9 @@ wait_phase ready 300
 NEW_JAVA_PID="$(record_java_pid)"
 kill -0 "$NEW_JAVA_PID"
 [[ ! -f "$RUNTIME_DIR/agent6-no-reset-sentinel" ]] || { echo "runtime was not safely rebuilt after old Java death" >&2; exit 1; }
+if [[ -n "$EVIDENCE" ]]; then
+  python3 scripts/ci-p0/runtime_identity.py capture "$PROCESS_RECORD" "$EVIDENCE/relaunch.json"
+fi
 echo "AGENT6_SAFE_RELAUNCH=PASS new_java_pid=$NEW_JAVA_PID daemon_pid=$DAEMON_PID"
 
 "$SWARM" --data-dir "$DATA" world stop "$WORLD"

@@ -863,3 +863,12 @@ Initial full-item implementation/acceptance totals: not yet established by item-
 - Evidence: strict CLI/storage Clippy, 51 daemon/CLI binary tests, 67 storage tests (1 optional soak ignored), and actual authenticated invite/leave/replication test passed (19.73s). A reusable grant admitted a third peer; revocation left committed membership intact; joint leave committed; a real network probe authenticated as the removed member received status/history refusal and no newer manifest/blob payload while the remaining member verified a new checkpoint. The old device retained its old verified save. Prior commit 8653c2d required CI completed successfully (run 45585530110). Broader local CLI validation underway; UI and field acceptance remain.
 
 Latest actionable continuation after #68 combined local reference qualification, exact certified-cut client boundary, encrypted checkpoint certification, non-destructive certified staging restoration, managed contribution lifecycle and consent-preserving managed restore with continuous invitation checks, #66 encrypted collection, synchronization, collector-loss recovery, certified-head discovery and bounded repeated reconciliation, and #63 exact receipt/replay optimization: five strict local low-load runs pass in the latest matrix; heavy/WAN and increased sustainable worker capacity remain unqualified. Restart-safe exact managed certification/reconciliation is locally implemented; the complete fresh private-invite real-server founderless sleep/wake gate now passes. Continue installed-client acceptance, exclusive-turn signed durable reference implementation, and stable-host controlled network comparisons and sustained soak. No local reference qualification substitutes for these gates. Ownerless gameplay stays disabled until canonical authority, admission and field gates are met. The #63 complete service, independent quorum, physical, compatibility and actual Minecraft gameplay gates remain open.
+
+### 1 December: approved hosted P0 qualification
+
+PR #143 is the central review location. A permanent narrowly approved
+owner-label exact-head free Linux qualification workflow is introduced.
+See docs/P0_HOSTED_RUNTIME_QUALIFICATION.md. Actual nine-case Minecraft
+termination/failover acceptance remains incomplete; no new item is fully
+accepted on the basis of infrastructure or queued CI. Preserve the
+55/68 scoped local verification count and all native/field/release gates.

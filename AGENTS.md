@@ -14,6 +14,8 @@ These instructions apply to the entire repository.
   PR. Do not make rapid commit/push loops. If an intermediate push is
   explicitly needed, use `[skip ci]` and account for required-check rules.
 - Only the lightweight main/PR metadata workflow may run automatically.
+  The explicitly approved P0 hosted qualification exception below is
+  operator-triggered by a repository-owner PR label, never by routine pushes.
   It must ignore docs and Markdown-only changes and cancel obsolete runs.
   Heavy E2E, certification and packaging require explicit manual dispatch.
 - Use hosted runners only for necessary final PR/release verification or
@@ -25,6 +27,23 @@ These instructions apply to the entire repository.
 - Run `python3 scripts/check_workflow_policy.py` locally after any CI change.
   See `docs/CI_LOCAL_FIRST.md`. Do not push or change repository settings
   while awaiting explicit approval.
+
+## Approved hosted P0 qualification exception (2026-12-01)
+
+The operator explicitly authorized a permanent, narrow exception for the
+same-repository `integration/sabathon-p0-20261123` PR targeting `main`.
+The repository owner may apply the `p0-hosted-qualification` label to run
+`.github/workflows/p0-runtime-qualification.yml` on free standard
+`ubuntu-24.04` runners, without a full local-pass attestation. Run feasible
+local policy, formatting and harness checks first; retain their real results.
+Only the exact PR head is qualified. No fork, privileged runner, secret,
+release, branch-rule mutation, automatic merge, scheduled run, live provider
+probe or guard bypass is authorized. Official pinned runtime artifact
+acquisition for actual disposable Minecraft tests is distinct from provider
+probes; reject mismatched bytes before launching. Every incomplete scenario,
+capacity skip, failed job or missing receipt blocks the aggregate. Other
+workflows and native/field release gates retain their existing policy.
+See `docs/P0_HOSTED_RUNTIME_QUALIFICATION.md`.
 
 ## Desktop frontend
 

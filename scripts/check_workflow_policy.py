@@ -22,6 +22,7 @@ ALLOWED_CONTENTS_WRITE = {
 # files or event types require a reviewed policy change, not an agent task.
 ALLOWED_EVENTS = {
     "ci.yml": {"push", "pull_request"},
+    "p0-runtime-qualification.yml": {"pull_request"},
     "required-validation.yml": {"workflow_call", "workflow_dispatch"},
     "main-installers.yml": {"workflow_dispatch"},
     "release.yml": {"workflow_dispatch"},
@@ -119,6 +120,56 @@ def check_local_first(path: Path, text: str) -> None:
             fail(f"{path.name}: unexpected automatic CI commands")
         if "Required validation gate" in metadata:
             fail(f"{path.name}: metadata alone must not satisfy the final validation status")
+    elif path.name == "p0-runtime-qualification.yml":
+        guard = (
+            "github.repository == 'MousaXD/swarmcraft' && github.actor == github.repository_owner"
+            " && github.triggering_actor == github.repository_owner"
+            " && github.event.label.name == 'p0-hosted-qualification'"
+            " && github.event.pull_request.head.repo.full_name == github.repository"
+            " && github.event.pull_request.head.ref == 'integration/sabathon-p0-20261123'"
+            " && github.event.pull_request.base.ref == 'main'"
+        )
+        if active_lines(events_block).strip() != "pull_request:\n    types: [labeled]\n    branches: [main]":
+            fail(f"{path.name}: only explicitly labeled main PRs are authorized")
+        if not re.search(r"(?m)^  SOURCE_SHA: \$\{\{ github.event.pull_request.head.sha \}\}$", top_level_block(text, "env")):
+            fail(f"{path.name}: source SHA must come from the approved PR head")
+        if set(blocks) != {"rust", "recovery", "fabric", "runtime", "signed-runtime", "evidence"}:
+            fail(f"{path.name}: unexpected P0 qualification jobs")
+        if active_lines(top_level_block(text, "permissions")).strip() != "contents: read":
+            fail(f"{path.name}: only read-only contents permission is allowed")
+        for name, block in blocks.items():
+            condition = ("always() && " if name == "evidence" else "") + guard
+            if not re.search(r"(?m)^    if: " + re.escape(condition) + r"$", block):
+                fail(f"{path.name}: {name} lacks exact owner/label/same-repository branch guard")
+            if not re.search(r"(?m)^    runs-on: ubuntu-24\.04$", block):
+                fail(f"{path.name}: {name} must use the standard Linux runner")
+            limit = re.search(r"(?m)^    timeout-minutes: ([0-9]+)$", block)
+            if not limit or not 1 <= int(limit[1]) <= 120:
+                fail(f"{path.name}: {name} lacks bounded timeout")
+            if not has_command_line(block, 'test "$(git rev-parse HEAD)" = "$SOURCE_SHA"'):
+                fail(f"{path.name}: {name} must check out exact PR head")
+            if not re.search(r"(?m)^          ref: \$\{\{ github.event.pull_request.head.sha \}\}$", block):
+                fail(f"{path.name}: {name} must pin checkout to PR head")
+            if not re.search(r"(?m)^          persist-credentials: false$", block):
+                fail(f"{path.name}: {name} must not retain checkout credentials")
+            if re.search(r"(?m)^\s*permissions:", block):
+                fail(f"{path.name}: job-level permission overrides are forbidden")
+            if re.search(r"(?m)^\s*continue-on-error:", block):
+                fail(f"{path.name}: qualification cannot ignore failures")
+            if name != "evidence" and not all(token in block for token in (
+                    "if: always()", "retention-days: 7", "if-no-files-found: error", "actions/upload-artifact@")):
+                fail(f"{path.name}: {name} must retain bounded failure evidence")
+        if "suite: [storage, cli, player-control, cli-integration, network, metadata-security]" not in blocks["rust"]:
+            fail(f"{path.name}: Rust coverage inventory changed")
+        if "needs: [rust, recovery, fabric, runtime, signed-runtime]" not in blocks["evidence"]:
+            fail(f"{path.name}: aggregate must depend on every qualification job")
+        for name in ("RUST", "RECOVERY", "FABRIC", "RUNTIME", "SIGNED_RUNTIME"):
+            if not has_command_line(blocks["evidence"], f'test "${name}_RESULT" = success'):
+                fail(f"{path.name}: aggregate must reject failed or skipped {name} job")
+        if 'python3 scripts/ci-p0/qualification.py aggregate --sha "$SOURCE_SHA"' not in blocks["evidence"]:
+            fail(f"{path.name}: aggregate must verify exact-SHA receipts")
+        if re.search(r"(?i)\b(?:self-hosted|secrets\.|gh release|pull_request_target)\b", active_lines(text)):
+            fail(f"{path.name}: privileged runners, secrets and release operations are forbidden")
     elif path.name == "required-validation.yml":
         if set(blocks) != {"preflight", "native", "gate"}:
             fail(f"{path.name}: final validation must have preflight, native and gate jobs")

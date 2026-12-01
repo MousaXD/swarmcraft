@@ -12,6 +12,7 @@ skipped required statuses are not proof of validation.
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
 | ci.yml | push main; PRs targeting main, non-doc changes | One static policy/version metadata job |
+| p0-runtime-qualification.yml | repository-owner label on approved same-repository integration PR | Explicit free Linux exact-head qualification exception; no release authority |
 | required-validation.yml | workflow_dispatch; workflow_call from manual release pipelines | Explicit final Windows/macOS verification after exact-SHA local attestation |
 | main-installers.yml | workflow_dispatch only | Explicit main preview packaging/publication |
 | release.yml | workflow_dispatch only | Explicit version-tag production packaging/publication |
@@ -25,6 +26,19 @@ or registered by the workflow cleanup. Do not run untrusted public PR code
 on any such runner or use a personal workstation as a shared public runner.
 All routine validation is directly via the local shell, not self-hosted
 Actions. Prefer direct shell execution for field-lab tests too.
+
+## Narrow hosted P0 exception
+
+On 2026-12-01 the operator explicitly approved standard free hosted Linux
+qualification for the integration PR even before full local qualification.
+Only the repository owner applying `p0-hosted-qualification` to the
+same-repository integration branch targeting main may start the bounded
+jobs. No routine push or synchronization starts heavy work. Do not attest
+local success; record feasible local checks separately. The exception
+permits official, pinned, hash-verified Minecraft/Fabric acquisition solely
+for the disposable actual-runtime tests, not live third-party provider
+probes, self-hosted runners or release/package jobs. All other restrictions
+and release attestations remain. See [P0 hosted qualification](P0_HOSTED_RUNTIME_QUALIFICATION.md).
 
 ## Local verification
 
@@ -90,7 +104,7 @@ These are historical recipes, not permission to restore workflows. Run
 their applicable commands in a suitable disposable local environment.
 Live catalog/provider and managed Minecraft acquisition/launch acceptance
 must run locally, with any necessary explicit authorization and real
-prerequisites. Never move live third-party probes back to hosted Actions.
+prerequisites, except for the narrow pinned P0 runtime qualification above. Never move live third-party probes back to hosted Actions.
 Use the three-machine README for real lab setup, capture, and review.
 
 ## Final validation and publication

@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Hosted P0 evidence runner. No local-pass attestation or release authority."""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+RUST = ["cargo", "test", "--locked", "--all-features"]
+CLIPPY = ["cargo", "clippy", "--locked", "--all-targets", "--all-features"]
+SUITES = {
+    "storage": [
+        ("storage-tests", RUST + ["-p", "swarm-storage", "--", "--test-threads=1"]),
+        ("storage-clippy", CLIPPY + ["-p", "swarm-storage", "--", "-D", "warnings"]),
+    ],
+    "cli": [
+        ("cli-tests", RUST + ["-p", "swarm-cli", "--lib", "--bins", "--", "--test-threads=1"]),
+        ("cli-clippy", CLIPPY + ["-p", "swarm-cli", "--", "-D", "warnings"]),
+    ],
+    "player-control": [
+        ("player-control", RUST + ["-p", "swarm-cli", "--test", "automatic_invite_join",
+          "--test", "live_join_replication", "--test", "recovery_review", "--test", "checkpoint_backup",
+          "--test", "hosting_consent_cli", "--test", "sleep_state_fail_closed", "--", "--test-threads=1"]),
+    ],
+    "cli-integration": [
+        ("other-cli-integration", RUST + ["-p", "swarm-cli"] +
+         [arg for target in (
+             "agent5_supply_chain_acceptance", "agent6_real_import", "client_profile_cli",
+             "consensus_partition_safety", "discovery_freshness", "discovery_network_freshness",
+             "exclusive_turn_reference_cli", "host_process", "import_preview_cli",
+             "live_fabric_readiness_contract", "manual_transfer_process_gate", "migration_core",
+             "modrinth_provider", "modrinth_provider_matrix", "ownerless_authority_cli",
+             "ownerless_creation_cli", "paced_replication_game_latency", "parallel_replication",
+             "profile_compatibility_cli", "provider_acquisition_cli", "recovery_successor_dies",
+             "runtime_matrix_cli", "runtime_setup_hardening", "three_daemon_recovery",
+         ) for arg in ("--test", target)] + ["--", "--test-threads=1"]),
+    ],
+    "network": [
+        ("network-tests", RUST + ["-p", "swarm-network", "-p", "swarm-consensus",
+          "-p", "swarm-protocol", "-p", "swarm-core", "-p", "swarm-ipc", "-p", "swarm-catalog",
+          "--", "--test-threads=1"]),
+        ("network-clippy", CLIPPY + ["-p", "swarm-network", "-p", "swarm-consensus",
+          "-p", "swarm-protocol", "-p", "swarm-core", "-p", "swarm-ipc", "-p", "swarm-catalog",
+          "--", "-D", "warnings"]),
+    ],
+    "metadata-security": [
+        ("policy", ["python3", "scripts/check_workflow_policy.py"]),
+        ("version", ["python3", "scripts/check_release_version.py"]),
+        ("format", ["cargo", "fmt", "--all", "--", "--check"]),
+        ("policy-tests", ["python3", "-m", "unittest", "discover", "-s", "scripts/ci-release", "-p", "test_*.py"]),
+        ("field-evidence-tests", ["python3", "-m", "unittest", "discover", "-s", "scripts/e2e/three_machine", "-p", "test_*.py"]),
+        ("recovery-harness-tests", ["python3", "-m", "unittest", "discover", "-s", "scripts/e2e", "-p", "test_recovery_process_gate.py"]),
+        ("p0-harness-tests", ["python3", "-m", "unittest", "discover", "-s", "scripts/ci-p0", "-p", "test_*.py"]),
+        ("audit-install", ["cargo", "install", "cargo-audit", "--version", "0.22.2", "--locked"]),
+        ("audit-workspace", ["cargo", "audit", "--file", "Cargo.lock"]),
+        ("audit-desktop", ["cargo", "audit", "--file", "apps/desktop/src-tauri/Cargo.lock"]),
+    ],
+    "recovery": [
+        ("fetch-locked", ["cargo", "fetch", "--locked", "--target", "x86_64-unknown-linux-gnu"]),
+        ("strict-matrix", ["python3", "scripts/e2e/recovery_process_gate.py", "--output", "EVIDENCE/recovery"]),
+    ],
+    "fabric": [
+        ("fabric-build", ["gradle", "-p", "minecraft/fabric", "--no-daemon", "build", "clientReconnectCheck"]),
+    ],
+    "signed-runtime": [
+        ("fabric-build", ["gradle", "-p", "minecraft/fabric", "--no-daemon", "build",
+                          "clientReconnectProbeClasspath"]),
+        ("signed-runtime", RUST + ["-p", "swarm-cli", "--test", "manual_transfer_process_gate",
+          "--", "--ignored", "--exact", "hosted_live::real_minecraft_gateway_handoff_and_recovery",
+          "--nocapture", "--test-threads=1"]),
+    ],
+    "runtime": [
+        ("runtime-build", ["cargo", "build", "--locked", "-p", "swarm-cli", "--bins"]),
+        ("fabric-build", ["gradle", "-p", "minecraft/fabric", "--no-daemon", "build", "clientReconnectCheck"]),
+        ("real-runtime", ["bash", "scripts/agent6-real-runtime-acceptance.sh"]),
+    ],
+}
+# These cannot be inferred from a passing Rust test, fake JVM, or an orphan-only gate.
+RUNTIME_SCENARIOS = (
+    "quorum-loss", "daemon-crash", "daemon-suspension", "stale-permit-replay",
+    "hung-shutdown", "orphaned-process", "successor-failover", "old-host-reconnect", "suspend-resume",
+)
+SKIP_MARKERS = (
+    "Skipping positive quorum-recovery process scenario because safe hosting capacity is unavailable",
+    "low-memory runner correctly denies capacity:",
+)
+SHA = re.compile(r"[0-9a-f]{40}")
+
+def digest(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+def utc() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def source_check(sha: str) -> None:
+    if not SHA.fullmatch(sha) or git("rev-parse", "HEAD") != sha:
+        raise RuntimeError("exact source SHA mismatch")
+    if git("status", "--porcelain", "--untracked-files=no"):
+        raise RuntimeError("tracked source modified during qualification")
+
+def write_json(path: Path, value: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, indent=2) + "\n")
+    tmp.replace(path)
+
+def redact_log(text: str, env: dict) -> str:
+    for key in ("GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
+        if len(env.get(key, "")) >= 8:
+            text = text.replace(env[key], "[REDACTED]")
+    return re.sub(r"scinvite:[0-9a-fA-F]+", "scinvite:[REDACTED]", text)
+
+def run(suite: str, sha: str, output: Path) -> int:
+    os.umask(0o077)
+    source_check(sha)
+    output.mkdir(parents=True, exist_ok=False)
+    env = dict(os.environ)
+    # Never inherit fixture bypasses or live-provider opt-ins.
+    for key in list(env):
+        if key.startswith(("SWARMCRAFT_TEST_", "SWARMCRAFT_LIVE_")):
+            del env[key]
+    env.update(CARGO_BUILD_JOBS="2", CARGO_PROFILE_TEST_DEBUG="0", CARGO_PROFILE_DEV_DEBUG="0",
+               CARGO_INCREMENTAL="0", CARGO_TERM_COLOR="never", SWARMCRAFT_REQUIRE_HUNG_GATE="1",
+               SWARMCRAFT_P0_RUNTIME_EVIDENCE=str(output / "runtime"))
+    if suite == "signed-runtime":
+        env["SWARMCRAFT_P0_SIGNED_EVIDENCE"] = str(output / "signed")
+        (output / "signed").mkdir()
+    report = {
+        "schema": 1, "suite": suite, "revision": sha, "run_id": os.environ.get("GITHUB_RUN_ID"),
+        "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+        "run_url": os.environ.get("GITHUB_SERVER_URL", "") + "/" + os.environ.get("GITHUB_REPOSITORY", "") +
+                   "/actions/runs/" + os.environ.get("GITHUB_RUN_ID", ""),
+        "os": platform.platform(), "arch": platform.machine(), "started": utc(),
+        "commands": [], "verdict": "INCOMPLETE",
+    }
+    write_json(output / "report.json", report)
+    for name, args in SUITES[suite]:
+        args = [a.replace("EVIDENCE", str(output)) for a in args]
+        if suite == "signed-runtime" and name == "signed-runtime":
+            jars = list((ROOT / "minecraft/fabric/build/libs").glob("swarmcraft-fabric-*.jar"))
+            jars = [p for p in jars if not p.name.endswith("-sources.jar")]
+            if len(jars) != 1:
+                raise RuntimeError("expected one exact candidate Fabric bridge")
+            env["SWARMCRAFT_FABRIC_MOD_JAR"] = str(jars[0])
+            env["SWARMCRAFT_RECONNECT_PROBE_CLASSPATH"] = (
+                ROOT / "minecraft/fabric/build/client-reconnect-test/classpath.txt").read_text().strip()
+        log = output / (name + ".log")
+        print(f"{suite}: {name}", flush=True)
+        with log.open("wb") as f:
+            code = subprocess.run(args, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+        # These logs contain only disposable identities. Also scrub inherited
+        # CI credential values and disposable invite bearer tokens before upload.
+        body = log.read_text(errors="replace")
+        sanitized = redact_log(body, env)
+        if sanitized != body:
+            log.write_text(sanitized)
+        body = sanitized
+        if suite in {"runtime", "signed-runtime", "recovery"}:
+            for diagnostic in output.rglob("*.log"):
+                if diagnostic == log:
+                    continue
+                original = diagnostic.read_text(errors="replace")
+                redacted = redact_log(original, env)
+                if original != redacted:
+                    diagnostic.write_text(redacted)
+        row = {"name": name, "command": args, "exit": code, "sha256": digest(log),
+               "log": log.name, "capacity_skip": any(s in body for s in SKIP_MARKERS)}
+        row["libtest_summaries"] = re.findall(
+            r"^test result: .*?\d+ passed; \d+ failed; \d+ ignored.*$", body, re.MULTILINE)
+        report["commands"].append(row)
+        write_json(output / "report.json", report)
+        print(f"{suite}: {name}: exit {code}, capacity skip={row['capacity_skip']}", flush=True)
+        if code or row["capacity_skip"]:
+            print("\n".join(body.splitlines()[-35:]), flush=True)
+            report["verdict"] = "FAILED"
+            write_json(output / "report.json", report)
+            return 1
+        source_check(sha)
+    report["finished"] = utc()
+    # Successful narrow runtime scopes do not establish all nine acceptance scenarios.
+    if suite in {"runtime", "signed-runtime"}:
+        report["runtime_scenarios"] = {name: "NOT_QUALIFIED" for name in RUNTIME_SCENARIOS}
+        verify_runtime_scope(output, suite)
+        report["runtime_scope"] = ("single-peer orphan/controller-loss" if suite == "runtime"
+                                   else "signed real JVM daemon-crash and successor route")
+    report["verdict"] = "PASS"
+    write_json(output / "report.json", report)
+    return int(report["verdict"] != "PASS")
+
+def verify_exit(folder: Path) -> dict:
+    birth = json.loads((folder / "identity.json").read_text())
+    death = json.loads((folder / "exit.json").read_text())
+    if (any(birth[k] != death[k] for k in ("pid", "start_ticks", "boot_id", "pid_namespace"))
+        or death["pidfd_readable"] is not True
+        or death["observed_monotonic_ns"] <= birth["observed_monotonic_ns"]
+        or Path(birth["exe"]).name != "java"):
+        raise ValueError("exact real JVM exit not independently observed")
+    return death
+
+def verify_runtime_scope(output: Path, suite: str) -> None:
+    if suite == "runtime":
+        log = (output / "real-runtime.log").read_text()
+        for marker in ("AGENT6_RUNTIME_INSTALL=PASS", "AGENT6_SUPPORTED_RUNTIME=PASS",
+                       "AGENT6_ORPHAN_FENCE=PASS", "AGENT6_SAFE_RELAUNCH=PASS",
+                       "AGENT6_REAL_RUNTIME_ACCEPTANCE=PASS"):
+            if len(re.findall(r"^" + marker + r" .+$", log, re.MULTILINE)) != 1:
+                raise ValueError("missing exact runtime marker: " + marker)
+        scope = output / "runtime"
+        death = verify_exit(scope / "orphan")
+        new = json.loads((scope / "relaunch.json").read_text())
+        if (new["pid"], new["start_ticks"]) == (death["pid"], death["start_ticks"]):
+            raise ValueError("relaunch reused old JVM identity")
+        if "SwarmCraft controller ownership lost:" not in (scope / "orphan-fabric.log").read_text():
+            raise ValueError("missing Fabric controller-loss evidence")
+        for name in ("artifacts.json", "java-version.log", "binary-sha256.txt"):
+            if not (scope / name).stat().st_size:
+                raise ValueError("missing runtime input evidence")
+    else:
+        log = (output / "signed-runtime.log").read_text()
+        for marker in ("HOSTED_LIVE_GATEWAY_INITIAL_PASS", "HOSTED_LIVE_GATEWAY_HANDOFF_PASS",
+                       "P0_DAEMON_ONLY_CRASH_JVM_ALIVE", "P0_DAEMON_ONLY_CRASH_OLD_JVM_EXIT_OBSERVED",
+                       "HOSTED_LIVE_GATEWAY_RECOVERY_PASS"):
+            if log.splitlines().count(marker) != 1:
+                raise ValueError("missing exact signed runtime marker: " + marker)
+        if len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", log, re.MULTILINE)) != 1:
+            raise ValueError("signed runtime test invocation incomplete")
+        scope = output / "signed"
+        death = verify_exit(scope / "old-jvm")
+        new = json.loads((scope / "successor-jvm.json").read_text())
+        old_epoch = json.loads((scope / "old-epoch.json").read_text())
+        new_epoch = json.loads((scope / "successor-epoch.json").read_text())
+        if (new["pid"], new["start_ticks"]) == (death["pid"], death["start_ticks"]):
+            raise ValueError("successor reused old JVM identity")
+        if (new_epoch["epoch_number"] != old_epoch["epoch_number"] + 1 or
+            new_epoch["fencing_token"] != old_epoch["fencing_token"] + 1 or
+            new_epoch["authority_peer_id"] == old_epoch["authority_peer_id"]):
+            raise ValueError("successor generation not advanced")
+        certificate = json.loads((scope / "recovery-certificate.json").read_text())
+        if len(certificate["votes"]) < 2:
+            raise ValueError("missing signed quorum certificate")
+        alive = json.loads((scope / "fault-jvm-alive.json").read_text())
+        fault = json.loads((scope / "fault-start.json").read_text())["observed_monotonic_ns"]
+        if (any(alive[k] != death[k] for k in ("pid", "start_ticks", "boot_id", "pid_namespace"))
+            or not fault <= alive["observed_monotonic_ns"] < death["observed_monotonic_ns"]):
+            raise ValueError("old JVM not proven alive after daemon-only fault")
+        if not (scope / "old-permit.txt").stat().st_size:
+            raise ValueError("missing old permit evidence")
+        fabric_log = (scope / "old-fabric.log").read_text()
+        if not any(marker in fabric_log for marker in ("SwarmCraft authority permit lost:", "SwarmCraft controller ownership lost:")):
+            raise ValueError("missing independent Fabric fail-closed observation")
+        checkpoints = json.loads((scope / "checkpoints.json").read_text())
+        if not all(checkpoints.get(k) for k in ("predecessor_converged", "successor_at_route", "old_peer", "successor_peer")):
+            raise ValueError("missing checkpoint identities")
+        # New /proc start ticks are boot-relative. This is an observation
+        # bound, not an exact proof of start/exit simultaneity.
+        started_ns = new["start_ticks"] * 1_000_000_000 // new["clock_ticks_per_second"]
+        print(json.dumps({"fault_to_old_exit_ms": (death["observed_monotonic_ns"] - fault) / 1e6,
+                          "fault_to_successor_route_observed_ms": (new["observed_monotonic_ns"] - fault) / 1e6,
+                          "successor_start_before_observed_old_exit": started_ns < death["observed_monotonic_ns"],
+                          "timing_scope": "observed pidfd exit and sampled successor readiness; not exact fencing time"}))
+
+def verify_suite(root: Path, suite: str, sha: str, run_id: str, attempt: str) -> None:
+    folder = root / ("p0-" + suite)
+    report = json.loads((folder / "report.json").read_text())
+    expected = [name for name, _ in SUITES[suite]]
+    if (report.get("schema") != 1 or report.get("suite") != suite or
+        report.get("revision") != sha or report.get("run_id") != run_id or
+        report.get("run_attempt") != attempt or report.get("verdict") != "PASS" or
+        [row["name"] for row in report["commands"]] != expected):
+        raise ValueError(f"{suite}: missing, wrong-run, or incomplete report")
+    for row in report["commands"]:
+        if (row["exit"] != 0 or row["capacity_skip"] is not False or
+            row["log"] != row["name"] + ".log" or digest(folder / row["log"]) != row["sha256"]):
+            raise ValueError(f"{suite}: failed or tampered command evidence")
+    if suite == "recovery":
+        # Verify all exact raw Cargo markers independently, not just summary booleans.
+        sys.path.insert(0, str(ROOT / "scripts/e2e"))
+        from recovery_process_gate import CASES, verdict
+        matrix = json.loads((folder / "recovery/result.json").read_text())
+        if (matrix.get("revision") != sha or matrix.get("not_run") != [] or
+            matrix.get("full_matrix_qualified") is not True or matrix.get("verdict") != "PASS" or
+            matrix.get("selected") != list(CASES) or
+            [r["case"] for r in matrix["results"]] != list(CASES)):
+            raise ValueError("recovery matrix incomplete")
+        for row in matrix["results"]:
+            name = row["case"]
+            if (row["revision"] != sha or row["verdict"] != "PASS" or row["log"] != name + ".log"
+                or verdict(name, row["exit_code"], (folder / "recovery" / row["log"]).read_text()) != "PASS"):
+                raise ValueError(f"recovery scenario {name} evidence invalid")
+    if suite in {"runtime", "signed-runtime"}:
+        verify_runtime_scope(folder, suite)
+
+def aggregate(root: Path, sha: str, run_id: str, attempt: str) -> int:
+    source_check(sha)
+    errors = []
+    for suite in SUITES:
+        try:
+            verify_suite(root, suite, sha, run_id, attempt)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            errors.append(f"{suite}: {exc}")
+    # Do not allow partial runtime coverage to masquerade as a P0 pass.
+    errors.append("mandatory nine-scenario real Minecraft matrix is not implemented/qualified")
+    print(json.dumps({"revision": sha, "run_id": run_id, "run_attempt": attempt,
+                      "verdict": "NOT_QUALIFIED" if errors else "PASS", "errors": errors}, indent=2))
+    return int(bool(errors))
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("suite", choices=[*SUITES, "aggregate"])
+    p.add_argument("--sha", required=True)
+    p.add_argument("--output", required=True, type=Path)
+    a = p.parse_args()
+    if a.suite == "aggregate":
+        return aggregate(a.output.resolve(), a.sha, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
+    return run(a.suite, a.sha, a.output.resolve())
+
+if __name__ == "__main__":
+    raise SystemExit(main())

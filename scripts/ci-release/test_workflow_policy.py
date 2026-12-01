@@ -79,6 +79,19 @@ class LocalFirstPolicyTests(unittest.TestCase):
             with self.subTest(command=command), self.assertRaises(SystemExit):
                 check_native_signing_receipts(release.replace(command, "# " + command, 1))
 
+    def test_p0_hosted_guard_and_evidence_are_mandatory(self):
+        for old, new in (
+            ("types: [labeled]", "types: [opened, synchronize]"),
+            ("github.actor == github.repository_owner", "true"),
+            ("github.event.pull_request.head.repo.full_name == github.repository", "true"),
+            ("runs-on: ubuntu-24.04", "runs-on: self-hosted"),
+            ("persist-credentials: false", "persist-credentials: true"),
+            ("test \"$SIGNED_RUNTIME_RESULT\" = success", "true"),
+            ("SOURCE_SHA: ${{ github.event.pull_request.head.sha }}", "SOURCE_SHA: ${{ github.sha }}"),
+        ):
+            with self.subTest(old=old):
+                self.reject_change("p0-runtime-qualification.yml", old, new)
+
     def test_certification_is_manual_only(self):
         self.reject_change("three-machine-certification.yml", "on:\n", "on:\n  push:\n")
 
