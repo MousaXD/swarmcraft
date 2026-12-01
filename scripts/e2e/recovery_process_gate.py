@@ -60,6 +60,11 @@ CASES = {
         "stale_removed_voter_prepare_blocks_old_quorum_and_receives_revocation",
         r"REMOVED_VOTER_FENCED_AND_REVOKED",
     ),
+    "certified-dissent": (
+        "consensus_partition_safety",
+        "certified_majority_reconnects_dissenting_replica_without_rewriting_its_vote",
+        r"CERTIFIED_MINORITY_DISSENT_RECONCILED",
+    ),
 }
 SKIPS = (
     "Skipping positive quorum-recovery process scenario because safe hosting capacity is unavailable",

@@ -2803,12 +2803,12 @@ mod tests {
         config2.previous_config_hash = Some(config1.config_hash().unwrap());
         config2.signature.clear();
         sign_world_config(&b, &mut config2).unwrap();
-        for (store, candidate) in [(&stores[1], true), (&stores[2], false)] {
+        for (store, local, candidate) in [(&stores[1], &b, true), (&stores[2], &c, false)] {
             let mut ordinary = epoch2.clone();
             ordinary.mode = EpochMode::Quorum;
             ordinary.signature = b.sign(&ordinary.signing_bytes().unwrap());
             assert!(store.save_epoch_record(&ordinary).is_err());
-            store.publish_recovery_epoch_at(&epoch1, &epoch2, &certificate, candidate).unwrap();
+            store.publish_recovery_epoch_at(&epoch1, &epoch2, &certificate, local, candidate).unwrap();
             store.save_membership_record(&membership2).unwrap();
             store.save_world_config(&config2).unwrap();
             assert!(store.clear_recovery_promise_after_epoch_advance(world, epoch2.epoch_number).unwrap());

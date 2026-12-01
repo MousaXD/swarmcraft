@@ -722,6 +722,144 @@ fn promised_voters_cannot_renew_the_predecessors_lease_after_reconnecting() {
 }
 
 #[test]
+fn certified_majority_reconnects_dissenting_replica_without_rewriting_its_vote() {
+    if !adequate_host_memory_for_recovery() {
+        return;
+    }
+    let peers = (0..5).map(|_| peer_fixture()).collect::<Vec<_>>();
+    let refs = peers.iter().collect::<Vec<_>>();
+    let source_temp = tempfile::tempdir().unwrap();
+    let (metadata, config, descriptor, membership, epoch, manifest) =
+        build_seed(refs[0], &refs, "certified-minority-reconciliation", &source_temp);
+    let source = source_temp.path().join("world");
+    let seed = Seed {
+        metadata: &metadata,
+        config: &config,
+        descriptor: &descriptor,
+        membership: &membership,
+        epoch: &epoch,
+        manifest: &manifest,
+        source: &source,
+        authority: refs[0],
+    };
+    for peer in refs.iter().skip(1) {
+        install_seed(peer, &seed);
+    }
+    let world = metadata.world_id;
+    let dissenting = refs[4];
+    // Seed only the disconnected minority's actual signed vote. The three
+    // other surviving daemons must form their certificate over the wire.
+    let mut dissent = RecoveryBallotV1 {
+        protocol_version: PROTOCOL_VERSION,
+        world_id: world,
+        base_epoch: epoch.epoch_number,
+        base_fencing_token: epoch.fencing_token,
+        target_epoch: epoch.epoch_number + 1,
+        target_fencing_token: epoch.fencing_token + 1,
+        round: 17,
+        candidate_peer_id: dissenting.identity.peer_id(),
+        candidate_public_key: dissenting.identity.public_key(),
+        base_snapshot_hash: manifest.manifest_hash().unwrap(),
+        base_state_hash: manifest.state_root,
+        membership_hash: membership.record_hash().unwrap(),
+        signature: Vec::new(),
+    };
+    sign_recovery_ballot(&dissenting.identity, &mut dissent).unwrap();
+    let mut vote = RecoveryVoteV1 {
+        protocol_version: PROTOCOL_VERSION,
+        world_id: world,
+        ballot_hash: dissent.ballot_hash().unwrap(),
+        base_epoch: dissent.base_epoch,
+        target_epoch: dissent.target_epoch,
+        round: dissent.round,
+        candidate_peer_id: dissent.candidate_peer_id,
+        voter_peer_id: dissenting.identity.peer_id(),
+        voter_public_key: dissenting.identity.public_key(),
+        signature: Vec::new(),
+    };
+    sign_recovery_vote(&dissenting.identity, &mut vote).unwrap();
+    assert_eq!(
+        dissenting.storage.promise_recovery_ballot_at(&epoch, &dissent, &vote).unwrap(),
+        RecoveryPromiseResult::Accepted
+    );
+    let promise = dissenting.storage.load_recovery_promise(world).unwrap();
+    let promise_path = dissenting.storage.world_dir(world).join("metadata/recovery-promise.postcard");
+    let original = fs::read(&promise_path).unwrap();
+    let mut majority = Vec::new();
+    for i in 1..4 {
+        let addresses = refs[1..i].iter().map(|peer| address(peer)).collect::<Vec<_>>();
+        majority.push(spawn_daemon(refs[i], &addresses));
+        thread::sleep(Duration::from_millis(300));
+    }
+    wait_until("independent three-of-five certified successor permit", Duration::from_secs(40), || {
+        refs[1..4].iter().any(|peer| permit(peer, world).is_some_and(|(ep, fence, _)| ep == 2 && fence == 2))
+    });
+    let winner_index =
+        (1..4).find(|i| permit(refs[*i], world).is_some_and(|(ep, fence, _)| ep == 2 && fence == 2)).unwrap();
+    let winner = refs[winner_index];
+    let accepted = winner.storage.load_epoch_record(world).unwrap();
+    let proof = winner.storage.load_recovery_certificate(world).unwrap();
+    assert_eq!(accepted.mode, EpochMode::Recovery);
+    assert_eq!(accepted.authority_peer_id, winner.identity.peer_id());
+    assert_eq!(proof.ballot.candidate_peer_id, winner.identity.peer_id());
+    assert!(proof.ballot.round < dissent.round);
+    assert_eq!(proof.votes.len(), 3);
+    assert!(!proof.votes.iter().any(|vote| vote.voter_peer_id == dissenting.identity.peer_id()));
+    assert_eq!(dissenting.storage.load_epoch_record(world).unwrap(), epoch);
+    assert_eq!(dissenting.storage.load_recovery_promise(world).unwrap(), promise);
+    assert_eq!(fs::read(&promise_path).unwrap(), original);
+    assert!(permit(dissenting, world).is_none());
+
+    // Now the winner needs the previously dissenting replica: two existing
+    // voters cannot renew a majority permit, even with an accepted certificate.
+    let stopped = (1..4).find(|index| *index != winner_index).unwrap();
+    majority[stopped - 1].stop();
+    wait_until("accepted successor loses fresh majority permit", Duration::from_secs(15), || {
+        permit(winner, world).is_none()
+    });
+    let log_path = dissenting._temp.path().join("dissent-adoption.log");
+    let log = fs::File::create(&log_path).unwrap();
+    let remaining = (1..4).find(|i| *i != stopped && *i != winner_index).unwrap();
+    let mut dissent_daemon = ManagedChild(
+        daemon_command(dissenting, &[address(winner), address(refs[remaining])])
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("dissenting replica receives the exact certified successor", Duration::from_secs(35), || {
+        dissenting.storage.load_epoch_record(world).is_ok_and(|record| record == accepted)
+            && dissenting.storage.load_recovery_certificate(world).is_ok_and(|certificate| certificate == proof)
+            && !promise_path.exists()
+    });
+    // Prove the actual authenticated direct RecoveryEpoch handler consumed
+    // the local vote, not merely an independent historical replay.
+    wait_until("direct certified recovery promise adoption", Duration::from_secs(10), || {
+        fs::read_to_string(&log_path).unwrap_or_default().contains("RECOVERY_PROMISE_ADOPTED_FROM_CERTIFICATE")
+    });
+    let hash = swarm_protocol::Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &original);
+    let archived = dissenting
+        .storage
+        .world_dir(world)
+        .join("metadata/authority-history")
+        .join(format!("recovery-promise-{hash}.postcard"));
+    assert_eq!(fs::read(&archived).unwrap(), original);
+    wait_until("fresh majority renews permit with reconciled voter", Duration::from_secs(35), || {
+        permit(winner, world)
+            .is_some_and(|(ep, fence, _)| ep == accepted.epoch_number && fence == accepted.fencing_token)
+    });
+    assert_eq!(refs[0].storage.load_epoch_record(world).unwrap(), epoch);
+    assert!(refs.iter().enumerate().all(|(index, peer)| index == winner_index || permit(peer, world).is_none()));
+    assert!(majority[winner_index - 1].alive());
+    assert!(majority[remaining - 1].alive());
+    assert!(dissent_daemon.alive());
+    assert_eq!(dissenting.storage.load_recovery_certificate(world).unwrap(), proof);
+    assert_eq!(fs::read(archived).unwrap(), original);
+    eprintln!("CERTIFIED_MINORITY_DISSENT_RECONCILED");
+}
+
+#[test]
 fn three_peer_divergent_membership_partition_cannot_form_two_quorums() {
     let a = peer_fixture();
     let b = peer_fixture();

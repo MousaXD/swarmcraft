@@ -401,6 +401,21 @@ pub fn publish_stale_replay(
     if let Some(record) = &candidate.reservation {
         swarm_core::verify_lease_signature(record)?;
     }
+    if let Some(promise) = &candidate.recovery_promise {
+        verify_recovery_ballot_signature(&promise.ballot)?;
+        verify_recovery_vote_signature(&promise.vote)?;
+        // Existing exact included votes are already bound by the verified
+        // envelope. New dissent adoption must identify this actual device.
+        let included = proof.transitions.iter().any(|transition| {
+            matches!(transition, HistoricalTransitionV1::Recovery(certificate)
+                if certificate.ballot == promise.ballot && certificate.votes.contains(&promise.vote))
+        });
+        if !included
+            && (promise.vote.voter_peer_id != local.peer_id() || promise.vote.voter_public_key != local.public_key())
+        {
+            bail!("dissenting recovery promise does not belong to the replay recipient");
+        }
+    }
     let retired = anchor.epoch.authority_peer_id == local.peer_id();
     let _runtime_exclusion = if retired {
         Some(crate::migration::acquire_retired_replay_guard(&DataPaths::from_root(storage.root()), world)?)
@@ -1781,6 +1796,13 @@ mod tests {
             .unwrap();
         alice.sign_snapshot(&mut boundary).unwrap();
         winner.commit_snapshot(&boundary).unwrap();
+        // A second copy is at the exact checkpoint where recovery occurs,
+        // unlike the older crash-retired anchor below.
+        let dissenting_dir = tempfile::tempdir().unwrap();
+        let dissenting = Storage::open(dissenting_dir.path().join("data")).unwrap();
+        copy_fixture_tree(&winner.world_dir(world), &dissenting.world_dir(world));
+        let dissent_anchor = dissenting.stale_replay_anchor(world).unwrap();
+        assert_eq!(dissent_anchor.head.manifest_hash, boundary.manifest_hash().unwrap());
         let mut next = successor(&first, &bob);
         next.mode = EpochMode::Recovery;
         next.base_state_hash = boundary.state_root;
@@ -1824,6 +1846,92 @@ mod tests {
         winner.save_recovery_certificate(&certificate).unwrap();
         let (membership2, config2) = promote(&winner, &next, &bob, &membership, &config);
         let proof = collect_replay_proof(&winner, &bob, world).unwrap();
+
+        // The exact-base minority voted for a different candidate in a
+        // higher round. The known B+C majority for Bob resolves this
+        // decision but does not manufacture a replacement vote for Alice.
+        let mut dissent = certificate.ballot.clone();
+        dissent.round = 2;
+        swarm_core::sign_recovery_ballot(&alice, &mut dissent).unwrap();
+        let mut dissent_vote = certificate.votes[0].clone();
+        dissent_vote.ballot_hash = dissent.ballot_hash().unwrap();
+        dissent_vote.candidate_peer_id = dissent.candidate_peer_id;
+        dissent_vote.round = dissent.round;
+        swarm_core::sign_recovery_vote(&alice, &mut dissent_vote).unwrap();
+        assert_eq!(
+            dissenting.promise_recovery_ballot_at(&first, &dissent, &dissent_vote).unwrap(),
+            swarm_storage::RecoveryPromiseResult::Accepted
+        );
+        let dissent_promise = dissenting.load_recovery_promise(world).unwrap();
+        let dissent_path = dissenting.world_dir(world).join("metadata/recovery-promise.postcard");
+        let dissent_bytes = std::fs::read(&dissent_path).unwrap();
+        verify_and_stage_stale_replay(&dissenting, &alice, bob.peer_id(), &dissent_anchor, proof.clone()).unwrap();
+        assert!(dissenting.crash_retirement_pending(world).unwrap());
+        let promoted = winner.latest_snapshot(world).unwrap().unwrap();
+        let download = dissenting
+            .open_stale_replay_download(bob.peer_id(), membership2.record_hash().unwrap(), &promoted)
+            .unwrap();
+        for (hash, offset) in download.missing_blobs().unwrap() {
+            let blob = &promoted.entries.iter().find(|entry| entry.blob.hash == hash).unwrap().blob;
+            let (data, finished) = winner
+                .read_encoded_blob_chunk(world, blob, offset, usize::try_from(blob.encoded_size - offset).unwrap())
+                .unwrap();
+            assert!(finished);
+            download.receive_blob_chunk(blob, offset, &data, true).unwrap();
+        }
+        download.finalize().unwrap();
+        let candidate = dissenting.stale_publication_candidate(world).unwrap().unwrap();
+        assert_eq!(candidate.recovery_promise.as_ref(), Some(&dissent_promise));
+        assert!(publish_stale_replay(&dissenting, &carol, world).is_err());
+        assert!(!dissenting.stale_publication_pending(world).unwrap());
+
+        let mut changed = dissent_promise.clone();
+        changed.ballot.base_snapshot_hash = first_checkpoint.manifest_hash().unwrap();
+        swarm_core::sign_recovery_ballot(&alice, &mut changed.ballot).unwrap();
+        changed.vote.ballot_hash = changed.ballot.ballot_hash().unwrap();
+        swarm_core::sign_recovery_vote(&alice, &mut changed.vote).unwrap();
+        let changed_bytes = postcard::to_allocvec(&changed).unwrap();
+        std::fs::write(&dissent_path, &changed_bytes).unwrap();
+        assert!(dissenting.stale_publication_candidate(world).is_err());
+        assert!(dissenting.begin_verified_crash_retirement_publication(&candidate).is_err());
+        assert_eq!(std::fs::read(&dissent_path).unwrap(), changed_bytes);
+        assert!(!dissenting.stale_publication_pending(world).unwrap());
+        std::fs::write(&dissent_path, &dissent_bytes).unwrap();
+        // A valid but different local vote after candidate verification
+        // must not be silently consumed by the stale candidate.
+        let mut later = dissent_promise.clone();
+        later.ballot.round += 1;
+        swarm_core::sign_recovery_ballot(&alice, &mut later.ballot).unwrap();
+        later.vote.round = later.ballot.round;
+        later.vote.ballot_hash = later.ballot.ballot_hash().unwrap();
+        swarm_core::sign_recovery_vote(&alice, &mut later.vote).unwrap();
+        std::fs::write(&dissent_path, postcard::to_allocvec(&later).unwrap()).unwrap();
+        assert!(dissenting.stale_publication_candidate(world).unwrap().is_some());
+        assert!(dissenting.begin_verified_crash_retirement_publication(&candidate).is_err());
+        assert!(!dissenting.stale_publication_pending(world).unwrap());
+        std::fs::write(&dissent_path, &dissent_bytes).unwrap();
+
+        // Retain the exact local promise until the fenced publication
+        // finishes, even on process restart between begin and finish.
+        dissenting.begin_verified_crash_retirement_publication(&candidate).unwrap();
+        assert!(dissenting.stale_publication_pending(world).unwrap());
+        assert_eq!(std::fs::read(&dissent_path).unwrap(), dissent_bytes);
+        assert!(dissenting.load_epoch_record(world).is_err());
+        drop(dissenting);
+        let dissenting = Storage::open(dissenting_dir.path().join("data")).unwrap();
+        assert_eq!(publish_stale_replay(&dissenting, &alice, world).unwrap(), proof);
+        assert_eq!(dissenting.load_epoch_record(world).unwrap(), next);
+        assert!(!dissent_path.exists());
+        assert!(!dissenting.stale_publication_pending(world).unwrap());
+        assert!(!dissenting.crash_retirement_pending(world).unwrap());
+        let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &dissent_bytes);
+        let archive = dissenting
+            .world_dir(world)
+            .join("metadata/authority-history")
+            .join(format!("recovery-promise-{hash}.postcard"));
+        assert_eq!(std::fs::read(archive).unwrap(), dissent_bytes);
+        assert_eq!(dissenting.load_recovery_certificate(world).unwrap(), certificate);
+
         let mut invalid = proof.clone();
         let HistoricalTransitionV1::Recovery(invalid_certificate) = &mut invalid.transitions[0] else {
             panic!("expected certified recovery");
@@ -1992,6 +2100,14 @@ mod tests {
         // fenced. Corruption, unrelated boundaries and future reservations
         // must remain blocking, without consuming any record.
         let metadata = reopened.world_dir(world).join("metadata");
+        // Even exact signed dissent cannot be consumed if the retained
+        // local anchor is an older checkpoint than the certified base.
+        let unrelated_promise = metadata.join("recovery-promise.postcard");
+        std::fs::write(&unrelated_promise, &dissent_bytes).unwrap();
+        assert!(reopened.stale_publication_candidate(world).is_err());
+        assert_eq!(std::fs::read(&unrelated_promise).unwrap(), dissent_bytes);
+        assert!(!reopened.stale_publication_pending(world).unwrap());
+        std::fs::remove_file(&unrelated_promise).unwrap();
         let accepted_path = metadata.join("recovery-certificate.postcard");
         let pending_path = metadata.join("recovery-certificate-pending.postcard");
         let sleep_path = metadata.join("sleep.postcard");
@@ -2691,6 +2807,9 @@ mod tests {
         // Preserve its canonical bytes in the primary slot before removal.
         let pending_recovery = metadata.join("recovery-certificate-pending.postcard");
         std::fs::write(&pending_recovery, postcard::to_allocvec(recovery.as_ref()).unwrap()).unwrap();
+        assert!(stale.begin_verified_stale_publication(&candidate).is_err());
+        let candidate = stale.stale_publication_candidate(world).unwrap().unwrap();
+        assert_eq!(candidate.recovery_promise.as_ref(), Some(&recovery_promise));
 
         // The quota also accounts for isolated replay's additional canonical
         // copies. Denial must not install the publication fence prematurely.

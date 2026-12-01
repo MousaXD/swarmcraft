@@ -2555,18 +2555,6 @@ fn ensure_recovery_allows_lease(storage: &Storage, epoch: &EpochRecordV1) -> Res
     Ok(())
 }
 
-fn ensure_local_recovery_promise_allows_certificate(storage: &Storage, ballot: &RecoveryBallotV1) -> Result<()> {
-    if let Some(promise) = load_optional_recovery_promise(storage, ballot.world_id)? {
-        if promise.ballot.round > ballot.round {
-            return Err(anyhow!("certified recovery epoch is stale relative to a newer durable promise"));
-        }
-        if promise.ballot.round == ballot.round && promise.ballot.ballot_hash()? != ballot.ballot_hash()? {
-            return Err(anyhow!("certified recovery epoch conflicts with this peer's durable same-round promise"));
-        }
-    }
-    Ok(())
-}
-
 fn same_recovery_value(a: &RecoveryBallotV1, b: &RecoveryBallotV1) -> bool {
     a.protocol_version == b.protocol_version
         && swarm_consensus::same_canonical_base(a, b)
@@ -2752,7 +2740,7 @@ fn drive_recovery_ballot(
     // safely retry promotion; the proof itself never grants an older round power.
     hosting_budget::with_consent_guarded_operation(paths, world, &consent, || {
         ensure_active_recovery_promise(storage, &ballot)?;
-        Ok(storage.stage_recovery_certificate_at(previous, &certificate, true)?)
+        Ok(storage.stage_recovery_certificate_at(previous, &certificate, identity, true)?)
     })?;
     #[cfg(debug_assertions)]
     if let Ok(delay_ms) = std::env::var("SWARMCRAFT_TEST_PAUSE_AFTER_RECOVERY_CERTIFICATE_MS") {
@@ -2774,7 +2762,7 @@ fn drive_recovery_ballot(
         finish_recovery_retry_sleep_cleanup(storage, &next, &certificate)?;
         clear_world_wake_request(paths, world)?;
     }
-    let _ = storage.clear_recovery_promise_after_epoch_advance(world, next.epoch_number)?;
+    storage.clear_adopted_recovery_promise_at(&next, &certificate, identity)?;
     runtime.lease_acks.retain(|(ack_world, _), _| *ack_world != world);
     runtime.epoch_acks.retain(|(ack_world, _), _| *ack_world != world);
     runtime.inbound_leases.remove(&world);
@@ -3341,7 +3329,7 @@ fn promote_recovery_epoch(
         signature: Vec::new(),
     };
     next.signature = identity.sign(&next.signing_bytes()?);
-    storage.publish_recovery_epoch_at(previous, &next, certificate, true)?;
+    storage.publish_recovery_epoch_at(previous, &next, certificate, identity, true)?;
     Ok(next)
 }
 
@@ -5652,7 +5640,6 @@ fn handle_request(
             let certificate = *certificate;
             ensure_no_competing_authority_during_transfer(storage, record.world_id, None)?;
             ensure_no_membership_prepare(storage, record.world_id)?;
-            ensure_local_recovery_promise_allows_certificate(storage, &certificate.ballot)?;
             let current = load_optional_epoch_record(storage, record.world_id)?
                 .context("certified recovery requires an accepted predecessor")?;
             {
@@ -5662,6 +5649,9 @@ fn handle_request(
                     // the exact durable proof must never clear a current
                     // sleep or newer fence. Finish only predecessor cleanup.
                     validate_accepted_recovery_replay(storage, application_peer, &record, &certificate)?;
+                    if storage.clear_adopted_recovery_promise_at(&record, &certificate, identity)? {
+                        info!(epoch = record.epoch_number, "RECOVERY_PROMISE_ADOPTED_FROM_CERTIFICATE");
+                    }
                     finish_recovery_retry_sleep_cleanup(storage, &record, &certificate)?;
                     node.respond(
                         channel,
@@ -5681,10 +5671,12 @@ fn handle_request(
                 }
             }
             validate_recovery_epoch(storage, application_peer, &record, &certificate)?;
-            storage.publish_recovery_epoch_at(&current, &record, &certificate, false)?;
+            storage.publish_recovery_epoch_at(&current, &record, &certificate, identity, false)?;
             finish_recovery_retry_sleep_cleanup(storage, &record, &certificate)?;
             clear_world_wake_request(context.paths, record.world_id)?;
-            let _ = storage.clear_recovery_promise_after_epoch_advance(record.world_id, record.epoch_number)?;
+            if storage.clear_adopted_recovery_promise_at(&record, &certificate, identity)? {
+                info!(epoch = record.epoch_number, "RECOVERY_PROMISE_ADOPTED_FROM_CERTIFICATE");
+            }
             state.leases.inbound_leases.remove(&record.world_id);
             node.respond(
                 channel,

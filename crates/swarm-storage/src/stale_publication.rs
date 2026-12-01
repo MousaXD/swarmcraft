@@ -33,6 +33,9 @@ pub struct StalePublicationCandidate {
     /// The application must independently verify these signatures.
     pub sleep: Option<SleepRecordV1>,
     pub reservation: Option<AuthorityLeaseGrantV1>,
+    /// Pin the exact local vote as well as the signed replay envelope.
+    /// Dissenting promises require the application's local identity check.
+    pub recovery_promise: Option<DurableRecoveryPromiseV1>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,7 +135,8 @@ impl Storage {
         }
         let metadata = self.world_dir(world).join("metadata");
         let (sleep, reservation) = local_boundary_records(&metadata, &proof)?;
-        let candidate = StalePublicationCandidate { anchor, proof, manifests, sleep, reservation };
+        let recovery_promise = recoverable_local_promise(&metadata, &anchor, &proof)?;
+        let candidate = StalePublicationCandidate { anchor, proof, manifests, sleep, reservation, recovery_promise };
         self.validate_publication_control_locked(&candidate, interrupted)?;
         Ok(Some(candidate))
     }
@@ -147,7 +151,7 @@ impl Storage {
         let metadata = self.world_dir(world).join("metadata");
         // Only exact decisions already incorporated in the verified history
         // can be consumed. Unrelated, incomplete or corrupt decisions block.
-        consumed_decisions(&metadata, proof)?;
+        consumed_decisions(&metadata, anchor, proof)?;
         for name in [
             "solo-branch.postcard",
             "pending-join.postcard",
@@ -357,7 +361,7 @@ impl Storage {
         {
             return Err(StorageError::WorldMetadataMismatch);
         }
-        let StalePublicationCandidate { anchor, proof, manifests, sleep, reservation } = candidate;
+        let StalePublicationCandidate { anchor, proof, manifests, sleep, reservation, recovery_promise } = candidate;
         let root = self.stale_replay_data_dir(anchor)?;
         let isolated = Storage::open(root)?;
         let start = usize::try_from(anchor.head.snapshot_number).map_err(|_| StorageError::WorldMetadataMismatch)?;
@@ -434,6 +438,11 @@ impl Storage {
             let hash = Hash32(*blake3::hash(&bytes).as_bytes());
             self.archive_history_locked(world, &format!("recovery-reservation-{hash}.postcard"), &bytes)?;
         }
+        if let Some(promise) = recovery_promise {
+            let bytes = postcard::to_allocvec(promise)?;
+            let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
+            self.archive_history_locked(world, &format!("recovery-promise-{hash}.postcard"), &bytes)?;
+        }
         let metadata = self.world_dir(world).join("metadata");
         if epoch.mode == EpochMode::Recovery {
             durable_atomic_write(
@@ -473,7 +482,10 @@ impl Storage {
         // Consume only those records while the intent still fences all live
         // readers and writers. A crash between removals is resumable; no
         // unrelated or newer promise can be discarded on restart.
-        for name in consumed_decisions(&metadata, proof)? {
+        if recoverable_local_promise(&metadata, anchor, proof)? != *recovery_promise {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        for name in consumed_decisions(&metadata, anchor, proof)? {
             durable_remove(&metadata.join(name))?;
         }
         // All recovery certificates (including the pending slot) are now
@@ -556,12 +568,66 @@ fn local_boundary_records(
     Ok((sleep, reservation))
 }
 
+/// A replay may consume an exact included signed recovery vote. The new
+/// dissent path is deliberately narrower: only the immediate Recovery
+/// transition at the exact retained checkpoint and roster can resolve it.
+fn recoverable_local_promise(
+    metadata: &Path,
+    anchor: &StaleReplayAnchorV1,
+    proof: &HistoricalReplayProofV1,
+) -> Result<Option<DurableRecoveryPromiseV1>, StorageError> {
+    let Some(promise) = exact_local_record::<DurableRecoveryPromiseV1>(&metadata.join("recovery-promise.postcard"))?
+    else {
+        return Ok(None);
+    };
+    let invalid = || StorageError::WorldMetadataMismatch;
+    swarm_core::verify_recovery_ballot_signature(&promise.ballot).map_err(|_| invalid())?;
+    swarm_core::verify_recovery_vote_signature(&promise.vote).map_err(|_| invalid())?;
+    if promise.ballot.world_id != proof.world_id || !promise.vote.matches_ballot(&promise.ballot)? {
+        return Err(invalid());
+    }
+    if proof.transitions.iter().any(|transition| {
+        matches!(transition, HistoricalTransitionV1::Recovery(certificate)
+            if certificate.ballot == promise.ballot && certificate.votes.contains(&promise.vote))
+    }) {
+        return Ok(Some(promise));
+    }
+    let index =
+        usize::try_from(anchor.epoch.epoch_number.checked_sub(1).ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let Some(HistoricalTransitionV1::Recovery(certificate)) = proof.transitions.get(index) else {
+        return Err(invalid());
+    };
+    let next = proof.epochs.get(index + 1).ok_or_else(invalid)?;
+    let checkpoint_index =
+        usize::try_from(anchor.head.snapshot_number.checked_sub(1).ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let checkpoint = proof.checkpoints.get(checkpoint_index).ok_or_else(invalid)?;
+    let ballot = &certificate.ballot;
+    if !anchor.is_extended_by(proof)
+        || proof.epochs.get(index) != Some(&anchor.epoch)
+        || next.previous_epoch_hash != Some(anchor.epoch.record_hash()?)
+        || !crate::recovery_v2::matches_recovery_epoch(certificate, next)
+        || ballot.base_epoch != anchor.epoch.epoch_number
+        || ballot.base_fencing_token != anchor.epoch.fencing_token
+        || ballot.base_snapshot_hash != anchor.head.manifest_hash
+        || ballot.base_state_hash != checkpoint.state_root
+        || ballot.membership_hash != anchor.membership.record_hash()?
+    {
+        return Err(invalid());
+    }
+    crate::recovery_v2::validate_certificate_voters(certificate, &anchor.membership)?;
+    crate::recovery_v2::validate_promise_adoption(&promise, certificate, &anchor.membership)?;
+    Ok(Some(promise))
+}
+
 /// Compare the complete canonical encoding, not just an epoch or ballot
-/// number. The application has to verify the signed replay envelope before
-/// beginning or finishing publication; equality to that evidence also binds
-/// the signer, vote, checkpoint, generation and membership. A promise not
-/// represented by an exact signed vote remains fenced (even if older).
-fn consumed_decisions(metadata: &Path, proof: &HistoricalReplayProofV1) -> Result<Vec<&'static str>, StorageError> {
+/// number. The application verifies the signed envelope and local evidence
+/// before beginning or finishing publication. Unrelated decisions remain
+/// fenced; only an exact anchored majority can resolve minority dissent.
+fn consumed_decisions(
+    metadata: &Path,
+    anchor: &StaleReplayAnchorV1,
+    proof: &HistoricalReplayProofV1,
+) -> Result<Vec<&'static str>, StorageError> {
     let mut consumed = Vec::new();
     let name = "transfer.postcard";
     let path = metadata.join(name);
@@ -578,20 +644,8 @@ fn consumed_decisions(metadata: &Path, proof: &HistoricalReplayProofV1) -> Resul
         }
         consumed.push(name);
     }
-    let name = "recovery-promise.postcard";
-    let path = metadata.join(name);
-    if canonical_file_exists(&path)? {
-        let bytes = read_canonical_file(&path)?;
-        let promise: DurableRecoveryPromiseV1 = postcard::from_bytes(&bytes)?;
-        if bytes != postcard::to_allocvec(&promise)?
-            || !proof.transitions.iter().any(|transition| {
-                matches!(transition, HistoricalTransitionV1::Recovery(certificate)
-                    if certificate.ballot == promise.ballot && certificate.votes.contains(&promise.vote))
-            })
-        {
-            return Err(StorageError::WorldMetadataMismatch);
-        }
-        consumed.push(name);
+    if recoverable_local_promise(metadata, anchor, proof)?.is_some() {
+        consumed.push("recovery-promise.postcard");
     }
     let name = "membership-promise.postcard";
     let path = metadata.join(name);

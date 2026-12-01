@@ -602,10 +602,10 @@ fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
     assert!(storage.publish_non_recovery_epoch_at(Some(&prior), &ordinary).is_err());
     assert_eq!(storage.load_epoch_record(world).unwrap(), prior);
 
-    assert!(storage.stage_recovery_certificate_at(&prior, &duplicate, true).is_err());
-    assert!(storage.publish_recovery_epoch_at(&prior, &wrong_parent, &certificate, true).is_err());
+    assert!(storage.stage_recovery_certificate_at(&prior, &duplicate, &fixture.authority, true).is_err());
+    assert!(storage.publish_recovery_epoch_at(&prior, &wrong_parent, &certificate, &fixture.authority, true).is_err());
     assert!(storage.load_pending_recovery_certificate(&prior).unwrap().is_none());
-    storage.stage_recovery_certificate_at(&prior, &certificate, true).unwrap();
+    storage.stage_recovery_certificate_at(&prior, &certificate, &fixture.authority, true).unwrap();
     assert_eq!(storage.load_epoch_record(world).unwrap(), prior);
     assert_eq!(storage.load_pending_recovery_certificate(&prior).unwrap(), Some(certificate.clone()));
     assert_eq!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).unwrap(), RecoveryPromiseResult::Idempotent);
@@ -624,12 +624,12 @@ fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
     assert_eq!(recovery_rejection_floor(Some(&certificate), None, later.round), None);
     let mut reordered = certificate.clone();
     reordered.votes.reverse();
-    assert!(storage.stage_recovery_certificate_at(&prior, &reordered, true).is_err());
-    assert!(storage.publish_recovery_epoch_at(&prior, &recovery, &reordered, false).is_err());
-    storage.publish_recovery_epoch_at(&prior, &recovery, &certificate, true).unwrap();
+    assert!(storage.stage_recovery_certificate_at(&prior, &reordered, &fixture.authority, true).is_err());
+    assert!(storage.publish_recovery_epoch_at(&prior, &recovery, &reordered, &fixture.authority, false).is_err());
+    storage.publish_recovery_epoch_at(&prior, &recovery, &certificate, &fixture.authority, true).unwrap();
     assert_eq!(storage.load_epoch_record(world).unwrap(), recovery);
     assert!(ensure_recovery_allows_lease(storage, &recovery).is_ok());
-    assert!(storage.publish_recovery_epoch_at(&prior, &recovery, &certificate, true).is_err());
+    assert!(storage.publish_recovery_epoch_at(&prior, &recovery, &certificate, &fixture.authority, true).is_err());
     assert!(storage.clear_recovery_promise_after_epoch_advance(world, 1).unwrap());
     assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).is_err());
     assert!(storage.load_recovery_promise(world).is_err());
@@ -696,7 +696,7 @@ fn staged_majority_without_local_vote_fences_predecessor_and_resumes_exactly() {
 
     // A receiving replica can crash after storing the proof and before
     // accepting the epoch, without ever having cast its own recovery vote.
-    storage.stage_recovery_certificate_at(&prior, &certificate, false).unwrap();
+    storage.stage_recovery_certificate_at(&prior, &certificate, &fixture.authority, false).unwrap();
     let reopened = Storage::open(fixture._temp.path()).unwrap();
     assert_eq!(reopened.load_pending_recovery_certificate(&prior).unwrap(), Some(certificate.clone()));
     assert!(reopened.load_recovery_promise(world).is_err());
@@ -743,16 +743,192 @@ fn staged_majority_without_local_vote_fences_predecessor_and_resumes_exactly() {
     std::fs::write(&path, b"unreadable staged certificate").unwrap();
     assert!(ensure_recovery_allows_lease(&reopened, &prior).is_err());
     assert!(reopened.publish_non_recovery_epoch_at(Some(&prior), &ordinary).is_err());
-    assert!(reopened.publish_recovery_epoch_at(&prior, &recovery, &certificate, false).is_err());
+    assert!(reopened.publish_recovery_epoch_at(&prior, &recovery, &certificate, &fixture.authority, false).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"unreadable staged certificate");
     std::fs::write(&path, exact).unwrap();
 
-    reopened.publish_recovery_epoch_at(&prior, &recovery, &certificate, false).unwrap();
+    reopened.publish_recovery_epoch_at(&prior, &recovery, &certificate, &fixture.authority, false).unwrap();
     assert_eq!(reopened.load_epoch_record(world).unwrap(), recovery);
     assert_eq!(reopened.load_recovery_certificate(world).unwrap(), certificate);
     assert!(reopened.load_pending_recovery_certificate(&recovery).unwrap().is_none());
     assert!(ensure_recovery_allows_lease(&reopened, &prior).is_err());
     assert!(ensure_recovery_allows_lease(&reopened, &recovery).is_ok());
+}
+
+#[test]
+fn certified_majority_resolves_only_exact_base_minority_dissent() {
+    for dissent_round in [7, 12] {
+        let third = PeerIdentity::from_secret_bytes([48; 32]);
+        let fixture = fixture_with_extra_member(Some(&third));
+        let storage = &fixture.storage;
+        let world = fixture.world;
+        let source = fixture._temp.path().join("minority-dissent-base");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("level.dat"), b"exact common base").unwrap();
+        let mut base = storage
+            .snapshot_directory(
+                &source,
+                SnapshotContext {
+                    world,
+                    snapshot_number: 1,
+                    epoch: 0,
+                    sequence: 1,
+                    previous_snapshot_hash: None,
+                    authority_peer_id: fixture.authority.peer_id(),
+                    authority_public_key: fixture.authority.public_key(),
+                },
+            )
+            .unwrap();
+        fixture.authority.sign_snapshot(&mut base).unwrap();
+        storage.commit_snapshot(&base).unwrap();
+        let prior = storage.load_epoch_record(world).unwrap();
+        let (mut dissent, mut dissent_vote) = signed_recovery_ballot_and_vote(&fixture);
+        dissent.round = dissent_round;
+        dissent.base_snapshot_hash = base.manifest_hash().unwrap();
+        dissent.base_state_hash = base.state_root;
+        sign_recovery_ballot(&fixture.authority, &mut dissent).unwrap();
+        dissent_vote.round = dissent.round;
+        dissent_vote.ballot_hash = dissent.ballot_hash().unwrap();
+        sign_recovery_vote(&fixture.authority, &mut dissent_vote).unwrap();
+        assert_eq!(
+            storage.promise_recovery_ballot_at(&prior, &dissent, &dissent_vote).unwrap(),
+            RecoveryPromiseResult::Accepted
+        );
+        let original = storage.load_recovery_promise(world).unwrap();
+        let path = storage.world_dir(world).join("metadata/recovery-promise.postcard");
+        let original_bytes = std::fs::read(&path).unwrap();
+
+        let mut chosen = dissent.clone();
+        chosen.round = 7;
+        sign_recovery_ballot(&fixture.member, &mut chosen).unwrap();
+        let mut winner_vote = dissent_vote.clone();
+        winner_vote.round = chosen.round;
+        winner_vote.candidate_peer_id = chosen.candidate_peer_id;
+        winner_vote.ballot_hash = chosen.ballot_hash().unwrap();
+        sign_recovery_vote(&fixture.member, &mut winner_vote).unwrap();
+        let mut other_vote = winner_vote.clone();
+        sign_recovery_vote(&third, &mut other_vote).unwrap();
+        let certificate =
+            RecoveryCertificateV1 { ballot: chosen.clone(), votes: vec![winner_vote.clone(), other_vote.clone()] };
+        let mut successor = EpochRecordV1 {
+            epoch_number: 1,
+            fencing_token: 1,
+            previous_epoch_hash: Some(prior.record_hash().unwrap()),
+            base_state_hash: base.state_root,
+            authority_peer_id: fixture.member.peer_id(),
+            authority_public_key: fixture.member.public_key(),
+            mode: EpochMode::Recovery,
+            signature: Vec::new(),
+            ..prior.clone()
+        };
+        successor.signature = fixture.member.sign(&successor.signing_bytes().unwrap());
+        validate_recovery_epoch(storage, fixture.member.peer_id(), &successor, &certificate).unwrap();
+        assert!(ensure_recovery_allows_lease(storage, &prior).is_err());
+
+        // No vote change or vote manufacture is allowed before the certificate
+        // is installed. Even a higher round cannot change the accepted value.
+        let mut new_round = chosen.clone();
+        new_round.round = dissent_round + 1;
+        sign_recovery_ballot(&fixture.member, &mut new_round).unwrap();
+        let mut switched = winner_vote.clone();
+        switched.round = new_round.round;
+        switched.ballot_hash = new_round.ballot_hash().unwrap();
+        sign_recovery_vote(&fixture.authority, &mut switched).unwrap();
+        assert!(matches!(
+            storage.promise_recovery_ballot_at(&prior, &new_round, &switched).unwrap(),
+            RecoveryPromiseResult::Rejected { .. }
+        ));
+        assert_eq!(storage.load_recovery_promise(world).unwrap(), original);
+
+        let insufficient = RecoveryCertificateV1 { ballot: chosen.clone(), votes: vec![winner_vote.clone()] };
+        let duplicate =
+            RecoveryCertificateV1 { ballot: chosen.clone(), votes: vec![winner_vote.clone(), winner_vote.clone()] };
+        let mut forged = certificate.clone();
+        forged.votes[0].signature[0] ^= 1;
+        let mut equivocating = certificate.clone();
+        let mut conflict_vote = winner_vote.clone();
+        sign_recovery_vote(&fixture.authority, &mut conflict_vote).unwrap();
+        equivocating.votes.push(conflict_vote);
+        for bad in [&insufficient, &duplicate, &forged, &equivocating] {
+            assert!(storage.publish_recovery_epoch_at(&prior, &successor, bad, &fixture.authority, false).is_err());
+            assert_eq!(storage.load_epoch_record(world).unwrap(), prior);
+            assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+            assert!(storage.load_pending_recovery_certificate(&prior).unwrap().is_none());
+        }
+        assert!(storage.stage_recovery_certificate_at(&prior, &certificate, &third, false).is_err());
+        assert!(storage.stage_recovery_certificate_at(&prior, &certificate, &fixture.member, true).is_err());
+
+        // A correctly signed but different base or a corrupted local promise
+        // cannot be consumed merely because a valid certificate exists.
+        let mut unrelated = original.clone();
+        unrelated.ballot.base_snapshot_hash = Hash32([89; 32]);
+        sign_recovery_ballot(&fixture.authority, &mut unrelated.ballot).unwrap();
+        unrelated.vote.ballot_hash = unrelated.ballot.ballot_hash().unwrap();
+        sign_recovery_vote(&fixture.authority, &mut unrelated.vote).unwrap();
+        let bytes = postcard::to_allocvec(&unrelated).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(storage.stage_recovery_certificate_at(&prior, &certificate, &fixture.authority, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let mut corrupt = original.clone();
+        corrupt.vote.signature[0] ^= 1;
+        std::fs::write(&path, postcard::to_allocvec(&corrupt).unwrap()).unwrap();
+        assert!(storage.stage_recovery_certificate_at(&prior, &certificate, &fixture.authority, false).is_err());
+        std::fs::write(&path, &original_bytes).unwrap();
+
+        storage.stage_recovery_certificate_at(&prior, &certificate, &fixture.authority, false).unwrap();
+        let reopened = Storage::open(fixture._temp.path()).unwrap();
+        assert_eq!(reopened.load_recovery_promise(world).unwrap(), original);
+        assert!(ensure_recovery_allows_lease(&reopened, &prior).is_err());
+        assert!(reopened.clear_adopted_recovery_promise_at(&successor, &certificate, &fixture.authority).is_err());
+        let mut another_proof = certificate.clone();
+        another_proof.votes.reverse();
+        assert!(reopened
+            .publish_recovery_epoch_at(&prior, &successor, &another_proof, &fixture.authority, false)
+            .is_err());
+        assert_eq!(reopened.load_pending_recovery_certificate(&prior).unwrap(), Some(certificate.clone()));
+        reopened.publish_recovery_epoch_at(&prior, &successor, &certificate, &fixture.authority, false).unwrap();
+        // Simulate crash after durable successor but before promise cleanup.
+        drop(reopened);
+        let reopened = Storage::open(fixture._temp.path()).unwrap();
+        assert_eq!(reopened.load_epoch_record(world).unwrap(), successor);
+        assert_eq!(reopened.load_recovery_certificate(world).unwrap(), certificate);
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+        assert!(reopened.clear_adopted_recovery_promise_at(&successor, &certificate, &third).is_err());
+        assert!(reopened.clear_adopted_recovery_promise_at(&successor, &another_proof, &fixture.authority).is_err());
+        assert!(reopened.clear_adopted_recovery_promise_at(&successor, &certificate, &fixture.authority).unwrap());
+        assert!(!path.exists());
+        assert!(!reopened.clear_adopted_recovery_promise_at(&successor, &certificate, &fixture.authority).unwrap());
+        let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &original_bytes);
+        let archived = reopened
+            .world_dir(world)
+            .join("metadata/authority-history")
+            .join(format!("recovery-promise-{hash}.postcard"));
+        assert_eq!(std::fs::read(archived).unwrap(), original_bytes);
+        assert!(reopened.promise_recovery_ballot_at(&prior, &dissent, &dissent_vote).is_err());
+        assert!(ensure_recovery_allows_lease(&reopened, &prior).is_err());
+        assert!(ensure_recovery_allows_lease(&reopened, &successor).is_ok());
+
+        // An old certificate replay cannot consume a subsequent generation's
+        // durable promise. This low-level fixture models that later record.
+        let mut future = dissent.clone();
+        future.base_epoch = 1;
+        future.base_fencing_token = 1;
+        future.target_epoch = 2;
+        future.target_fencing_token = 2;
+        future.round = 1;
+        sign_recovery_ballot(&fixture.authority, &mut future).unwrap();
+        let mut future_vote = dissent_vote.clone();
+        future_vote.base_epoch = 1;
+        future_vote.target_epoch = 2;
+        future_vote.round = 1;
+        future_vote.ballot_hash = future.ballot_hash().unwrap();
+        sign_recovery_vote(&fixture.authority, &mut future_vote).unwrap();
+        reopened.promise_recovery_ballot(&future, &future_vote).unwrap();
+        let future_record = reopened.load_recovery_promise(world).unwrap();
+        assert!(!reopened.clear_adopted_recovery_promise_at(&successor, &certificate, &fixture.authority).unwrap());
+        assert_eq!(reopened.load_recovery_promise(world).unwrap(), future_record);
+        assert!(ensure_recovery_allows_lease(&reopened, &successor).is_err());
+    }
 }
 
 #[test]
@@ -865,20 +1041,18 @@ fn cached_recovery_ballot_must_match_readable_durable_promise_before_certificati
         RecoveryPromiseResult::Accepted
     ));
     assert!(ensure_active_recovery_promise(&fixture.storage, &ballot).is_ok());
-    assert!(ensure_local_recovery_promise_allows_certificate(&fixture.storage, &ballot).is_ok());
 
     let mut conflicting = ballot.clone();
     conflicting.base_snapshot_hash = Hash32([92; 32]);
     conflicting.signature.clear();
     sign_recovery_ballot(&fixture.authority, &mut conflicting).unwrap();
-    assert!(ensure_local_recovery_promise_allows_certificate(&fixture.storage, &conflicting).is_err());
+    assert!(ensure_active_recovery_promise(&fixture.storage, &conflicting).is_err());
 
     let promise_path = fixture.storage.world_dir(fixture.world).join("metadata/recovery-promise.postcard");
     let corrupt = b"invalid durable recovery vote after quorum was in memory";
     std::fs::write(&promise_path, corrupt).unwrap();
     assert!(load_optional_recovery_promise(&fixture.storage, fixture.world).is_err());
     assert!(ensure_active_recovery_promise(&fixture.storage, &ballot).is_err());
-    assert!(ensure_local_recovery_promise_allows_certificate(&fixture.storage, &ballot).is_err());
     assert_eq!(std::fs::read(&promise_path).unwrap(), corrupt);
     assert!(fixture.storage.load_recovery_certificate(fixture.world).is_err());
     assert_eq!(fixture.storage.load_epoch_record(fixture.world).unwrap().epoch_number, 0);
@@ -923,7 +1097,7 @@ fn durable_recovery_vote_fences_lease_renewal_across_restart() {
 
 #[cfg(unix)]
 #[test]
-fn dangling_durable_recovery_promise_rejects_inbound_certificate_and_cached_ballot() {
+fn dangling_durable_recovery_promise_rejects_cached_ballot_and_read() {
     use std::os::unix::fs::symlink;
 
     let fixture = fixture();
@@ -934,7 +1108,7 @@ fn dangling_durable_recovery_promise_rejects_inbound_certificate_and_cached_ball
     symlink(fixture._temp.path().join("missing-vote"), &promise_path).unwrap();
 
     assert!(ensure_active_recovery_promise(&fixture.storage, &ballot).is_err());
-    assert!(ensure_local_recovery_promise_allows_certificate(&fixture.storage, &ballot).is_err());
+    assert!(load_optional_recovery_promise(&fixture.storage, fixture.world).is_err());
     assert!(std::fs::symlink_metadata(&promise_path).unwrap().file_type().is_symlink());
     assert_eq!(fixture.storage.load_epoch_record(fixture.world).unwrap().epoch_number, 0);
 }
@@ -1184,7 +1358,7 @@ fn inbound_recovery_lease_and_sleep_are_fenced_by_durable_signed_transfer() {
 }
 
 #[test]
-fn tampered_durable_recovery_signatures_block_cached_and_inbound_authority() {
+fn tampered_durable_recovery_signatures_block_cached_authority() {
     let fixture = fixture();
     let (ballot, vote) = signed_recovery_ballot_and_vote(&fixture);
     fixture.storage.promise_recovery_ballot(&ballot, &vote).unwrap();
@@ -1195,13 +1369,11 @@ fn tampered_durable_recovery_signatures_block_cached_and_inbound_authority() {
     broken_vote.vote.signature[0] ^= 0x55;
     std::fs::write(&path, postcard::to_allocvec(&broken_vote).unwrap()).unwrap();
     assert!(ensure_active_recovery_promise(&fixture.storage, &ballot).is_err());
-    assert!(ensure_local_recovery_promise_allows_certificate(&fixture.storage, &ballot).is_err());
 
     let mut broken_ballot = original;
     broken_ballot.ballot.signature[0] ^= 0x55;
     std::fs::write(&path, postcard::to_allocvec(&broken_ballot).unwrap()).unwrap();
     assert!(ensure_active_recovery_promise(&fixture.storage, &ballot).is_err());
-    assert!(ensure_local_recovery_promise_allows_certificate(&fixture.storage, &ballot).is_err());
     assert_eq!(fixture.storage.load_epoch_record(fixture.world).unwrap().epoch_number, 0);
     assert!(fixture.storage.load_recovery_certificate(fixture.world).is_err());
 }

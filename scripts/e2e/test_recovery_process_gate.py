@@ -18,6 +18,7 @@ MARKERS = {
     "withdrawn-successors": "WITHDRAWN_SUCCESSORS_NO_PERMIT",
     "divergent-membership": "DIVERGENT_MEMBERSHIP_NO_SPLIT_QUORUM",
     "removed-voter": "REMOVED_VOTER_FENCED_AND_REVOKED",
+    "certified-dissent": "CERTIFIED_MINORITY_DISSENT_RECONCILED",
 }
 
 

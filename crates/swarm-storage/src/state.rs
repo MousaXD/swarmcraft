@@ -206,7 +206,8 @@ impl Storage {
         let promise: DurableRecoveryPromiseV1 = postcard::from_bytes(&bytes)?;
         promise.ballot.validate_semantics()?;
         promise.vote.validate_semantics()?;
-        if promise.ballot.world_id != world
+        if bytes != postcard::to_allocvec(&promise)?
+            || promise.ballot.world_id != world
             || promise.vote.world_id != world
             || !promise.vote.matches_ballot(&promise.ballot)?
         {
@@ -305,17 +306,27 @@ impl Storage {
         if epoch.epoch_number != accepted_epoch {
             return Err(StorageError::WorldMetadataMismatch);
         }
-        self.validate_recovery_promise_supersession(&epoch, &promise)?;
+        self.archive_and_remove_recovery_promise_locked(&epoch, &promise)?;
+        Ok(true)
+    }
+
+    pub(crate) fn archive_and_remove_recovery_promise_locked(
+        &self,
+        epoch: &EpochRecordV1,
+        promise: &DurableRecoveryPromiseV1,
+    ) -> Result<(), StorageError> {
+        self.validate_recovery_promise_supersession(epoch, promise)?;
+        let world = epoch.world_id;
         let path = self.control_path_v2(world, "recovery-promise.postcard");
         let bytes = read_canonical_file(&path)?;
         let exact: DurableRecoveryPromiseV1 = postcard::from_bytes(&bytes)?;
-        if exact != promise {
+        if &exact != promise || bytes != postcard::to_allocvec(promise)? {
             return Err(StorageError::WorldMetadataMismatch);
         }
         let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
         self.archive_history_locked(world, &format!("recovery-promise-{hash}.postcard"), &bytes)?;
         durable_remove(&path)?;
-        Ok(true)
+        Ok(())
     }
 
     /// WorldConfig authority transition rule:

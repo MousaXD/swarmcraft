@@ -264,10 +264,14 @@ A safe continuation must distinguish a known certified value from an election
 for which no certificate can possibly exist. This requires a separately
 reviewed, durably recorded and authenticated reconciliation protocol; a new
 round, missing file, stale status, disconnected candidate or clock timeout is
-not such evidence. A valid exact-base majority certificate may provide a
-narrower reconciliation path for dissenting minority promises, but current
-direct and historical publication rules still reject some such local promises.
-Do not claim that this path is implemented for arbitrary conflicts.
+not such evidence. Direct recovery and verified historical replay support narrow adoption of a
+known, independently verified majority certificate over an exact-base minority
+promise. The local signed vote remains immutable and is archived before removal
+after durable publication. The certificate must bind the same predecessor,
+checkpoint and original signed voter set; a different-candidate promise must
+not belong to a voter included in the competing certificate. This does not
+authorize a new vote, arbitrary conflict resolution, or takeover without a
+known certificate.
 
 Before activating a reconciliation transition, independently verify:
 

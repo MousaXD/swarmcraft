@@ -1,9 +1,10 @@
 use crate::{
     transaction::{canonical_file_exists, durable_atomic_write, durable_remove, io_error, read_canonical_file},
-    Storage, StorageError,
+    DurableRecoveryPromiseV1, Storage, StorageError,
 };
 use std::{collections::HashSet, io};
-use swarm_protocol::{EpochMode, EpochRecordV1, Hash32, RecoveryCertificateV1, WorldId};
+use swarm_core::PeerIdentity;
+use swarm_protocol::{EpochMode, EpochRecordV1, Hash32, MembershipRecordV1, RecoveryCertificateV1, WorldId};
 
 const CERTIFICATE: &str = "recovery-certificate.postcard";
 const PENDING_CERTIFICATE: &str = "recovery-certificate-pending.postcard";
@@ -94,10 +95,11 @@ impl Storage {
         &self,
         predecessor: &EpochRecordV1,
         certificate: &RecoveryCertificateV1,
+        local: &PeerIdentity,
         require_candidate_vote: bool,
     ) -> Result<(), StorageError> {
         let _guard = self.lock_world_transaction(predecessor.world_id)?;
-        self.stage_recovery_certificate_locked(predecessor, certificate, require_candidate_vote)
+        self.stage_recovery_certificate_locked(predecessor, certificate, local, require_candidate_vote)
     }
 
     /// Publish the proof before its exact successor epoch, under one world
@@ -108,6 +110,7 @@ impl Storage {
         predecessor: &EpochRecordV1,
         record: &EpochRecordV1,
         certificate: &RecoveryCertificateV1,
+        local: &PeerIdentity,
         require_candidate_vote: bool,
     ) -> Result<(), StorageError> {
         let _guard = self.lock_world_transaction(predecessor.world_id)?;
@@ -125,7 +128,7 @@ impl Storage {
             &record.signature,
         )
         .map_err(|_| StorageError::WorldMetadataMismatch)?;
-        self.stage_recovery_certificate_locked(predecessor, certificate, require_candidate_vote)?;
+        self.stage_recovery_certificate_locked(predecessor, certificate, local, require_candidate_vote)?;
         self.save_epoch_record_locked(record)
     }
 
@@ -133,37 +136,27 @@ impl Storage {
         &self,
         predecessor: &EpochRecordV1,
         certificate: &RecoveryCertificateV1,
+        local: &PeerIdentity,
         require_candidate_vote: bool,
     ) -> Result<(), StorageError> {
         let ballot = &certificate.ballot;
         let invalid = || StorageError::WorldMetadataMismatch;
         let membership = self.validate_recovery_base_locked(predecessor, ballot)?;
-        validate_stored_certificate(certificate, predecessor.world_id)?;
-        let mut voters = HashSet::new();
-        for vote in &certificate.votes {
-            swarm_core::verify_recovery_vote_signature(vote).map_err(|_| invalid())?;
-            if !voters.insert(vote.voter_peer_id)
-                || !membership.members.iter().any(|member| {
-                    !member.banned && member.peer_id == vote.voter_peer_id && member.public_key == vote.voter_public_key
-                })
-            {
-                return Err(invalid());
-            }
-        }
-        if voters.len() <= membership.members.iter().filter(|member| !member.banned).count() / 2 {
+        validate_certificate_voters(certificate, &membership)?;
+        if require_candidate_vote != (local.peer_id() == ballot.candidate_peer_id)
+            || !membership.members.iter().any(|member| {
+                !member.banned && member.peer_id == local.peer_id() && member.public_key == local.public_key()
+            })
+        {
             return Err(invalid());
         }
         match self.load_recovery_promise(ballot.world_id) {
             Ok(promise) => {
-                swarm_core::verify_recovery_ballot_signature(&promise.ballot).map_err(|_| invalid())?;
-                swarm_core::verify_recovery_vote_signature(&promise.vote).map_err(|_| invalid())?;
-                if promise.ballot.round > ballot.round
-                    || (promise.ballot.round == ballot.round
-                        && promise.ballot.ballot_hash()? != ballot.ballot_hash()?)
+                validate_promise_adoption(&promise, certificate, &membership)?;
+                if promise.vote.voter_peer_id != local.peer_id()
+                    || promise.vote.voter_public_key != local.public_key()
                     || (require_candidate_vote
-                        && (promise.ballot != *ballot
-                            || promise.vote.voter_peer_id != ballot.candidate_peer_id
-                            || !certificate.votes.contains(&promise.vote)))
+                        && (promise.ballot != *ballot || !certificate.votes.contains(&promise.vote)))
                 {
                     return Err(invalid());
                 }
@@ -179,6 +172,57 @@ impl Storage {
             return if pending == *certificate { Ok(()) } else { Err(invalid()) };
         }
         self.save_recovery_certificate_locked(certificate)
+    }
+
+    /// Finish cleanup after the exact accepted recovery proof is replayed.
+    /// A later generation's promise is not consumed by an old acknowledgement.
+    /// The caller independently verifies the full accepted epoch history.
+    pub fn clear_adopted_recovery_promise_at(
+        &self,
+        record: &EpochRecordV1,
+        certificate: &RecoveryCertificateV1,
+        local: &PeerIdentity,
+    ) -> Result<bool, StorageError> {
+        let world = record.world_id;
+        let _guard = self.lock_world_transaction(world)?;
+        let invalid = || StorageError::WorldMetadataMismatch;
+        if self.load_epoch_record(world)? != *record
+            || !matches_recovery_epoch(certificate, record)
+            || self.load_recovery_certificate(world)? != *certificate
+        {
+            return Err(invalid());
+        }
+        let promise = match self.load_recovery_promise(world) {
+            Ok(promise) => promise,
+            Err(StorageError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        swarm_core::verify_recovery_ballot_signature(&promise.ballot).map_err(|_| invalid())?;
+        swarm_core::verify_recovery_vote_signature(&promise.vote).map_err(|_| invalid())?;
+        if promise.vote.voter_peer_id != local.peer_id() || promise.vote.voter_public_key != local.public_key() {
+            return Err(invalid());
+        }
+        if promise.ballot.base_epoch >= record.epoch_number && promise.ballot.base_fencing_token >= record.fencing_token
+        {
+            return Ok(false);
+        }
+        let ballot = &certificate.ballot;
+        let predecessor = self.load_epoch_by_hash_locked(world, record.previous_epoch_hash.ok_or_else(invalid)?)?;
+        if predecessor.epoch_number != ballot.base_epoch || predecessor.fencing_token != ballot.base_fencing_token {
+            return Err(invalid());
+        }
+        swarm_core::verify_signature(
+            predecessor.authority_peer_id,
+            predecessor.authority_public_key,
+            &predecessor.signing_bytes()?,
+            &predecessor.signature,
+        )
+        .map_err(|_| invalid())?;
+        let membership = self.load_membership_by_hash(world, ballot.membership_hash)?;
+        validate_certificate_voters(certificate, &membership)?;
+        validate_promise_adoption(&promise, certificate, &membership)?;
+        self.archive_and_remove_recovery_promise_locked(record, &promise)?;
+        Ok(true)
     }
 
     pub fn load_recovery_certificate(&self, world: WorldId) -> Result<RecoveryCertificateV1, StorageError> {
@@ -345,6 +389,104 @@ fn certificate_for_epoch<'a>(
         return Err(StorageError::WorldMetadataMismatch);
     }
     Ok(Some(proof))
+}
+
+/// Check a complete certificate against its original signed canonical roster.
+pub(crate) fn validate_certificate_voters(
+    certificate: &RecoveryCertificateV1,
+    membership: &MembershipRecordV1,
+) -> Result<(), StorageError> {
+    let ballot = &certificate.ballot;
+    let invalid = || StorageError::WorldMetadataMismatch;
+    validate_stored_certificate(certificate, membership.world_id)?;
+    swarm_core::verify_membership_signature(membership).map_err(|_| invalid())?;
+    swarm_core::verify_recovery_ballot_signature(ballot).map_err(|_| invalid())?;
+    if membership.epoch != ballot.base_epoch
+        || membership.record_hash()? != ballot.membership_hash
+        || !membership.members.iter().any(|member| {
+            !member.banned
+                && member.authority_eligible
+                && member.peer_id == ballot.candidate_peer_id
+                && member.public_key == ballot.candidate_public_key
+        })
+    {
+        return Err(invalid());
+    }
+    let mut voters = HashSet::new();
+    for vote in &certificate.votes {
+        swarm_core::verify_recovery_vote_signature(vote).map_err(|_| invalid())?;
+        if !voters.insert(vote.voter_peer_id)
+            || !membership.members.iter().any(|member| {
+                !member.banned && member.peer_id == vote.voter_peer_id && member.public_key == vote.voter_public_key
+            })
+        {
+            return Err(invalid());
+        }
+    }
+    if voters.len() <= membership.members.iter().filter(|member| !member.banned).count() / 2 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// A known certified value can resolve a minority promise for the exact
+/// same base. It cannot authorize a new vote or a candidate change in an
+/// uncompleted election. The caller must validate the full certificate and
+/// exact predecessor, and bind the promise voter to the local identity.
+pub(crate) fn validate_promise_adoption(
+    promise: &DurableRecoveryPromiseV1,
+    certificate: &RecoveryCertificateV1,
+    membership: &MembershipRecordV1,
+) -> Result<(), StorageError> {
+    let old = &promise.ballot;
+    let chosen = &certificate.ballot;
+    let invalid = || StorageError::WorldMetadataMismatch;
+    swarm_core::verify_recovery_ballot_signature(old).map_err(|_| invalid())?;
+    swarm_core::verify_recovery_vote_signature(&promise.vote).map_err(|_| invalid())?;
+    if !promise.vote.matches_ballot(old)?
+        || old.protocol_version != chosen.protocol_version
+        || old.world_id != chosen.world_id
+        || old.base_epoch != chosen.base_epoch
+        || old.base_fencing_token != chosen.base_fencing_token
+        || old.target_epoch != chosen.target_epoch
+        || old.target_fencing_token != chosen.target_fencing_token
+        || old.base_snapshot_hash != chosen.base_snapshot_hash
+        || old.base_state_hash != chosen.base_state_hash
+        || old.membership_hash != chosen.membership_hash
+        || !membership.members.iter().any(|member| {
+            !member.banned
+                && member.authority_eligible
+                && member.peer_id == old.candidate_peer_id
+                && member.public_key == old.candidate_public_key
+        })
+        || !membership.members.iter().any(|member| {
+            !member.banned
+                && member.peer_id == promise.vote.voter_peer_id
+                && member.public_key == promise.vote.voter_public_key
+        })
+    {
+        return Err(invalid());
+    }
+    let included = certificate.votes.iter().find(|vote| vote.voter_peer_id == promise.vote.voter_peer_id);
+    if old == chosen {
+        if included.is_some_and(|vote| *vote != promise.vote) {
+            return Err(invalid());
+        }
+    } else if old.candidate_peer_id == chosen.candidate_peer_id
+        && old.candidate_public_key == chosen.candidate_public_key
+    {
+        // Preserve the existing same-value higher-round case. Different
+        // signed ballots at one round or a rollback to an older certified
+        // round with this voter's signature remain a conservative denial.
+        if old.round == chosen.round || (old.round > chosen.round && included.is_some()) {
+            return Err(invalid());
+        }
+    } else if included.is_some() {
+        // The minority voter cannot have also voted for a conflicting
+        // candidate at this base. Do not accept evidence of equivocation.
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn validate_stored_certificate(certificate: &RecoveryCertificateV1, world: WorldId) -> Result<(), StorageError> {
