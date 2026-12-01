@@ -209,27 +209,26 @@ impl Storage {
             return Err(StorageError::WorldMetadataMismatch);
         }
         record.validate_semantics()?;
-        self.confirm_first_contact_epoch_visibility(world, &bytes)?;
+        // Retain the existing fail-closed marker type check even for worlds
+        // whose epoch has already advanced past first contact.
+        canonical_file_exists(&self.control_path(world, FIRST_CONTACT_PUBLICATION))?;
+        self.confirm_epoch_visibility(world, &bytes)?;
         self.ensure_stale_publication_clear(world)?;
         Ok(record)
     }
 
-    /// The retained first-contact marker precedes the final epoch rename.
-    /// If that rename returned a synchronization error, a readable epoch is
-    /// not yet a durable completion. Confirm the exact current record before
-    /// a normal read can expose it. Older completed/advanced worlds keep the
-    /// same marker; never reinstall their historical target to confirm them.
+    /// An ordinary or first-contact epoch rename can make the new bytes
+    /// visible before its synchronization succeeds. Confirm the exact
+    /// current record before a normal read can expose it. Never reinstall a
+    /// historical target to confirm an advanced world.
     /// Cache only successful barriers for exact bytes, not authority validity.
-    fn confirm_first_contact_epoch_visibility(&self, world: WorldId, bytes: &[u8]) -> Result<(), StorageError> {
-        if !canonical_file_exists(&self.control_path(world, FIRST_CONTACT_PUBLICATION))? {
-            return Ok(());
-        }
+    fn confirm_epoch_visibility(&self, world: WorldId, bytes: &[u8]) -> Result<(), StorageError> {
         let digest = Hash32(*blake3::hash(bytes).as_bytes());
-        if self.first_contact_epoch_confirmed(world, digest) {
+        if self.epoch_confirmed(world, digest) {
             return Ok(());
         }
         confirm_existing_exact(&self.control_path(world, "epoch.postcard"), bytes)?;
-        self.remember_first_contact_epoch_confirmation(world, digest);
+        self.remember_epoch_confirmation(world, digest);
         Ok(())
     }
 
@@ -1953,6 +1952,57 @@ mod tests {
         assert!(!store.stale_publication_pending(world).unwrap());
         assert_eq!(store.load_epoch_record(world).unwrap(), *proof.epochs.last().unwrap());
         assert_eq!(store.latest_snapshot(world).unwrap().unwrap(), second_manifest);
+    }
+
+    #[test]
+    fn ordinary_epoch_visibility_requires_durability_before_live_read() {
+        use crate::transaction::{
+            fail_next_atomic_post_rename_sync_for_test, fail_next_directory_sync_for_test, sync_parent,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let store = Storage::open(temp.path()).unwrap();
+        let world = WorldId([0x96; 32]);
+        let identity = swarm_core::PeerIdentity::from_secret_bytes([42; 32]);
+        let mut previous = epoch_record(world, 2, 1, 1);
+        previous.authority_peer_id = identity.peer_id();
+        previous.authority_public_key = identity.public_key();
+        previous.signature = identity.sign(&previous.signing_bytes().unwrap());
+        store.save_epoch_record(&previous).unwrap();
+        assert_eq!(store.load_epoch_record(world).unwrap(), previous);
+        let mut next = EpochRecordV1 {
+            epoch_number: 2,
+            fencing_token: 2,
+            previous_epoch_hash: Some(previous.record_hash().unwrap()),
+            signature: Vec::new(),
+            ..previous.clone()
+        };
+        next.signature = identity.sign(&next.signing_bytes().unwrap());
+        let path = store.control_path(world, "epoch.postcard");
+        let metadata = path.parent().unwrap();
+        assert!(!store.control_path(world, FIRST_CONTACT_PUBLICATION).exists());
+        fail_next_atomic_post_rename_sync_for_test(&path);
+        assert!(store
+            .publish_non_recovery_epoch_at(Some(&previous), &next)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes, postcard::to_allocvec(&next).unwrap());
+        // A cache entry for the previous generation cannot confirm the new one.
+        fail_next_directory_sync_for_test(metadata);
+        assert!(store.load_epoch_record(world).unwrap_err().to_string().contains("injected directory sync failure"));
+        drop(store);
+        let store = Storage::open(temp.path()).unwrap();
+        fail_next_directory_sync_for_test(&store.world_dir(world));
+        assert!(store.load_epoch_record(world).unwrap_err().to_string().contains("injected directory sync failure"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(store.load_epoch_record(world).unwrap(), next);
+        fail_next_directory_sync_for_test(metadata);
+        assert_eq!(store.clone().load_epoch_record(world).unwrap(), next);
+        assert!(sync_parent(metadata).is_err());
+        assert_eq!(store.load_epoch_by_hash(world, previous.record_hash().unwrap()).unwrap(), previous);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!store.control_path(world, FIRST_CONTACT_PUBLICATION).exists());
     }
 
     #[test]

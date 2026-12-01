@@ -147,9 +147,9 @@ pub struct SnapshotContext {
 #[derive(Debug, Clone)]
 pub struct Storage {
     root: PathBuf,
-    // Process-local, bounded memoization of successful first-contact epoch
+    // Process-local, bounded memoization of successful canonical epoch
     // durability barriers. This is not a signature or authority cache.
-    first_contact_epoch_confirmations: Arc<Mutex<BTreeMap<WorldId, Hash32>>>,
+    epoch_confirmations: Arc<Mutex<BTreeMap<WorldId, Hash32>>>,
     // Successful exact head + required marker barriers, never a cache of
     // manifest validity. Every read still checks both records and the target.
     canonical_head_confirmations: Arc<Mutex<BTreeMap<WorldId, Hash32>>>,
@@ -159,7 +159,7 @@ impl Storage {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let this = Self {
             root: root.into(),
-            first_contact_epoch_confirmations: Arc::default(),
+            epoch_confirmations: Arc::default(),
             canonical_head_confirmations: Arc::default(),
         };
         crate::profile::activate(&this.root)?;
@@ -181,12 +181,12 @@ impl Storage {
         &self.root
     }
 
-    pub(crate) fn first_contact_epoch_confirmed(&self, world: WorldId, digest: Hash32) -> bool {
-        self.first_contact_epoch_confirmations.lock().is_ok_and(|cache| cache.get(&world) == Some(&digest))
+    pub(crate) fn epoch_confirmed(&self, world: WorldId, digest: Hash32) -> bool {
+        self.epoch_confirmations.lock().is_ok_and(|cache| cache.get(&world) == Some(&digest))
     }
 
-    pub(crate) fn remember_first_contact_epoch_confirmation(&self, world: WorldId, digest: Hash32) {
-        if let Ok(mut cache) = self.first_contact_epoch_confirmations.lock() {
+    pub(crate) fn remember_epoch_confirmation(&self, world: WorldId, digest: Hash32) {
+        if let Ok(mut cache) = self.epoch_confirmations.lock() {
             const MAX_CONFIRMED_WORLDS: usize = 128;
             if cache.len() >= MAX_CONFIRMED_WORLDS && !cache.contains_key(&world) {
                 cache.clear();
