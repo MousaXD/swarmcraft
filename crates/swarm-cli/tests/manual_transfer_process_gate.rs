@@ -1107,6 +1107,7 @@ mod hosted_live {
                 bob.storage.load_epoch_record(world).is_ok_and(|value| value == epoch)
                     && !swarm_cli::authority_permit::permit_path(&bob.paths, world).exists()
                     && !load_migration_status(&bob.paths, world).is_ok_and(|status| status.runtime_ready)
+                    && swarm_cli::live_authority::verify_playable_epoch(&bob.storage, &epoch).is_ok()
             });
             swarm_cli::live_authority::verify_playable_epoch(&bob.storage, &epoch).unwrap();
             let route = verified_route(&carol, world, &alice, 3, &peers);

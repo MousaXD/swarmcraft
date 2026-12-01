@@ -605,3 +605,19 @@ Four scoped local code commits, not pushed:
   treat earlier green evidence as a pass of this changed source.
 - Preserve historical failure runs and all authority, resource, consent,
   process ownership and canonical publication gates. No merge/release.
+
+## 1 December: fifth hosted result and response-session correction
+
+- [46657385753](https://github.com/MousaXD/swarmcraft/actions/runs/46657385753)
+  on dacd989: 11/14 execution jobs passed, strict recovery 11/11,
+  independently verified runtime labels 7/9. The aggregate correctly
+  failed: two player-control tests interrupted during reconnect, a
+  stale-replay specific-regression log receipt missing despite real
+  runtime test success, and a quorum-loss test checking a returned
+  replica before signed membership convergence.
+- Corrective revision: reject stale physical-session application
+  responses, retain bounded distinct invalid permit samples, wait for
+  full signed playable-epoch verification, and retry only incomplete
+  explicit denial observations after renewed mutual authentication.
+  Preserve existing deadlines and all safety gates. Requalify exact
+  source on free hosted runners; do not promote prior receipts.

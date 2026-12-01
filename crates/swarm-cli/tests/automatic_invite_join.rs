@@ -109,6 +109,135 @@ fn wait_until(label: &str, timeout: Duration, mut predicate: impl FnMut() -> boo
     panic!("timed out waiting for {label}");
 }
 
+/// A denial is evidence only after mutual application authentication on the
+/// current physical session. A duplicate dial or hard restart can interrupt
+/// an in-flight probe; retry only unfinished observations inside the original
+/// test deadline. Never count a transport failure, timeout, or pre-auth error
+/// as a world authorization refusal.
+async fn observe_authenticated_denials(
+    probe: &mut swarm_network::SwarmNode,
+    issuer: &PeerFixture,
+    address: &str,
+    cases: Vec<(String, swarm_network::WireRequest, bool)>,
+    deadline: Duration,
+    mut additional_condition: impl FnMut() -> bool,
+    mut inspect_inbound: impl FnMut(&swarm_network::WireRequest),
+) {
+    use swarm_network::{NetworkEvent, WireRequest, WireResponse};
+    let transport = issuer.transport_peer.parse().unwrap();
+    let expected = issuer.identity.peer_id();
+    let mut remaining = (0..cases.len()).collect::<std::collections::BTreeSet<_>>();
+    let mut pending = Vec::new();
+    let mut ping = None;
+    let mut mutual = false;
+    let mut retry = tokio::time::interval(Duration::from_millis(1200));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut nonce = 0x2700_u64;
+    let result = tokio::time::timeout(deadline, async {
+        loop {
+            if remaining.is_empty() && additional_condition() {
+                break;
+            }
+            tokio::select! {
+                _ = retry.tick() => {
+                    if probe.application_peer(&transport) != Some(expected) {
+                        mutual = false;
+                        pending.clear();
+                        ping = None;
+                        let _ = probe.dial(address.parse().unwrap());
+                    } else if !remaining.is_empty() {
+                        // Bound each incomplete round without extending the
+                        // original overall deadline. Old IDs are not credited.
+                        if ping.is_some_and(|(_, _, sent): (_, _, Instant)| sent.elapsed() >= Duration::from_secs(3))
+                            || pending.iter().any(|(_, _, sent): &(_, _, Instant)| sent.elapsed() >= Duration::from_secs(5))
+                        {
+                            mutual = false;
+                            pending.clear();
+                            ping = None;
+                        }
+                        if !mutual && ping.is_none() {
+                            nonce += 1;
+                            ping = Some((probe.send_request(&transport, WireRequest::Ping { nonce }).unwrap(), nonce, Instant::now()));
+                        } else if mutual && pending.is_empty() {
+                            for &index in &remaining {
+                                pending.push((probe.send_request(&transport, cases[index].1.clone()).unwrap(), index, Instant::now()));
+                            }
+                        }
+                    }
+                }
+                event = probe.next_event() => {
+                    match event.unwrap() {
+                        NetworkEvent::Connected { transport_peer } | NetworkEvent::Disconnected { transport_peer }
+                            if transport_peer == transport => {
+                            mutual = false;
+                            pending.clear();
+                            ping = None;
+                        }
+                        NetworkEvent::Response { transport_peer, request_id, response }
+                            if transport_peer == transport => {
+                            if let Some((id, expected_nonce, _)) = ping {
+                                if id == request_id {
+                                    ping = None;
+                                    if probe.application_peer(&transport) != Some(expected) {
+                                        mutual = false;
+                                        continue;
+                                    }
+                                    match response {
+                                        WireResponse::Pong { nonce } if nonce == expected_nonce => mutual = true,
+                                        WireResponse::Error { code, .. } if matches!(code.as_str(), "HANDSHAKE_REQUIRED" | "AUTH_CONNECTION_RETRY" | "RATE_LIMITED") => mutual = false,
+                                        other => panic!("unexpected mutual authentication response: {other:?}"),
+                                    }
+                                    continue;
+                                }
+                            }
+                            if let Some(pos) = pending.iter().position(|(id, ..)| *id == request_id) {
+                                let (_, index, _) = pending.swap_remove(pos);
+                                if !mutual || probe.application_peer(&transport) != Some(expected) {
+                                    mutual = false;
+                                    pending.clear();
+                                    continue;
+                                }
+                                if matches!(&response, WireResponse::Error { code, .. } if matches!(code.as_str(), "HANDSHAKE_REQUIRED" | "AUTH_CONNECTION_RETRY" | "RATE_LIMITED")) {
+                                    mutual = false;
+                                    pending.clear();
+                                    continue;
+                                }
+                                let (label, _, empty_replay) = &cases[index];
+                                if *empty_replay {
+                                    assert!(matches!(&response, WireResponse::HistoricalReplayProof(None)), "{label}: unexpected response: {response:?}");
+                                } else {
+                                    assert!(matches!(&response, WireResponse::Error { code, message } if code == "WORLD_ACCESS_DENIED" && message == "World access unavailable"), "{label}: unexpected response: {response:?}");
+                                }
+                                assert!(remaining.remove(&index));
+                            }
+                        }
+                        NetworkEvent::OutboundFailure { transport_peer, request_id, error } if transport_peer == transport => {
+                            if ping.is_some_and(|(id, ..)| id == request_id) || pending.iter().any(|(id, ..)| *id == request_id) {
+                                eprintln!("denial probe interrupted; reauthenticate before retry: {error}");
+                                mutual = false;
+                                pending.clear();
+                                ping = None;
+                            }
+                        }
+                        NetworkEvent::InboundRequest { request, channel, .. } => {
+                            inspect_inbound(&request);
+                            let _ = probe.respond(channel, WireResponse::Error { code: "TEST_PROBE".into(), message: "probe has no active replica".into() });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }).await;
+    assert!(
+        result.is_ok(),
+        "authenticated denial deadline expired; unobserved={:?}; additional_condition={}",
+        remaining.iter().map(|&i| &cases[i].0).collect::<Vec<_>>(),
+        additional_condition()
+    );
+    assert!(remaining.is_empty());
+}
+
 #[test]
 fn revoked_invite_is_denied_by_restarted_issuer_while_another_grant_works() {
     let issuer = peer_fixture();
@@ -306,7 +435,7 @@ fn revoked_invite_is_denied_by_restarted_issuer_while_another_grant_works() {
     // both private metadata and historical replay; observe the wire
     // refusals, not just an absence of new bytes on disk. Continue polling
     // until an authorized current replica has verified the new checkpoint.
-    use swarm_network::{NetworkEvent, SwarmNode, WireRequest, WireResponse};
+    use swarm_network::{SwarmNode, WireRequest};
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let key = load_or_create_transport_key(&allowed.paths.transport_key()).unwrap();
@@ -314,54 +443,22 @@ fn revoked_invite_is_denied_by_restarted_issuer_while_another_grant_works() {
         let mut probe = SwarmNode::new(key, hello, allowed.identity.network_signing_key()).unwrap();
         probe.listen(format!("/ip4/{local_ip}/udp/{}/quic-v1", allowed.port).parse().unwrap()).unwrap();
         probe.dial(address.parse().unwrap()).unwrap();
-        let mut status_request = None;
-        let mut replay_request = None;
-        let mut pull_request = None;
-        let mut status_denied = false;
-        let mut replay_denied = false;
-        let mut pull_denied = false;
-        tokio::time::timeout(Duration::from_secs(45), async {
-            loop {
-                tokio::select! {
-                    event = probe.next_event() => {
-                        match event.unwrap() {
-                            NetworkEvent::Authenticated { transport_peer, application_peer } if application_peer == issuer.identity.peer_id() => {
-                                status_request = Some(probe.send_request(&transport_peer, WireRequest::WorldStatus { world_id: world }).unwrap());
-                                replay_request = Some(probe.send_request(&transport_peer, WireRequest::HistoricalReplayProof { world_id: world }).unwrap());
-                                pull_request = Some(probe.send_request(&transport_peer, WireRequest::ReplicaBlobRead { target: pull_target, hash: pull_hash, offset: 0, max_bytes: 128 }).unwrap());
-                            }
-                            NetworkEvent::Response { transport_peer, request_id, response } if probe.application_peer(&transport_peer) == Some(issuer.identity.peer_id()) => {
-                                if Some(request_id) == status_request {
-                                    assert!(matches!(response, WireResponse::Error { code, .. } if code == "WORLD_ACCESS_DENIED"));
-                                    status_denied = true;
-                                } else if Some(request_id) == replay_request {
-                                    assert!(matches!(response, WireResponse::HistoricalReplayProof(None)));
-                                    replay_denied = true;
-                                } else if Some(request_id) == pull_request {
-                                    assert!(matches!(response, WireResponse::Error { code, .. } if code == "WORLD_ACCESS_DENIED"));
-                                    pull_denied = true;
-                                }
-                            }
-                            NetworkEvent::InboundRequest { request, channel, .. } => {
-                                assert!(!matches!(&request, WireRequest::SnapshotManifest(manifest) if manifest.world_id == world && manifest.snapshot_number > head.snapshot_number));
-                                assert!(!matches!(&request, WireRequest::HistoricalReplayOffer { world_id, .. } if *world_id == world));
-                                assert!(!matches!(&request, WireRequest::BlobChunk { world_id, .. } if *world_id == world));
-                                // The removed peer may still receive its signed
-                                // membership removal certificate for convergence.
-                                let _ = probe.respond(channel, WireResponse::Error { code: "TEST_PROBE".into(), message: "probe has no active replica".into() });
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                }
-                if status_denied && replay_denied && pull_denied && survivor.storage.latest_snapshot(world).ok().flatten().as_ref() == Some(&next_manifest)
-                    && survivor.storage.verify_snapshot(&next_manifest).is_ok()
-                {
-                    break;
-                }
-            }
-        }).await.expect("removed identity denied while current replica obtains new save");
+        observe_authenticated_denials(
+            &mut probe, &issuer, &address,
+            vec![
+                ("removed status".into(), WireRequest::WorldStatus { world_id: world }, false),
+                ("removed replay".into(), WireRequest::HistoricalReplayProof { world_id: world }, true),
+                ("removed blob read".into(), WireRequest::ReplicaBlobRead { target: pull_target, hash: pull_hash, offset: 0, max_bytes: 128 }, false),
+            ],
+            Duration::from_secs(45),
+            || survivor.storage.latest_snapshot(world).ok().flatten().as_ref() == Some(&next_manifest)
+                && survivor.storage.verify_snapshot(&next_manifest).is_ok(),
+            |request| {
+                assert!(!matches!(request, WireRequest::SnapshotManifest(manifest) if manifest.world_id == world && manifest.snapshot_number > head.snapshot_number));
+                assert!(!matches!(request, WireRequest::HistoricalReplayOffer { world_id, .. } if *world_id == world));
+                assert!(!matches!(request, WireRequest::BlobChunk { world_id, .. } if *world_id == world));
+            },
+        ).await;
     });
     assert_eq!(allowed.storage.latest_snapshot(world).unwrap().unwrap(), head);
     assert!(allowed.storage.verify_snapshot(&head).is_ok());
@@ -1111,7 +1208,7 @@ fn late_join_after_signed_wake_retargets_during_download_and_publishes_only_fina
 
 #[test]
 fn lost_device_retirement_requires_surviving_joint_quorum_and_denies_old_bearer_invite() {
-    use swarm_network::{NetworkEvent, SwarmNode, WireRequest, WireResponse};
+    use swarm_network::{SwarmNode, WireRequest};
     use swarm_protocol::{SleepRecordV1, PROTOCOL_VERSION};
 
     let issuer = peer_fixture();
@@ -1315,115 +1412,26 @@ fn lost_device_retirement_requires_surviving_joint_quorum_and_denies_old_bearer_
         let mut probe = SwarmNode::new(key, hello, lost.identity.network_signing_key()).unwrap();
         probe.listen(format!("/ip4/{ip}/udp/{}/quic-v1", lost.port).parse().unwrap()).unwrap();
         probe.dial(address.parse().unwrap()).unwrap();
-        let mut requests = Vec::new();
-        let mut denied = 0;
-        let mut authenticated = None;
-        let mut ping_request = None;
-        let mut ping_attempts = 0;
-        let mut started = false;
-        let mut retry = tokio::time::interval(Duration::from_millis(1200));
-        let ping_nonce = 0x2701u64;
-        tokio::time::timeout(Duration::from_secs(35), async {
-            loop {
-                // Local verification of the issuer's hello does not prove
-                // that it has accepted this retired device's connection-bound
-                // hello. Require a real Pong before testing authorization.
-                let event = tokio::select! {
-                    event = probe.next_event() => event.unwrap(),
-                    _ = retry.tick(), if !started && authenticated.is_some() && ping_request.is_none() => {
-                        assert!(ping_attempts < 5, "retired-device mutual authentication never completed");
-                        let peer = authenticated.unwrap();
-                        ping_request = Some(probe.send_request(&peer, WireRequest::Ping { nonce: ping_nonce }).unwrap());
-                        ping_attempts += 1;
-                        continue;
-                    }
-                };
-                match event {
-                    NetworkEvent::Authenticated { transport_peer, application_peer }
-                        if application_peer == issuer.identity.peer_id() && !started =>
-                    {
-                        authenticated = Some(transport_peer);
-                    }
-                    NetworkEvent::Response { transport_peer, request_id, response }
-                        if ping_request == Some(request_id) && authenticated == Some(transport_peer) =>
-                    {
-                        ping_request = None;
-                        match response {
-                            WireResponse::Pong { nonce } if nonce == ping_nonce => {
-                                assert_eq!(probe.application_peer(&transport_peer), Some(issuer.identity.peer_id()));
-                                started = true;
-                                requests.push((
-                                    probe.send_request(&transport_peer, WireRequest::JoinRequest(Box::new(old_request.clone()))).unwrap(),
-                                    "old-invite",
-                                ));
-                                requests.push((
-                                    probe.send_request(&transport_peer, WireRequest::WorldStatus { world_id: world }).unwrap(),
-                                    "world-status",
-                                ));
-                            }
-                            WireResponse::Error { code, .. } if matches!(code.as_str(),
-                                "HANDSHAKE_REQUIRED" | "AUTH_CONNECTION_RETRY") => {}
-                            other => panic!("unexpected retired-device mutual-authentication response: {other:?}"),
-                        }
-                    }
-                    NetworkEvent::Response { transport_peer, request_id, response }
-                        if requests.iter().any(|(id, _)| *id == request_id) =>
-                    {
-                        let operation = requests.iter().find(|(id, _)| *id == request_id).unwrap().1;
-                        assert_eq!(
-                            probe.application_peer(&transport_peer), Some(issuer.identity.peer_id()),
-                            "retired-device {operation}: response lacks current issuer authentication"
-                        );
-                        assert!(matches!(&response, WireResponse::Error {code,..} if code=="WORLD_ACCESS_DENIED"),
-                            "unexpected retired-device {operation} response: {response:?}");
-                        requests.retain(|(id, _)| *id != request_id);
-                        denied += 1;
-                        if requests.is_empty() {
-                            break;
-                        }
-                    }
-                    NetworkEvent::OutboundFailure { transport_peer, request_id, error }
-                        if requests.iter().any(|(id, _)| *id == request_id) =>
-                    {
-                        let operation = requests.iter().find(|(id, _)| *id == request_id).unwrap().1;
-                        panic!("retired-device {operation} request {request_id:?} to {transport_peer} failed before explicit denial: {error}; denied={denied}/2");
-                    }
-                    NetworkEvent::OutboundFailure { transport_peer, request_id, error }
-                        if ping_request == Some(request_id) =>
-                    {
-                        eprintln!("retired-device mutual-authentication ping {request_id:?} to {transport_peer} failed: {error}");
-                        ping_request = None;
-                        if probe.application_peer(&transport_peer) != Some(issuer.identity.peer_id()) {
-                            authenticated = None;
-                        }
-                    }
-                    NetworkEvent::Disconnected { transport_peer } if authenticated == Some(transport_peer) => {
-                        assert!(!started || requests.is_empty(),
-                            "retired-device issuer disconnected with unanswered requests: {requests:?}; denied={denied}/2");
-                        authenticated = None;
-                        ping_request = None;
-                    }
-                    NetworkEvent::InboundRequest { request, channel, .. } => {
-                        assert!(!matches!(
-                            &request,
-                            WireRequest::SnapshotManifest(_)
-                                | WireRequest::BlobChunk { .. }
-                                | WireRequest::HistoricalReplayOffer { .. }
-                        ));
-                        let _ = probe.respond(
-                            channel,
-                            WireResponse::Error { code: "TEST_PROBE".into(), message: "retired device".into() },
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|error| panic!(
-            "authenticated old invite and world status must be denied: {error}; denied={denied}/2; pending={requests:?}; authenticated={authenticated:?}; ping_attempts={ping_attempts}; ping_request={ping_request:?}"
-        ));
-        assert_eq!(denied, 2);
+        observe_authenticated_denials(
+            &mut probe,
+            &issuer,
+            &address,
+            vec![
+                ("retired-device old-invite".into(), WireRequest::JoinRequest(Box::new(old_request.clone())), false),
+                ("retired-device world-status".into(), WireRequest::WorldStatus { world_id: world }, false),
+            ],
+            Duration::from_secs(35),
+            || true,
+            |request| {
+                assert!(!matches!(
+                    request,
+                    WireRequest::SnapshotManifest(_)
+                        | WireRequest::BlobChunk { .. }
+                        | WireRequest::HistoricalReplayOffer { .. }
+                ))
+            },
+        )
+        .await;
     });
     assert_eq!(issuer.storage.load_membership_record(world).unwrap(), committed);
     // Replacement identity uses normal admission; the old tombstone
@@ -1446,7 +1454,7 @@ fn lost_device_retirement_requires_surviving_joint_quorum_and_denies_old_bearer_
 
 #[test]
 fn world_visibility_never_authorizes_outsider_replication() {
-    use swarm_network::{NetworkEvent, SwarmNode, WireRequest, WireResponse};
+    use swarm_network::{SwarmNode, WireRequest};
 
     let owner = peer_fixture();
     let stranger = peer_fixture();
@@ -1478,131 +1486,36 @@ fn world_visibility_never_authorizes_outsider_replication() {
         let mut probe = SwarmNode::new(key, hello, stranger.identity.network_signing_key()).unwrap();
         probe.listen(format!("/ip4/{ip}/udp/{}/quic-v1", stranger.port).parse().unwrap()).unwrap();
         probe.dial(address.parse().unwrap()).unwrap();
-        let mut pending = Vec::new();
-        let mut authenticated = None;
-        let mut ping_request = None;
-        let mut started = false;
-        let mut denied = 0;
-        let mut ping_attempts = 0;
-        let mut retry = tokio::time::interval(Duration::from_millis(1200));
-        let ping_nonce = 0x2700u64;
-        tokio::time::timeout(Duration::from_secs(35), async {
-            loop {
-                // A local Authenticated event verifies the remote key; it
-                // does not assert that the remote has finished verifying
-                // ours. Require an authenticated application-level Pong
-                // before testing world authorization, not a timing sleep.
-                let event = tokio::select! {
-                    event = probe.next_event() => event.unwrap(),
-                    _ = retry.tick(), if !started && authenticated.is_some() && ping_request.is_none() => {
-                        assert!(ping_attempts < 5, "mutual application authentication never completed");
-                        let peer = authenticated.unwrap();
-                        ping_request = Some(probe.send_request(&peer, WireRequest::Ping { nonce: ping_nonce }).unwrap());
-                        ping_attempts += 1;
-                        continue;
-                    }
-                };
-                match event {
-                    NetworkEvent::Authenticated { transport_peer, application_peer }
-                        if application_peer == owner.identity.peer_id() && !started =>
-                    {
-                        authenticated = Some(transport_peer);
-                    }
-                    NetworkEvent::Response { transport_peer, request_id, response }
-                        if ping_request == Some(request_id) && authenticated == Some(transport_peer) =>
-                    {
-                        ping_request = None;
-                        match response {
-                            WireResponse::Pong { nonce } if nonce == ping_nonce => {
-                                started = true;
-                                for (visibility, world) in ["public", "unlisted", "private"].into_iter().zip(&worlds) {
-                                    for (operation, request) in [
-                                        ("status", WireRequest::WorldStatus { world_id: *world }),
-                                        ("descriptor", WireRequest::WorldDescriptor { world_id: *world }),
-                                        ("replay", WireRequest::HistoricalReplayProof { world_id: *world }),
-                                        ("capability", WireRequest::HostCapability { world_id: *world }),
-                                    ] {
-                                        pending.push((probe.send_request(&transport_peer, request).unwrap(), visibility, *world, operation));
-                                    }
-                                }
-                            }
-                            WireResponse::Error { code, .. } if matches!(code.as_str(),
-                                "HANDSHAKE_REQUIRED" | "AUTH_CONNECTION_RETRY") => {}
-                            other => panic!("unexpected mutual-authentication response: {other:?}"),
-                        }
-                    }
-                    NetworkEvent::Response { transport_peer, request_id, response }
-                        if pending.iter().any(|(id, ..)| *id == request_id) =>
-                    {
-                        let (_, visibility, world, operation) =
-                            *pending.iter().find(|(id, ..)| *id == request_id).unwrap();
-                        assert_eq!(
-                            probe.application_peer(&transport_peer),
-                            Some(owner.identity.peer_id()),
-                            "outsider {visibility}/{world}/{operation}: response lacks current owner authentication"
-                        );
-                        if operation == "replay" {
-                            // The asynchronous replay RPC deliberately returns an opaque empty proof.
-                            assert!(matches!(&response, WireResponse::HistoricalReplayProof(None)),
-                                "unexpected outsider {visibility}/{world}/{operation} response: {response:?}");
-                        } else {
-                            assert!(matches!(&response, WireResponse::Error { code, message }
-                                if code == "WORLD_ACCESS_DENIED" && message == "World access unavailable"),
-                                "unexpected outsider {visibility}/{world}/{operation} response: {response:?}");
-                        }
-                        pending.retain(|(id, ..)| id != &request_id);
-                        denied += 1;
-                        if pending.is_empty() { break; }
-                    }
-                    NetworkEvent::OutboundFailure { transport_peer, request_id, error }
-                        if pending.iter().any(|(id, ..)| *id == request_id) =>
-                    {
-                        let (_, visibility, world, operation) =
-                            *pending.iter().find(|(id, ..)| *id == request_id).unwrap();
-                        panic!(
-                            "outsider {visibility}/{world}/{operation} request {request_id:?} to {transport_peer} failed before an explicit denial: {error}; denied={denied}/12"
-                        );
-                    }
-                    NetworkEvent::OutboundFailure { transport_peer, request_id, error }
-                        if ping_request == Some(request_id) =>
-                    {
-                        eprintln!("outsider mutual-authentication ping {request_id:?} to {transport_peer} failed: {error}");
-                        ping_request = None;
-                        if probe.application_peer(&transport_peer) != Some(owner.identity.peer_id()) {
-                            authenticated = None;
-                        }
-                    }
-                    NetworkEvent::Disconnected { transport_peer } if authenticated == Some(transport_peer) => {
-                        // A closed transport is not an authorization denial. Do
-                        // not turn missing world responses into successful tests.
-                        assert!(!started || pending.is_empty(),
-                            "outsider owner disconnected with unanswered requests: {pending:?}; denied={denied}/12");
-                        authenticated = None;
-                        ping_request = None;
-                    }
-                    NetworkEvent::InboundRequest { request, channel, .. } => {
-                        assert!(!matches!(
-                            request,
-                            WireRequest::SnapshotManifest(_)
-                                | WireRequest::BlobChunk { .. }
-                                | WireRequest::HistoricalReplayOffer { .. }
-                                | WireRequest::WorldConfig(_)
-                                | WireRequest::Membership(_)
-                        ));
-                        let _ = probe.respond(
-                            channel,
-                            WireResponse::Error { code: "TEST_PROBE".into(), message: "outsider".into() },
-                        );
-                    }
-                    _ => {}
-                }
+        let mut cases = Vec::new();
+        for (visibility, world) in ["public", "unlisted", "private"].into_iter().zip(&worlds) {
+            for (operation, request) in [
+                ("status", WireRequest::WorldStatus { world_id: *world }),
+                ("descriptor", WireRequest::WorldDescriptor { world_id: *world }),
+                ("replay", WireRequest::HistoricalReplayProof { world_id: *world }),
+                ("capability", WireRequest::HostCapability { world_id: *world }),
+            ] {
+                cases.push((format!("outsider {visibility}/{world}/{operation}"), request, operation == "replay"));
             }
-        })
-        .await
-        .unwrap_or_else(|error| panic!(
-            "all public, unlisted, and private member-only requests must be denied: {error}; denied={denied}/12; pending={pending:?}; authenticated={authenticated:?}; ping_attempts={ping_attempts}; ping_request={ping_request:?}"
-        ));
-        assert_eq!(denied, 12);
+        }
+        observe_authenticated_denials(
+            &mut probe,
+            &owner,
+            &address,
+            cases,
+            Duration::from_secs(35),
+            || true,
+            |request| {
+                assert!(!matches!(
+                    request,
+                    WireRequest::SnapshotManifest(_)
+                        | WireRequest::BlobChunk { .. }
+                        | WireRequest::HistoricalReplayOffer { .. }
+                        | WireRequest::WorldConfig(_)
+                        | WireRequest::Membership(_)
+                ))
+            },
+        )
+        .await;
     });
 }
 

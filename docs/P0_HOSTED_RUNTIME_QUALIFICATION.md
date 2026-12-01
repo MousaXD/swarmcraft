@@ -227,3 +227,42 @@ host cannot restore a verified old route. These are additional mandatory
 receipts, not a weakening of the already passing tests. Final exact-head
 run links and verified counts are recorded centrally on
 [draft PR #143](https://github.com/MousaXD/swarmcraft/pull/143).
+
+## Fifth hosted run (dacd989)
+
+[Run 46657385753](https://github.com/MousaXD/swarmcraft/actions/runs/46657385753)
+on `dacd989ddc989d8514584ab05291b886f9f2b4e1` completed with
+11/14 execution jobs successful and the aggregate correctly failed.
+All eleven strict recovery cases passed; independent verification covered
+seven runtime labels, including actual daemon crash, suspension and
+suspend/resume, successor failover, old-host reconnect, orphan and hung
+shutdown. Orphan and hung post-resume exits were 371.228 and 399.806 ms.
+The actual stale-replay server test completed but the receipt verifier
+correctly rejected the missing specifically lower heartbeat observation:
+the guard had recorded a once-current captured heartbeat that became
+regressing before the deliberate lower value was injected. Quorum-loss
+runtime reached successor recovery but the returned replica briefly had
+the new epoch before the matching signed membership. Two player-control
+tests observed session replacement during denial probes, not evidence of
+unauthorized access or a qualified denial.
+
+The corrective candidate retains bounded distinct rejected samples per
+kind, requires full signed recovery membership before judging returned
+replica convergence, binds application response delivery to the actual
+current authenticated connection (including explicit world-access
+refusals), and repeats only interrupted, uncredited denial observations
+within their existing test deadline after mutual authentication. No
+timeouts, admission limits, authority checks, receipt requirements or
+production fencing thresholds are relaxed. Current-head qualification
+still requires an entire successful hosted workflow and independent
+receipt verification; see draft PR #143 for the exact run.
+
+Local corrective validation: strict targeted Clippy, the new connection
+binding regression, and the offline Java 25 Fabric build (81 permit,
+113 challenge, 88 reconnect assertions and three actual JVM terminal
+fence checks) passed. A broad local six-case invite run had three passes
+and three failures: two unsafe temporary hosting ancestor permissions
+under the initial shell umask, and one LAN handshake timeout. The
+focused lost-device case passed under private umask 077, matching the
+hosted runner. The failed broad log is retained; this is not a claim of
+a clean local integration suite.

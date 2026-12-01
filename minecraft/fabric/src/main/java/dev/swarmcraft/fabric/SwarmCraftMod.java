@@ -158,9 +158,10 @@ public final class SwarmCraftMod implements ModInitializer {
         }
 
         private void watchLoop() {
-            // At most one log per rejection kind per JVM. Diagnostic-only;
-            // no extra authority decisions or repeated log amplification.
-            var reported = java.util.EnumSet.noneOf(AuthorityPermitWatch.Observation.class);
+            // Distinguish a once-current heartbeat that became stale from a
+            // deliberately lower heartbeat. Keep a small bounded set of
+            // distinct numeric samples per rejection kind, not every poll.
+            var reported = new java.util.EnumMap<AuthorityPermitWatch.Observation, java.util.Set<String>>(AuthorityPermitWatch.Observation.class);
             while (!closed.get()) {
                 if (watch.expired(System.nanoTime())) {
                     expire("authority permit observation deadline expired");
@@ -175,8 +176,10 @@ public final class SwarmCraftMod implements ModInitializer {
                 var result = watch.observe(observed, System.nanoTime());
                 switch (result) {
                     case WRONG_EPOCH, WRONG_FENCE, REGRESSING -> {
-                        if (reported.add(result)) {
-                            LOGGER.warn("SwarmCraft rejected authority permit: {} sample={}", result, observed.trim().replaceAll("\\s+", " "));
+                        var samples = reported.computeIfAbsent(result, ignored -> new java.util.HashSet<>());
+                        String sample = observed.trim().replaceAll("\\s+", " ");
+                        if (samples.size() < 8 && samples.add(sample)) {
+                            LOGGER.warn("SwarmCraft rejected authority permit: {} sample={}", result, sample);
                         }
                     }
                     default -> {}

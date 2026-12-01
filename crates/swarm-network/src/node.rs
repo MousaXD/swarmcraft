@@ -1047,21 +1047,11 @@ impl SwarmNode {
                             }
                                 }
                                 request_response::Message::Response { request_id, response } => {
-                                    if matches!(
-                                        &response,
-                                        WireResponse::ReplicaBlobData { .. }
-                                            | WireResponse::ManifestPullAccepted { .. }
-                                    ) && !self.authenticated.get(&peer).is_some_and(
-                                        |(_, authenticated_connection, _)| {
-                                            *authenticated_connection == connection_id
-                                                && self.connection_counts.get(&peer) == Some(&1)
-                                                && self.active_connections.get(&peer) == Some(authenticated_connection)
-                                        },
-                                    ) {
+                                    if !self.response_connection_is_current(peer, connection_id, &response) {
                                         return Ok(NetworkEvent::OutboundFailure {
                                             transport_peer: peer,
                                             request_id,
-                                            error: "replica pull response from a stale authentication connection"
+                                            error: "response from a stale or unauthenticated application connection"
                                                 .into(),
                                         });
                                     }
@@ -1240,6 +1230,26 @@ impl SwarmNode {
                 other => debug!(event = ?other, "network event"),
             }
         }
+    }
+
+    /// Handshake responses can precede the receiver's local authentication;
+    /// all application results (including refusals) must come from the exact
+    /// authenticated physical session. A replaced session cannot supply a
+    /// response for a newly authenticated transport identity.
+    fn response_connection_is_current(
+        &self,
+        peer: TransportPeerId,
+        connection: ConnectionId,
+        response: &WireResponse,
+    ) -> bool {
+        self.active_connections.get(&peer) == Some(&connection)
+            && self.connection_counts.get(&peer) == Some(&1)
+            && (matches!(response, WireResponse::HelloAccepted { .. } | WireResponse::HelloChallengeAccepted)
+                || matches!(response, WireResponse::Error { code, .. }
+                    if matches!(code.as_str(), "HANDSHAKE_REQUIRED" | "AUTH_CONNECTION_RETRY"
+                        | "PEER_AUTHENTICATION_FAILED" | "CONNECTION_PROOF_REQUIRED"
+                        | "RATE_LIMITED" | "REQUEST_LIMIT_EXCEEDED"))
+                || self.authenticated.get(&peer).is_some_and(|(_, id, _)| *id == connection))
     }
 
     fn verify_pending_auth_proof(
@@ -1500,6 +1510,30 @@ mod connectivity_path_tests {
         node.expire_stale_auth_challenges();
         assert!(!node.pending_challenges.contains_key(&peer));
         assert!(!node.active_connections.contains_key(&peer));
+    }
+
+    #[tokio::test]
+    async fn old_connection_responses_cannot_borrow_new_authentication() {
+        let (hello, key) = signed_hello();
+        let mut node = SwarmNode::new(Keypair::generate_ed25519(), hello.clone(), key).unwrap();
+        let peer = Keypair::generate_ed25519().public().to_peer_id();
+        let active = ConnectionId::new_unchecked(11);
+        let old = ConnectionId::new_unchecked(10);
+        let denial =
+            WireResponse::Error { code: "WORLD_ACCESS_DENIED".into(), message: "World access unavailable".into() };
+        let accepted = WireResponse::HelloAccepted { protocol_version: PROTOCOL_VERSION };
+        let pong = WireResponse::Pong { nonce: 1 };
+        node.active_connections.insert(peer, active);
+        node.connection_counts.insert(peer, 1);
+        assert!(node.response_connection_is_current(peer, active, &accepted));
+        assert!(!node.response_connection_is_current(peer, active, &denial));
+        node.authenticated.insert(peer, (hello.peer_id, active, vec![]));
+        for response in [&denial, &accepted, &pong] {
+            assert!(node.response_connection_is_current(peer, active, response));
+            assert!(!node.response_connection_is_current(peer, old, response));
+        }
+        node.connection_counts.insert(peer, 2);
+        assert!(!node.response_connection_is_current(peer, active, &denial));
     }
 
     #[test]
