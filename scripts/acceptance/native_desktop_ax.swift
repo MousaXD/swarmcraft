@@ -135,7 +135,14 @@ func run(_ request: Request) throws -> [String: Any] {
         } else {
             value = labels(element).first ?? ""
         }
-        return ["value": value, "enabled": enabled(element),
+        // Unknown accessibility state is not evidence of a disabled control.
+        let observedEnabled: Any
+        if let flag = attribute(element, "AXEnabled") as? NSNumber {
+            observedEnabled = flag.boolValue
+        } else {
+            observedEnabled = NSNull()
+        }
+        return ["value": value, "enabled": observedEnabled,
                 "checked": (attribute(element, "AXValue") as? NSNumber)?.boolValue ?? false]
     case "press":
         guard enabled(element) else { throw Failure.disabled }

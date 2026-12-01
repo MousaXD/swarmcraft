@@ -169,7 +169,14 @@ commit/tree and all installer/installed file hashes. It runs:
    automatic GUI invitation from the actual private daemon listener (no
    hidden bootstrap override), real player-only join from a second GUI,
    signed membership acceptance and exact verified checkpoint on both
-   profiles.
+   profiles. After creation, restart and signed join, both the primary
+   player journey and advanced handoff must visibly deny reconnect while
+   no live authenticated route exists: an allowlisted unverified status,
+   disabled reconnect controls, and no advertised Minecraft address.
+   Distinct native accessibility identifiers prevent one disabled control
+   from satisfying both probes. The candidate's additional route entry
+   must satisfy the same checks. This is negative route evidence only,
+   not a positive Minecraft connection or login test.
 2. Candidate repeats the shipping journey and independently verifies
    default player-only (no persisted revision, no eligibility), disabled
    opt-in before explicit confirmation, GUI opt-in to 512 MiB and 1000

@@ -170,10 +170,10 @@
                 <div class="player-route-entry" aria-label="Minecraft multiplayer route">
                   <div class="player-route-copy">
                     <span class="section-label">Join current host</span>
-                    <strong data-primary-route-state>Minecraft route not verified</strong>
+                    <strong id="candidateRouteState" data-primary-route-state>Minecraft route not verified</strong>
                     <p data-primary-route-detail>A fresh authenticated route is required before reconnecting.</p>
                   </div>
-                  <button class="button button-secondary" type="button" data-reconnect-world disabled>Reconnect instructions</button>
+                  <button id="candidateReconnect" class="button button-secondary" type="button" data-reconnect-world disabled>Reconnect instructions</button>
                 </div>
 
                 <div class="world-state-grid" aria-label="World summary">

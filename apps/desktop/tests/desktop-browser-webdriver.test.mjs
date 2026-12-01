@@ -1123,7 +1123,22 @@ const clientProfileScenario = String.raw`(async () => {
   require(calls.length >= 4, 'Expected native profile reads');
   require(calls.every(call => call.args.world === window.__swarmcraftImportedWorld), 'Profile read for wrong world');
   require(!window.__swarmcraftCalls.slice(before).some(call => ['runtime_install', 'runtime_repair', 'hosting_contribution_set', 'launch_client'].includes(call.command)), 'Client inspection mutated runtime or account');
-  require([...document.querySelectorAll('[data-reconnect-world]')].every(button => button.disabled), 'Client match enabled unverified reconnect');
+  // These are the exact native QA observation targets. Do not allow an empty
+  // selector result or a duplicate AX identifier to pass the safety gate.
+  const reconnectIds = ['journeyReconnect', 'handoffReconnect'];
+  const routeIds = ['journeyRouteState'];
+  if (window.__swarmcraftSvelteWorldsOwned === true) {
+    reconnectIds.push('candidateReconnect');
+    routeIds.push('candidateRouteState');
+  }
+  for (const id of [...reconnectIds, ...routeIds, 'handoffRouteAddress', 'playerJourneyTitle']) {
+    require(document.querySelectorAll('#' + id).length === 1, 'Missing or ambiguous native QA control: ' + id);
+  }
+  const reconnects = [...document.querySelectorAll('[data-reconnect-world]')];
+  require(reconnects.length === reconnectIds.length &&
+    reconnects.every(button => reconnectIds.includes(button.id) && button.disabled), 'Client match enabled unverified reconnect');
+  require(routeIds.every(id => !/^Verified\b/i.test($(id).textContent.trim())), 'Client match advertised a verified route');
+  require($('handoffRouteAddress').textContent === 'No verified address', 'Client match advertised an unverified address');
   edit('/fixture/changed/mods');
   require($('clientInventoryStatus').dataset.state !== 'checked', 'Path edit retained success');
   const acquired = window.__swarmcraftCalls.length;

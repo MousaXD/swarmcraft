@@ -189,6 +189,8 @@ test('the staged Svelte DOM gets one reusable fail-closed reconnect UI without d
   const address = fixture.card.querySelector('[data-verified-gateway-address]');
   assert.equal(button.disabled, true);
   assert.equal(address.textContent, 'No verified address');
+  assert.equal(button.id, 'handoffReconnect');
+  assert.equal(address.id, 'handoffRouteAddress');
   assert.equal(fixture.card.querySelector('[data-game-readiness-checkpoints]').children.length, 6);
   assert.equal(ensureGameReconnectActions(fixture.doc), true);
   assert.equal(fixture.card.children.length, 3);

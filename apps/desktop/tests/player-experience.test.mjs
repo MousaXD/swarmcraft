@@ -87,12 +87,20 @@ test('player-first layout keeps proven command IDs while moving operator surface
 
 test('staged Svelte and shipping HTML use the same delegated proof-bound reconnect action', async () => {
   const candidate = await desktopText('frontend/src/components/WorldsView.svelte');
+  const shipping = await text('index.html');
+  const experience = await text('player-experience.js');
   const controller = await text('app.js');
   const route = await text('game-route-status.js');
   for (const field of ['data-primary-route-state', 'data-primary-route-detail', 'data-reconnect-world']) {
     assert.match(candidate, new RegExp(field));
     assert.match(route, new RegExp(field));
   }
+  assert.match(experience, /id="journeyRouteState" data-primary-route-state/);
+  assert.match(experience, /id="journeyReconnect"[^>]*data-reconnect-world disabled/);
+  assert.match(candidate, /id="candidateRouteState" data-primary-route-state/);
+  assert.match(candidate, /id="candidateReconnect"[^>]*data-reconnect-world disabled/);
+  assert.match(shipping, /id="handoffRouteAddress" data-verified-gateway-address/);
+  assert.match(shipping, /id="handoffReconnect"[^>]*disabled/);
   assert.match(controller, /updateGameRouteControls\(document, route, selectedWorldId/);
   assert.match(controller, /event\.target\?\.closest\?\.\('\[data-reconnect-world\]'\)/);
 });

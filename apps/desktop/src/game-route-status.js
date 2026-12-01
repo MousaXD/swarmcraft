@@ -293,6 +293,7 @@ export function ensureGameReconnectActions(doc) {
   label.className = 'section-label';
   label.textContent = 'Local Minecraft address';
   const address = doc.createElement('strong');
+  address.id = 'handoffRouteAddress';
   address.className = 'machine-line';
   address.dataset.verifiedGatewayAddress = 'true';
   address.textContent = 'No verified address';
@@ -302,6 +303,7 @@ export function ensureGameReconnectActions(doc) {
   hint.textContent = 'A signed game-route proof is required before connecting.';
   information.append(label, address, hint);
   const button = doc.createElement('button');
+  button.id = 'handoffReconnect';
   button.type = 'button';
   button.className = 'button button-secondary';
   button.dataset.reconnectWorld = 'true';

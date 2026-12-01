@@ -175,6 +175,68 @@ class NativeObservationTests(unittest.TestCase):
         def screenshot(self, path):
             self.screens.append(path.name)
 
+    def test_unverified_route_checks_distinct_native_surfaces_for_both_variants(self):
+        def mapping(candidate):
+            values = {
+                "#journeyRouteState": ("Minecraft route not verified", True),
+                "#journeyReconnect": ("Reconnect instructions", False),
+                "#playerJourneyTitle": ("Needs attention", True),
+                "#handoffRouteAddress": ("No verified address", True),
+                "#handoffReconnect": ("Reconnect instructions", False),
+            }
+            if candidate:
+                values.update({
+                    "#candidateRouteState": ("Host proof unavailable", True),
+                    "#candidateReconnect": ("Reconnect instructions", False),
+                })
+            return values
+
+        targets = (qa.JOURNEY_ROUTE, qa.JOURNEY_RECONNECT, qa.CANDIDATE_ROUTE,
+                   qa.CANDIDATE_RECONNECT, qa.HANDOFF_ADDRESS, qa.HANDOFF_RECONNECT,
+                   qa.JOURNEY_TITLE)
+        self.assertTrue(all(target.ax()["exactIdentifier"] for target in targets))
+        self.assertEqual(len({target.ax()["identifier"] for target in targets}), len(targets))
+        with patch.object(qa, "wait", side_effect=lambda reason, predicate, *args: qa.require(predicate(), reason)):
+            for candidate in (False, True):
+                valid = mapping(candidate)
+                qa.unverified_route(self.FakeUI(valid), candidate)
+                for key, (value, _) in valid.items():
+                    with self.subTest(candidate=candidate, missing=key):
+                        missing = dict(valid)
+                        del missing[key]
+                        with self.assertRaises(qa.Failure):
+                            qa.unverified_route(self.FakeUI(missing), candidate)
+                    if key.endswith("Reconnect"):
+                        for enabled in (True, None):
+                            with self.subTest(candidate=candidate, control=key, enabled=enabled), self.assertRaises(qa.Failure):
+                                qa.unverified_route(self.FakeUI({**valid, key: (value, enabled)}), candidate)
+                    elif key.endswith("RouteState"):
+                        for false_state in ("Verified · 127.0.0.1:25565", "Unknown", ""):
+                            with self.subTest(candidate=candidate, state=key, value=false_state), self.assertRaises(qa.Failure):
+                                qa.unverified_route(self.FakeUI({**valid, key: (false_state, True)}), candidate)
+                for key, value in (("#handoffRouteAddress", "127.0.0.1:25565"),
+                                   ("#playerJourneyTitle", "Minecraft route verified"),
+                                   ("#playerJourneyTitle", "Checking world…")):
+                    with self.subTest(candidate=candidate, false_claim=key), self.assertRaises(qa.Failure):
+                        qa.unverified_route(self.FakeUI({**valid, key: (value, True)}), candidate)
+
+    def test_unverified_route_opens_advanced_disclosure_using_native_click(self):
+        mapping = {
+            "#journeyRouteState": ("Waiting for quorum", True),
+            "#journeyReconnect": ("Reconnect instructions", False),
+            "#playerJourneyTitle": ("Getting things ready", True),
+            "#advancedWorldTools > summary": ("Advanced world controls", True),
+        }
+        ui = self.FakeUI(mapping)
+        def reveal(target):
+            ui.presses.append(target.css)
+            mapping["#handoffRouteAddress"] = ("No verified address", True)
+            mapping["#handoffReconnect"] = ("Reconnect instructions", False)
+        with patch.object(ui, "press", side_effect=reveal), patch.object(
+                qa, "wait", side_effect=lambda reason, predicate, *args: qa.require(predicate(), reason)):
+            qa.unverified_route(ui, False)
+        self.assertEqual(ui.presses, ["#advancedWorldTools > summary"])
+
     def test_negative_requires_visible_failure_and_actionable_retry_not_just_exception(self):
         mapping = {"#status": ("Startup failed", True),
                    "#startupFailure": ("SwarmCraft could not start (module-load, initial setup).", True),
@@ -397,6 +459,12 @@ class NativeObservationTests(unittest.TestCase):
             return replies[path]
         with patch.object(app, "call", side_effect=call):
             self.assertTrue(qa.read_is(app, qa.BANNER, "SwarmCraft could not start (", prefix=True))
+            for unknown in (None, "false", 0):
+                replies["/element/banner/enabled"] = unknown
+                with self.assertRaisesRegex(qa.Failure, "enabled state not observed"):
+                    app.read(qa.BANNER)
+            replies["/element/banner/enabled"] = False
+            self.assertIs(app.read(qa.BANNER)["enabled"], False)
             replies["/element/banner/displayed"] = False
             self.assertFalse(qa.read_is(app, qa.BANNER, "SwarmCraft could not start (", prefix=True))
 

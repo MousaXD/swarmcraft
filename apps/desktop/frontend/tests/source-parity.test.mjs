@@ -27,15 +27,21 @@ test('Svelte component split retains every legacy DOM binding and every view', a
   assert.deepEqual(
     additional,
     [
+      // Candidate has its own route entry in addition to the shared journey.
+      // Distinct identifiers prevent native AX from reading one button twice.
+      'candidateReconnect', 'candidateRouteState',
       'networkServiceError', 'networkServiceNotice', 'refreshNativeConnectivity',
     ],
     'Every new Svelte-only control must be explicitly reviewed; legacy IDs cannot silently disappear',
   );
-  assert.deepEqual(
-    expected.filter(id => !actualIds.has(id)),
-    [],
-    'Every existing native/UI binding must survive Svelte migration',
-  );
+  // These two legacy HTML elements are created by the existing shared
+  // game-route controller in Svelte. Require the exact same native IDs.
+  const dynamicRouteIds = ['handoffReconnect', 'handoffRouteAddress'];
+  assert.deepEqual(expected.filter(id => !actualIds.has(id)).sort(), dynamicRouteIds,
+    'Every other existing native/UI binding must survive Svelte migration');
+  const route = await source('../../src/game-route-status.js');
+  assert.match(route, /address\.id = 'handoffRouteAddress'/);
+  assert.match(route, /button\.id = 'handoffReconnect'/);
   for (const view of ['worlds', 'create', 'import', 'discover', 'join', 'friends', 'activity', 'diagnostics']) {
     assert.ok(parts.join('\n').includes('data-view-panel="' + view + '"'), 'Missing view ' + view);
   }

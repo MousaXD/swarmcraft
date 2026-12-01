@@ -203,6 +203,27 @@ RETRY = button("retryStartup", "Retry startup")
 PLAYER_ONLY = text("hostingContributionStatus", "Player only — 0 MiB / 0 CPU")
 OPTED_IN = text("hostingContributionStatus", "Hosting resource preference saved")
 
+# Native Accessibility must distinguish the identical reconnect labels.
+# Inspect actual rendered values by their distinct IDs, never one AX label
+# twice or an inferred backend state.
+JOURNEY_ROUTE = Target("#journeyRouteState", "", TEXT, exact_identifier=True)
+JOURNEY_RECONNECT = Target("#journeyReconnect", "Reconnect instructions", exact_identifier=True)
+CANDIDATE_ROUTE = Target("#candidateRouteState", "", TEXT, exact_identifier=True)
+CANDIDATE_RECONNECT = Target("#candidateReconnect", "Reconnect instructions", exact_identifier=True)
+HANDOFF_ADDRESS = Target("#handoffRouteAddress", "", TEXT, exact_identifier=True)
+HANDOFF_RECONNECT = Target("#handoffReconnect", "Reconnect instructions", exact_identifier=True)
+JOURNEY_TITLE = Target("#playerJourneyTitle", "", TEXT, exact_identifier=True)
+UNVERIFIED_ROUTE_LABELS = {
+    "Waiting for quorum", "Syncing saved world", "Starting Minecraft host",
+    "Verifying game route", "Minecraft route blocked", "Minecraft route not verified",
+    "Local gateway unavailable", "Host peer link unavailable", "Host proof unavailable",
+    "Route check timed out", "Authority changed during verification",
+}
+UNVERIFIED_JOURNEY_LABELS = {
+    "Host change in progress", "Needs attention", "Getting things ready",
+    "World is sleeping", "Local setup available", "Play options", "World status",
+}
+
 
 def free_port(kind=socket.SOCK_STREAM, address="127.0.0.1"):
     with socket.socket(socket.AF_INET, kind) as sock:
@@ -401,8 +422,10 @@ class WebDriver:
             if self.call(element + "/displayed") is not True:
                 raise Missing("native element not visible")
             operation = "/property/value" if target.roles == FIELD else "/text"
+            enabled = self.call(element + "/enabled")
+            require(isinstance(enabled, bool), "native enabled state not observed")
             value = {"value": str(self.call(element + operation)),
-                     "enabled": self.call(element + "/enabled") is True,
+                     "enabled": enabled,
                      "checked": self.call(element + "/selected") is True if target.roles == CHECK else False}
         if value is None:
             raise Missing("native element not visible")
@@ -646,6 +669,48 @@ def open_hosting_contribution(ui):
     wait("hosting preference visible", lambda: visible(ui, heap))
 
 
+def unverified_route(ui, candidate):
+    """Check every player reconnect surface in a world without a live host.
+
+    Membership and checkpoint integrity do not confer a playable route. This
+    scenario never starts Minecraft; an advertised verified route/address or
+    enabled reconnect is therefore a failure, not positive gameplay evidence.
+    """
+    def disabled_reconnect(target):
+        control = ui.read(target)
+        require(control["value"] == target.label and control["enabled"] is False,
+                "native reconnect control is not explicitly disabled")
+
+    def primary():
+        for state, reconnect in [(JOURNEY_ROUTE, JOURNEY_RECONNECT)] + (
+                [(CANDIDATE_ROUTE, CANDIDATE_RECONNECT)] if candidate else []):
+            require(ui.read(state)["value"] in UNVERIFIED_ROUTE_LABELS,
+                    "native primary route does not report an unverified state")
+            disabled_reconnect(reconnect)
+        title = ui.read(JOURNEY_TITLE)["value"]
+        if title == "Checking world…":
+            return False
+        require(title in UNVERIFIED_JOURNEY_LABELS,
+                "native player journey does not report an unverified state")
+        return True
+
+    wait("visible unverified player journey and disabled reconnect", primary)
+    disclosure = Target("#advancedWorldTools > summary", "Advanced world controls",
+                        ("AXDisclosureTriangle", "AXButton"), True)
+    wait("handoff reconnect or advanced controls visible",
+         lambda: visible(ui, HANDOFF_RECONNECT) or visible(ui, disclosure))
+    if not visible(ui, HANDOFF_RECONNECT):
+        click(ui, disclosure)
+
+    def handoff():
+        require(ui.read(HANDOFF_ADDRESS)["value"] == "No verified address",
+                "native handoff exposes an address without live route proof")
+        disabled_reconnect(HANDOFF_RECONNECT)
+        return primary()
+
+    wait("unverified handoff address and disabled reconnect", handoff)
+
+
 def open_diagnostics(ui, candidate):
     disclosure = ("AXDisclosureTriangle", "AXButton")
     if candidate:
@@ -754,11 +819,12 @@ def run_positive(factory, binary, profile, guest, artifacts, candidate, lan_ip):
         identity = cli(binary, profile, "identity")
         ui.screenshot(artifacts / "first-boot.png")
         world = create_world(ui, binary, profile)
+        unverified_route(ui, candidate)
         if candidate:
             open_hosting_contribution(ui)
             wait("player-only GUI default", lambda: candidate_preference(ui, binary, profile, world, 0, fresh=True))
             opt = button("hostingContributionOptIn", "Save explicit opt-in")
-            require(not ui.read(opt)["enabled"], "opt-in possible without explicit confirmation")
+            require(ui.read(opt)["enabled"] is False, "opt-in not explicitly disabled before confirmation")
             ui.type(field("hostingContributionHeap", "Java server heap budget (MiB)"), "512")
             require(ui.read(field("hostingContributionCpu", "CPU limit (millicores)"))["value"] == "1000",
                     "candidate CPU preference default differs from the tested declaration")
@@ -779,6 +845,7 @@ def run_positive(factory, binary, profile, guest, artifacts, candidate, lan_ip):
         require(cli(binary, profile, "identity") == identity and world_from_list(binary, profile) == world,
                 "identity or world changed across process restart")
         select_world(host, world)
+        unverified_route(host, candidate)
         if candidate:
             open_hosting_contribution(host)
             wait("opt-in persisted across process restart", lambda: candidate_preference(
@@ -811,6 +878,7 @@ def run_positive(factory, binary, profile, guest, artifacts, candidate, lan_ip):
                 return verified_checkpoint(binary, guest, world) == verified_checkpoint(binary, profile, world)
             wait("signed membership and exact checkpoint synchronization", accepted, 150)
             select_world(joiner, world)
+            unverified_route(joiner, candidate)
             joiner.screenshot(artifacts / "joined-world.png")
             stop_network(joiner, candidate)
         stop_network(host, candidate)
@@ -825,7 +893,7 @@ def run_positive(factory, binary, profile, guest, artifacts, candidate, lan_ip):
                 ui, binary, profile, world, 0, exact=withdrawn_revision))
             stop_network(ui, candidate)
     return {"engine": engine, "boot_create_restart": True, "automatic_signed_invite": True, "real_signed_join_checkpoint": True,
-            "host_consent_restart_withdraw": candidate}
+            "unverified_route_reconnect_disabled": True, "host_consent_restart_withdraw": candidate}
 
 
 def run_negative(factory, binary, profile, artifacts):
