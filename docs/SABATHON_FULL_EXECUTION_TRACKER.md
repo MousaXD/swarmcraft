@@ -64,6 +64,7 @@ Implementation completion: count only items whose full implementation criteria a
 - Fresh private-world follow-up: Fresh-world real gateway at epochs 1 and 2 and stable loopback after all peers restart, plus safe sleep and refusal passed; actual game login remains open. [Fresh private wake report](../research/minecraft-gateway/FRESH_PRIVATE_WAKE_REPORT.md).
 - Remaining / next action: Run installed reconnect with saved marker and retired-host refusal
 - Prime #3 scoped QA evidence (a39b4ab): explicit independent negative route observations replace screenshot-only inference; disabled state cannot be inferred from absent AX/driver data. Browser and runner contract tests passed. Positive native reconnect remains open.
+- Current exact-retry sidecar at 9fe9347: actual disposable private daemon negative gateway smoke and offline signed player-only join staging passed. No Java reconnect probe, positive game route, live membership, client login or native installed acceptance. See handoff for exact evidence.
 - External dependency: Not yet established; assess during execution.
 - Commit: 2d45f97 baseline; see live status for individual commits
 
