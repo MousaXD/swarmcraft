@@ -4,6 +4,8 @@
 The newer Debian package is an inert, valid archive, not a released build.
 Other platform bytes are explicit signing fixtures. No installer runs, no
 production credentials are used, and no network service is contacted.
+The explicit fixture-only mode uses synthetic old-version assets and a
+synthetic save. It never reports actual published-package or real-save evidence.
 """
 from __future__ import annotations
 
@@ -132,7 +134,15 @@ def run_test(args, scratch, report):
     call(cli, empty, "update", "stage", "--feed-dir", scratch / "missing", error="updates are disabled")
     require(not empty.exists(), "disabled update mutated empty profile")
     checks["default_off_no_network_or_profile_creation"] = True
-    imported = value(importer, profile, "--source", args.save, "--name", "Update acceptance",
+    save = args.save
+    if args.fixture_only:
+        save = scratch / "synthetic-save"
+        (save / "region").mkdir(parents=True)
+        (save / "level.dat").write_bytes(b"INERT UPDATE ACCEPTANCE SAVE FIXTURE\n")
+        (save / "session.lock").write_bytes(b"synthetic unlocked fixture\n")
+        (save / "region/r.0.0.mca").write_bytes(b"synthetic region payload; not a playable world\n")
+    save_before = inventory(save)
+    imported = value(importer, profile, "--source", save, "--name", "Update acceptance",
                      "--minecraft", "26.1.2", "--fabric-loader", "0.19.3", "--no-server-mods")
     world = imported["world_id"]
     checkpoint = call(cli, profile, "world", "verify", world)
@@ -156,16 +166,25 @@ def run_test(args, scratch, report):
          "--expected-fingerprint", preview_fp, error="distinct trust keys")
     checks["explicit_pin_and_independent_channels"] = True
 
-    # Actual old published assets from #50: sign locally using a disposable
-    # key solely to prove that trusted metadata cannot override version policy.
-    published = json.loads((args.published / "release-provenance.json").read_text())
+    # A locally trusted signature cannot override version policy. Only the
+    # default mode uses previously verified actual published assets from #50.
+    if args.fixture_only:
+        old_assets = make_fixture(scratch / "old-fixture", installed, "53" * 20)
+        old_report_key = "synthetic_equal_version_preview"
+        old_check = "synthetic_equal_version_package_signed_but_not_upgradeable"
+    else:
+        old_assets = args.published
+        old_report_key = "actual_published_preview"
+        old_check = "actual_published_package_provenance_signed_but_not_upgradeable"
+    old_metadata = json.loads((old_assets / "release-provenance.json").read_text())
     old_index = scratch / "old-index"
-    old = sign_index(args.published, old_index, preview_key, preview_fp, "preview",
-                     published["version"], published["commit"], 1, "0.5.0")
+    old = sign_index(old_assets, old_index, preview_key, preview_fp, "preview",
+                     old_metadata["version"], old_metadata["commit"], 1,
+                     "0.0.0" if args.fixture_only else "0.5.0")
     call(cli, profile, "update", "check", "--feed-dir", old_index, error="strictly newer")
-    report["actual_published_preview"] = {"commit": old["commit"], "version": old["version"],
-                                         "verified_package_records": old["packages"], "equal_or_older_version_denied": True}
-    checks["actual_published_package_provenance_signed_but_not_upgradeable"] = True
+    report[old_report_key] = {"commit": old["commit"], "version": old["version"],
+                             "verified_package_records": old["packages"], "equal_or_older_version_denied": True}
+    checks[old_check] = True
 
     base = scratch / "fixture"
     base.mkdir()
@@ -361,25 +380,49 @@ def run_test(args, scratch, report):
             "update changed canonical identity/checkpoint or consent")
     final = {k: v for k, v in inventory(profile).items() if not k.startswith("updates/")}
     require(final == baseline, "update operations changed non-update profile bytes")
-    report.update(actual_saved_checkpoint=imported["snapshot_hash"], original_save_files=imported["files"],
+    require(inventory(save) == save_before, "update or import changed original save bytes")
+    report["synthetic_saved_checkpoint" if args.fixture_only else "actual_saved_checkpoint"] = imported["snapshot_hash"]
+    report.update(original_save_files=imported["files"], original_save_unchanged=True,
                   consent_withdrawal_preserved=True, candidate_cli_sha256=sha(cli),
+                  candidate_importer_sha256=sha(importer),
                   fixture_version=newer, fixture_package_sha256=linux["sha256"], fixture_package_bytes=linux["bytes"],
                   preview_manifest_sha256=signed["manifest_sha256"], latest_sequence=latest["sequence"])
-    checks["real_saved_world_and_consent_bytes_unchanged"] = True
+    checks["synthetic_save_and_consent_bytes_unchanged" if args.fixture_only
+           else "real_saved_world_and_consent_bytes_unchanged"] = True
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("bin", "artifacts"):
+        parser.add_argument("--" + name, required=True, type=lambda p: Path(p).resolve())
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--published", type=lambda p: Path(p).resolve(),
+                      help="Previously verified actual published preview inventory")
+    mode.add_argument("--fixture-only", action="store_true",
+                      help="Generate inert equal-version package inventory and synthetic save; no published evidence")
+    parser.add_argument("--save", type=lambda p: Path(p).resolve(),
+                        help="Quiescent disposable real Java save, required with --published")
+    args = parser.parse_args(argv)
+    if args.fixture_only and args.save is not None:
+        parser.error("--fixture-only creates its own synthetic save; do not supply --save")
+    if not args.fixture_only and args.save is None:
+        parser.error("--published requires --save")
+    return args
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("bin", "save", "published", "artifacts"):
-        parser.add_argument("--" + name, required=True, type=lambda p: Path(p).resolve())
-    args = parser.parse_args()
+    args = parse_args()
     import socket
     require({name for _, name in socket.if_nameindex()} == {"lo"}, "isolated loopback-only network namespace required")
-    require(not args.artifacts.is_relative_to(args.save) and not args.artifacts.is_relative_to(args.published),
+    require(not args.artifacts.is_relative_to(args.bin)
+            and all(not args.artifacts.is_relative_to(source) for source in (args.save, args.published) if source is not None),
             "output must be outside source inputs")
     os.umask(0o077)
     args.artifacts.mkdir(mode=0o700, exist_ok=False)
-    report = {"scope": "offline test-only keys, real current CLI, actual old published preview, inert next-version Debian archive and synthetic other platform artifacts; no installation",
+    report = {"mode": "fixture-only" if args.fixture_only else "published-preview-and-real-save",
+              "scope": ("offline test-only keys, real CLI, inert equal/next-version Debian archives, synthetic other-platform artifacts and synthetic save; no installation or published evidence"
+                        if args.fixture_only else
+                        "offline test-only keys, real CLI, actual old published preview, disposable real save, inert next-version Debian archive and synthetic other-platform artifacts; no installation"),
               "checks": {}}
     try:
         with tempfile.TemporaryDirectory(prefix="swarmcraft-update-lab-", dir=args.artifacts) as folder:

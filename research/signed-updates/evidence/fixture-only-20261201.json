@@ -1,0 +1,39 @@
+{
+  "mode": "fixture-only",
+  "scope": "offline test-only keys, real CLI, inert equal/next-version Debian archives, synthetic other-platform artifacts and synthetic save; no installation or published evidence",
+  "checks": {
+    "default_off_no_network_or_profile_creation": true,
+    "explicit_pin_and_independent_channels": true,
+    "synthetic_equal_version_package_signed_but_not_upgradeable": true,
+    "invalid_signatures_and_incompatible_or_expired_signed_metadata_denied": true,
+    "actual_openssl_signed_manifest_verified_by_rust_client": true,
+    "corrupt_truncated_oversized_missing_package_never_published": true,
+    "verified_inert_deb_stage_and_local_tampering_denial": true,
+    "durable_replay_lock_and_opt_out": true,
+    "stable_and_preview_independent_signed_staging": true,
+    "accepted_newer_offer_cannot_fall_back_after_failed_download": true,
+    "explicit_online_transport_failure_preserves_trust_state": true,
+    "incompatible_live_profile_preflight_read_only": true,
+    "publisher_refuses_changed_bytes_and_channel_substitution": true,
+    "publisher_checks_debian_identity_not_only_filename": true,
+    "synthetic_save_and_consent_bytes_unchanged": true
+  },
+  "synthetic_equal_version_preview": {
+    "commit": "5353535353535353535353535353535353535353",
+    "version": "0.5.1",
+    "verified_package_records": 4,
+    "equal_or_older_version_denied": true
+  },
+  "synthetic_saved_checkpoint": "f16f1cd4c660c1c04a638f42b3cc9870f1dd604b72d60a752501eefb83004361",
+  "original_save_files": 3,
+  "original_save_unchanged": true,
+  "consent_withdrawal_preserved": true,
+  "candidate_cli_sha256": "83636ee0c129ec2970f7bcffb60dff15aed7427f75ce8a2493e87014ab1135ce",
+  "candidate_importer_sha256": "806396da97363423adb897ed799c49fc11f44b2f675c6d70b59a173b29c82bc3",
+  "fixture_version": "0.5.2",
+  "fixture_package_sha256": "bb2d5e0916eec4deaa1f697c66432a44e51c0e38659d8f52c007ef87f894260c",
+  "fixture_package_bytes": 608,
+  "preview_manifest_sha256": "79b6e276d7cc765edd47b04781a1d60bdf1549e3abbc802e31876c78fd1ab644",
+  "latest_sequence": "3",
+  "complete": true
+}

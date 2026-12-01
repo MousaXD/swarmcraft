@@ -77,6 +77,43 @@ unshare --user --map-root-user --net sh -c 'ip link set lo up && exec python3 sc
 
 See [signed-update operator contract](../../docs/SIGNED_UPDATES.md).
 
+## Repeatable fixture-only delivery regression
+
+When the historical preview inventory or quiescent real save is unavailable,
+use the explicitly separate fixture-only mode. It executes the actual supplied
+CLI/import sidecars, real OpenSSL Ed25519 signatures and the normal signer,
+including the release verifier's embedded Fabric metadata checks. Both the
+equal-version and next-version package inventories are inert fixtures. The
+synthetic save has an unlocked disposable session.lock; it is not a valid
+playable Minecraft world. The result identifies this mode and does not
+contain an actual-published-preview or actual-saved-checkpoint verdict.
+
+```sh
+umask 077
+evidence="$(mktemp -d /tmp/swarmcraft-signed-update-fixture.XXXXXX)/evidence"
+unshare --user --map-root-user --net sh -c 'ip link set lo up && exec python3 scripts/acceptance/signed_updates.py "$@"' sh \
+  --bin /absolute/current/build/bin \
+  --fixture-only --artifacts "$evidence"
+```
+
+The normal published-preview mode still requires both the previously verified
+actual assets and a separate real save. There is no automatic fixture fallback.
+Both modes check original source file bytes as well as all non-update profile
+file bytes. The signer still requires a disposable private key outside the
+repository; create evidence outside the source input directories. Do not
+publish fixture packages or install them.
+
+On 2026-12-01, the current locally built CLI and importer from
+`e06d9232459abd8db18c3294fab5ff2ace015168` (production source
+`cb3ec2e76cf59986a25bb246bd49687d72f4de48`) passed all 15 fixture-only
+checks. See [fixture result](evidence/fixture-only-20261201.json).
+The initial synthetic save was refused because it lacked session.lock;
+the fixture was corrected without weakening importer quiescence validation.
+The actual previously published inventory and historical extracted Debian
+package were unavailable for this rerun. Four mode-selection tests passed.
+This result does not renew the historical packaged/real-save qualification
+or establish native install or public HTTPS delivery.
+
 ## Remaining qualification
 
 No production channel key or endpoint was provisioned; there is no
