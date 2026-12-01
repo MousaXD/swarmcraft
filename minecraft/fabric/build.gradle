@@ -128,3 +128,13 @@ tasks.register('authorityPermitCheck', JavaExec) {
     classpath = sourceSets.test.output + sourceSets.main.output
     mainClass = 'dev.swarmcraft.fabric.AuthorityPermitWatchTest'
 }
+
+// These two dependency-free regression mains are deliberately not JUnit
+// tests. Execute them on the ordinary release build/test path, rather than
+// allowing Gradle 9's discovery check to fail (or disabling that check for
+// future framework tests).
+tasks.named('test') {
+    dependsOn tasks.named('runtimeChallengeCheck'), tasks.named('authorityPermitCheck')
+    exclude 'dev/swarmcraft/fabric/RuntimeChallengeSlotTest.class'
+    exclude 'dev/swarmcraft/fabric/AuthorityPermitWatchTest.class'
+}

@@ -29,3 +29,6 @@ gradle --offline authorityPermitCheck
 ```
 
 This checks the local observer, not distributed quorum or old-JVM exit.
+The normal `gradle build` also runs both standalone server regression
+mains (`authorityPermitCheck` and `runtimeChallengeCheck`); they are not
+discovered as JUnit tests.
