@@ -92,6 +92,10 @@ impl FirstContactReplayV1 {
 impl Storage {
     pub fn save_epoch_record(&self, record: &EpochRecordV1) -> Result<(), StorageError> {
         let _guard = self.lock_world_transaction(record.world_id)?;
+        self.save_epoch_record_locked(record)
+    }
+
+    pub(crate) fn save_epoch_record_locked(&self, record: &EpochRecordV1) -> Result<(), StorageError> {
         record.validate_semantics()?;
         let path = self.control_path(record.world_id, "epoch.postcard");
         if self.first_contact_replay_pinned_locked(record.world_id)? {

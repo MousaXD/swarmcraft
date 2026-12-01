@@ -2,7 +2,7 @@ use crate::{
     transaction::{canonical_file_exists, durable_atomic_write, durable_remove, io_error, read_canonical_file},
     Storage, StorageError,
 };
-use std::io;
+use std::{collections::HashSet, io};
 use swarm_protocol::{EpochMode, EpochRecordV1, Hash32, RecoveryCertificateV1, WorldId};
 
 const CERTIFICATE: &str = "recovery-certificate.postcard";
@@ -12,6 +12,11 @@ impl Storage {
     pub fn save_recovery_certificate(&self, certificate: &RecoveryCertificateV1) -> Result<(), StorageError> {
         let world = certificate.ballot.world_id;
         let _guard = self.lock_world_transaction(world)?;
+        self.save_recovery_certificate_locked(certificate)
+    }
+
+    fn save_recovery_certificate_locked(&self, certificate: &RecoveryCertificateV1) -> Result<(), StorageError> {
+        let world = certificate.ballot.world_id;
         self.load_world(world)?;
         validate_stored_certificate(certificate, world)?;
         let metadata = self.world_dir(world).join("metadata");
@@ -82,6 +87,100 @@ impl Storage {
         durable_atomic_write(&path, &postcard::to_allocvec(certificate)?)
     }
 
+    /// Stage a verified majority proof without advancing the epoch. Runtime
+    /// eligibility and consent are checked by the caller; all canonical base
+    /// and vote checks are repeated inside the storage transaction.
+    pub fn stage_recovery_certificate_at(
+        &self,
+        predecessor: &EpochRecordV1,
+        certificate: &RecoveryCertificateV1,
+        require_candidate_vote: bool,
+    ) -> Result<(), StorageError> {
+        let _guard = self.lock_world_transaction(predecessor.world_id)?;
+        self.stage_recovery_certificate_locked(predecessor, certificate, require_candidate_vote)
+    }
+
+    /// Publish the proof before its exact successor epoch, under one world
+    /// lock. A crash between durable writes leaves an exact resumable proof,
+    /// not permission to replace it with another certificate.
+    pub fn publish_recovery_epoch_at(
+        &self,
+        predecessor: &EpochRecordV1,
+        record: &EpochRecordV1,
+        certificate: &RecoveryCertificateV1,
+        require_candidate_vote: bool,
+    ) -> Result<(), StorageError> {
+        let _guard = self.lock_world_transaction(predecessor.world_id)?;
+        record.validate_semantics()?;
+        if record.world_id != predecessor.world_id
+            || !matches_recovery_epoch(certificate, record)
+            || record.previous_epoch_hash != Some(predecessor.record_hash()?)
+        {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        swarm_core::verify_signature(
+            record.authority_peer_id,
+            record.authority_public_key,
+            &record.signing_bytes()?,
+            &record.signature,
+        )
+        .map_err(|_| StorageError::WorldMetadataMismatch)?;
+        self.stage_recovery_certificate_locked(predecessor, certificate, require_candidate_vote)?;
+        self.save_epoch_record_locked(record)
+    }
+
+    fn stage_recovery_certificate_locked(
+        &self,
+        predecessor: &EpochRecordV1,
+        certificate: &RecoveryCertificateV1,
+        require_candidate_vote: bool,
+    ) -> Result<(), StorageError> {
+        let ballot = &certificate.ballot;
+        let invalid = || StorageError::WorldMetadataMismatch;
+        let membership = self.validate_recovery_base_locked(predecessor, ballot)?;
+        validate_stored_certificate(certificate, predecessor.world_id)?;
+        let mut voters = HashSet::new();
+        for vote in &certificate.votes {
+            swarm_core::verify_recovery_vote_signature(vote).map_err(|_| invalid())?;
+            if !voters.insert(vote.voter_peer_id)
+                || !membership.members.iter().any(|member| {
+                    !member.banned && member.peer_id == vote.voter_peer_id && member.public_key == vote.voter_public_key
+                })
+            {
+                return Err(invalid());
+            }
+        }
+        if voters.len() <= membership.members.iter().filter(|member| !member.banned).count() / 2 {
+            return Err(invalid());
+        }
+        match self.load_recovery_promise(ballot.world_id) {
+            Ok(promise) => {
+                swarm_core::verify_recovery_ballot_signature(&promise.ballot).map_err(|_| invalid())?;
+                swarm_core::verify_recovery_vote_signature(&promise.vote).map_err(|_| invalid())?;
+                if promise.ballot.round > ballot.round
+                    || (promise.ballot.round == ballot.round
+                        && promise.ballot.ballot_hash()? != ballot.ballot_hash()?)
+                    || (require_candidate_vote
+                        && (promise.ballot != *ballot
+                            || promise.vote.voter_peer_id != ballot.candidate_peer_id
+                            || !certificate.votes.contains(&promise.vote)))
+                {
+                    return Err(invalid());
+                }
+            }
+            Err(StorageError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                if require_candidate_vote {
+                    return Err(invalid());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        if let Some(pending) = self.load_pending_recovery_certificate_locked(predecessor)? {
+            return if pending == *certificate { Ok(()) } else { Err(invalid()) };
+        }
+        self.save_recovery_certificate_locked(certificate)
+    }
+
     pub fn load_recovery_certificate(&self, world: WorldId) -> Result<RecoveryCertificateV1, StorageError> {
         let epoch = optional_epoch(self, world)?;
         let certificates = self.load_recovery_certificates(world)?;
@@ -102,6 +201,14 @@ impl Storage {
     ) -> Result<Option<RecoveryCertificateV1>, StorageError> {
         let world = predecessor.world_id;
         let _guard = self.lock_world_transaction(world)?;
+        self.load_pending_recovery_certificate_locked(predecessor)
+    }
+
+    fn load_pending_recovery_certificate_locked(
+        &self,
+        predecessor: &EpochRecordV1,
+    ) -> Result<Option<RecoveryCertificateV1>, StorageError> {
+        let world = predecessor.world_id;
         if self.load_epoch_record(world)? != *predecessor {
             return Err(StorageError::WorldMetadataMismatch);
         }

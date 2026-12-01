@@ -2749,7 +2749,7 @@ fn drive_recovery_ballot(
     // safely retry promotion; the proof itself never grants an older round power.
     hosting_budget::with_consent_guarded_operation(paths, world, &consent, || {
         ensure_active_recovery_promise(storage, &ballot)?;
-        Ok(storage.save_recovery_certificate(&certificate)?)
+        Ok(storage.stage_recovery_certificate_at(previous, &certificate, true)?)
     })?;
     #[cfg(debug_assertions)]
     if let Ok(delay_ms) = std::env::var("SWARMCRAFT_TEST_PAUSE_AFTER_RECOVERY_CERTIFICATE_MS") {
@@ -2765,10 +2765,10 @@ fn drive_recovery_ballot(
         {
             bail!("canonical recovery base changed before promotion");
         }
-        promote_recovery_epoch(storage, identity, previous, latest, wake)
+        promote_recovery_epoch(storage, identity, previous, latest, &certificate, wake)
     })?;
     if wake {
-        storage.clear_sleep_record(world)?;
+        finish_recovery_retry_sleep_cleanup(storage, &next, &certificate)?;
         clear_world_wake_request(paths, world)?;
     }
     let _ = storage.clear_recovery_promise_after_epoch_advance(world, next.epoch_number)?;
@@ -3314,6 +3314,7 @@ fn promote_recovery_epoch(
     identity: &PeerIdentity,
     previous: &EpochRecordV1,
     latest: &SnapshotManifestV1,
+    certificate: &RecoveryCertificateV1,
     wake: bool,
 ) -> Result<EpochRecordV1> {
     let next_generation = AuthorityGeneration { epoch: previous.epoch_number, fencing_token: previous.fencing_token }
@@ -3337,7 +3338,7 @@ fn promote_recovery_epoch(
         signature: Vec::new(),
     };
     next.signature = identity.sign(&next.signing_bytes()?);
-    storage.save_epoch_record(&next)?;
+    storage.publish_recovery_epoch_at(previous, &next, certificate, true)?;
     Ok(next)
 }
 
@@ -5649,7 +5650,9 @@ fn handle_request(
             ensure_no_competing_authority_during_transfer(storage, record.world_id, None)?;
             ensure_no_membership_prepare(storage, record.world_id)?;
             ensure_local_recovery_promise_allows_certificate(storage, &certificate.ballot)?;
-            if let Some(current) = load_optional_epoch_record(storage, record.world_id)? {
+            let current = load_optional_epoch_record(storage, record.world_id)?
+                .context("certified recovery requires an accepted predecessor")?;
+            {
                 if record == current {
                     // A late replica may already have the promoted head
                     // and later joint admission certificates. A retry of
@@ -5675,9 +5678,8 @@ fn handle_request(
                 }
             }
             validate_recovery_epoch(storage, application_peer, &record, &certificate)?;
-            storage.save_recovery_certificate(&certificate)?;
-            storage.save_epoch_record(&record)?;
-            storage.clear_sleep_record(record.world_id)?;
+            storage.publish_recovery_epoch_at(&current, &record, &certificate, false)?;
+            finish_recovery_retry_sleep_cleanup(storage, &record, &certificate)?;
             clear_world_wake_request(context.paths, record.world_id)?;
             let _ = storage.clear_recovery_promise_after_epoch_advance(record.world_id, record.epoch_number)?;
             state.leases.inbound_leases.remove(&record.world_id);

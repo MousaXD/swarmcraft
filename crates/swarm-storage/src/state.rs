@@ -5,8 +5,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 use swarm_protocol::{
-    peer_id_from_public_key, EpochMode, EpochRecordV1, Hash32, RecoveryBallotV1, RecoveryVoteV1, SoloBranchV1,
-    TransferPhase, WorldConfigV1, WorldId,
+    peer_id_from_public_key, EpochMode, EpochRecordV1, Hash32, MembershipRecordV1, RecoveryBallotV1, RecoveryVoteV1,
+    SoloBranchV1, TransferPhase, WorldConfigV1, WorldId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +44,36 @@ impl Storage {
     ) -> Result<RecoveryPromiseResult, StorageError> {
         let world = ballot.world_id;
         let _guard = self.lock_world_transaction(world)?;
+        let membership = self.validate_recovery_base_locked(expected, ballot)?;
+        let invalid = || StorageError::WorldMetadataMismatch;
+        swarm_core::verify_recovery_vote_signature(vote).map_err(|_| invalid())?;
+        if !membership.members.iter().any(|member| {
+            !member.banned && member.peer_id == vote.voter_peer_id && member.public_key == vote.voter_public_key
+        }) {
+            return Err(invalid());
+        }
+        match self.load_recovery_promise(world) {
+            Ok(promise) => {
+                swarm_core::verify_recovery_ballot_signature(&promise.ballot).map_err(|_| invalid())?;
+                swarm_core::verify_recovery_vote_signature(&promise.vote).map_err(|_| invalid())?;
+                if promise.vote.voter_peer_id != vote.voter_peer_id
+                    || promise.vote.voter_public_key != vote.voter_public_key
+                {
+                    return Err(invalid());
+                }
+            }
+            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.promise_recovery_ballot_locked(ballot, vote)
+    }
+
+    pub(crate) fn validate_recovery_base_locked(
+        &self,
+        expected: &EpochRecordV1,
+        ballot: &RecoveryBallotV1,
+    ) -> Result<MembershipRecordV1, StorageError> {
+        let world = ballot.world_id;
         let invalid = || StorageError::WorldMetadataMismatch;
         if expected.world_id != world
             || self.load_epoch_record(world)? != *expected
@@ -63,7 +93,6 @@ impl Storage {
         )
         .map_err(|_| invalid())?;
         swarm_core::verify_recovery_ballot_signature(ballot).map_err(|_| invalid())?;
-        swarm_core::verify_recovery_vote_signature(vote).map_err(|_| invalid())?;
         match self.load_membership_promise(world) {
             Ok(_) => return Err(invalid()),
             Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
@@ -98,9 +127,6 @@ impl Storage {
             || !descriptor.member(ballot.candidate_peer_id).is_some_and(|member| {
                 !member.banned && member.authority_eligible && member.public_key == ballot.candidate_public_key
             })
-            || !descriptor
-                .member(vote.voter_peer_id)
-                .is_some_and(|member| !member.banned && member.public_key == vote.voter_public_key)
         {
             return Err(invalid());
         }
@@ -112,20 +138,7 @@ impl Storage {
         if snapshot.manifest_hash()? != ballot.base_snapshot_hash || snapshot.state_root != ballot.base_state_hash {
             return Err(invalid());
         }
-        match self.load_recovery_promise(world) {
-            Ok(promise) => {
-                swarm_core::verify_recovery_ballot_signature(&promise.ballot).map_err(|_| invalid())?;
-                swarm_core::verify_recovery_vote_signature(&promise.vote).map_err(|_| invalid())?;
-                if promise.vote.voter_peer_id != vote.voter_peer_id
-                    || promise.vote.voter_public_key != vote.voter_public_key
-                {
-                    return Err(invalid());
-                }
-            }
-            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        self.promise_recovery_ballot_locked(ballot, vote)
+        Ok(membership)
     }
 
     fn promise_recovery_ballot_locked(

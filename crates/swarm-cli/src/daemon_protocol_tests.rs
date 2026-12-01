@@ -587,8 +587,19 @@ fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
     assert_eq!(storage.load_recovery_promise(world).unwrap(), persisted);
     assert_eq!(storage.load_epoch_record(world).unwrap(), prior);
 
-    storage.save_recovery_certificate(&certificate).unwrap();
-    storage.save_epoch_record(&recovery).unwrap();
+    assert!(storage.stage_recovery_certificate_at(&prior, &duplicate, true).is_err());
+    assert!(storage.publish_recovery_epoch_at(&prior, &wrong_parent, &certificate, true).is_err());
+    assert!(storage.load_pending_recovery_certificate(&prior).unwrap().is_none());
+    storage.stage_recovery_certificate_at(&prior, &certificate, true).unwrap();
+    assert_eq!(storage.load_epoch_record(world).unwrap(), prior);
+    assert_eq!(storage.load_pending_recovery_certificate(&prior).unwrap(), Some(certificate.clone()));
+    let mut reordered = certificate.clone();
+    reordered.votes.reverse();
+    assert!(storage.stage_recovery_certificate_at(&prior, &reordered, true).is_err());
+    assert!(storage.publish_recovery_epoch_at(&prior, &recovery, &reordered, false).is_err());
+    storage.publish_recovery_epoch_at(&prior, &recovery, &certificate, true).unwrap();
+    assert_eq!(storage.load_epoch_record(world).unwrap(), recovery);
+    assert!(storage.publish_recovery_epoch_at(&prior, &recovery, &certificate, true).is_err());
     assert!(storage.clear_recovery_promise_after_epoch_advance(world, 1).unwrap());
     assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).is_err());
     assert!(storage.load_recovery_promise(world).is_err());
