@@ -193,23 +193,6 @@ fn durable_write_exact_or_absent_with_sync(
     Ok(())
 }
 
-pub(crate) fn durable_create_once(path: &Path, bytes: &[u8]) -> Result<bool, StorageError> {
-    let parent = path.parent().ok_or_else(|| StorageError::UnsafeRelativePath(path.to_string_lossy().into_owned()))?;
-    fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
-    let mut file = match OpenOptions::new().create_new(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(source) => return Err(io_error(path, source)),
-    };
-    if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(path);
-        return Err(io_error(path, source));
-    }
-    drop(file);
-    sync_parent(parent)?;
-    Ok(true)
-}
-
 /// Publish a synced streaming temporary file without replacing an existing
 /// canonical value. Callers serialize the destination namespace.
 pub(crate) fn durable_rename_new(source: &Path, destination: &Path) -> Result<(), StorageError> {

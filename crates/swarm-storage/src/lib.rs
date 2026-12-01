@@ -150,11 +150,18 @@ pub struct Storage {
     // Process-local, bounded memoization of successful first-contact epoch
     // durability barriers. This is not a signature or authority cache.
     first_contact_epoch_confirmations: Arc<Mutex<BTreeMap<WorldId, Hash32>>>,
+    // Successful exact head + required marker barriers, never a cache of
+    // manifest validity. Every read still checks both records and the target.
+    canonical_head_confirmations: Arc<Mutex<BTreeMap<WorldId, Hash32>>>,
 }
 
 impl Storage {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StorageError> {
-        let this = Self { root: root.into(), first_contact_epoch_confirmations: Arc::default() };
+        let this = Self {
+            root: root.into(),
+            first_contact_epoch_confirmations: Arc::default(),
+            canonical_head_confirmations: Arc::default(),
+        };
         crate::profile::activate(&this.root)?;
         // The data root can later contain authority permits and local
         // identities. Do not create it group-writable under umask 0002.
@@ -180,6 +187,26 @@ impl Storage {
 
     pub(crate) fn remember_first_contact_epoch_confirmation(&self, world: WorldId, digest: Hash32) {
         if let Ok(mut cache) = self.first_contact_epoch_confirmations.lock() {
+            const MAX_CONFIRMED_WORLDS: usize = 128;
+            if cache.len() >= MAX_CONFIRMED_WORLDS && !cache.contains_key(&world) {
+                cache.clear();
+            }
+            cache.insert(world, digest);
+        }
+    }
+
+    pub(crate) fn canonical_head_confirmed(&self, world: WorldId, digest: Hash32) -> bool {
+        self.canonical_head_confirmations.lock().is_ok_and(|cache| cache.get(&world) == Some(&digest))
+    }
+
+    pub(crate) fn forget_canonical_head_confirmation(&self, world: WorldId) {
+        if let Ok(mut cache) = self.canonical_head_confirmations.lock() {
+            cache.remove(&world);
+        }
+    }
+
+    pub(crate) fn remember_canonical_head_confirmation(&self, world: WorldId, digest: Hash32) {
+        if let Ok(mut cache) = self.canonical_head_confirmations.lock() {
             const MAX_CONFIRMED_WORLDS: usize = 128;
             if cache.len() >= MAX_CONFIRMED_WORLDS && !cache.contains_key(&world) {
                 cache.clear();

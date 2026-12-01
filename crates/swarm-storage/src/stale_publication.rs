@@ -477,6 +477,7 @@ impl Storage {
         durable_atomic_write(&metadata.join("world-config.postcard"), &postcard::to_allocvec(config)?)?;
         let target = manifest_ref(manifests.last().ok_or(StorageError::WorldMetadataMismatch)?)?;
         let head = CanonicalSnapshotHeadV1 { world_id: world, head: Some(target) };
+        self.forget_canonical_head_confirmation(world);
         durable_atomic_write(&metadata.join("canonical-snapshot-head.postcard"), &postcard::to_allocvec(&head)?)?;
         durable_atomic_write(&metadata.join("epoch.postcard"), &postcard::to_allocvec(epoch)?)?;
         // Check the entire live chain while still fenced. Do not remove the
