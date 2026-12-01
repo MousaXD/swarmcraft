@@ -182,6 +182,7 @@ Implementation completion: count only items whose full implementation criteria a
 - Source: scripts/e2e/three_machine/
 - Evidence: Live integration status; scoped automated evidence, exact-SHA CI pending.
 - Remaining / next action: Execute runbook on three independent networks when available
+- Prime #3 (5c6f846): field preflight binds the five installed executable SHA-256 digests to the pinned Debian data archive; exact same maps required on all three nodes and before/after each subsequent capture, with independent final verification. Real inert Debian fixtures reject same-version replacement despite clean package database, absent/aliased members and inter-stage changes. 118 field harness tests passed. No physical devices, actual package installation or gameplay evidence; remains externally blocked.
 - External dependency: Independent physical devices/networks
 - Commit: 2d45f97 baseline; see live status for individual commits
 
