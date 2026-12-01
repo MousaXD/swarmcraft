@@ -140,7 +140,10 @@ impl Storage {
         .map_err(|_| StorageError::WorldMetadataMismatch)?;
         if let Some(previous) = expected {
             if previous == record {
-                return Ok(());
+                return confirm_existing_exact(
+                    &self.control_path(world, "epoch.postcard"),
+                    &postcard::to_allocvec(record)?,
+                );
             }
             swarm_core::verify_signature(
                 previous.authority_peer_id,
@@ -178,7 +181,7 @@ impl Storage {
             }
             if requested_generation == existing_generation {
                 if existing == *record {
-                    return Ok(());
+                    return confirm_existing_exact(&path, &postcard::to_allocvec(record)?);
                 }
                 return Err(StorageError::WorldMetadataMismatch);
             }
@@ -280,8 +283,16 @@ impl Storage {
                 return Ok(false);
             }
             if requested_generation == existing_generation {
-                return Ok(existing.authority_peer_id == reservation.authority_peer_id
-                    && existing.authority_public_key == reservation.authority_public_key);
+                if existing.authority_peer_id != reservation.authority_peer_id
+                    || existing.authority_public_key != reservation.authority_public_key
+                {
+                    return Ok(false);
+                }
+                // Same-authority renewal keeps the stored reservation, not
+                // the new request's nonce or signature. Confirm those exact
+                // retained bytes before acknowledging the reservation.
+                confirm_existing_exact(&path, &postcard::to_allocvec(&existing)?)?;
+                return Ok(true);
             }
         }
         self.ensure_no_device_retirement_locked(reservation.world_id)?;
@@ -551,7 +562,7 @@ impl Storage {
         if canonical_file_exists(&path)? {
             let existing = self.load_transfer_record(transfer.world_id)?;
             if existing == *transfer {
-                return Ok(());
+                return confirm_existing_exact(&path, &postcard::to_allocvec(transfer)?);
             }
             self.ensure_recovery_evidence_superseded_locked(transfer.world_id)?;
             self.archive_history_locked(
@@ -606,7 +617,7 @@ impl Storage {
         if canonical_file_exists(&path)? {
             let existing = self.load_sleep_record(record.world_id)?;
             if existing == *record {
-                return Ok(());
+                return confirm_existing_exact(&path, &postcard::to_allocvec(record)?);
             }
             self.ensure_recovery_evidence_superseded_locked(record.world_id)?;
             self.archive_sleep_locked(&existing)?;
@@ -1942,6 +1953,116 @@ mod tests {
         assert!(!store.stale_publication_pending(world).unwrap());
         assert_eq!(store.load_epoch_record(world).unwrap(), *proof.epochs.last().unwrap());
         assert_eq!(store.latest_snapshot(world).unwrap().unwrap(), second_manifest);
+    }
+
+    #[test]
+    fn ordinary_epoch_exact_retry_requires_durable_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Storage::open(temp.path()).unwrap();
+        let world = WorldId([0x91; 32]);
+        let record = epoch_record(world, 2, 1, 1);
+        let path = store.control_path(world, "epoch.postcard");
+        assert_replay_retry_sync(&path, || store.save_epoch_record(&record));
+        assert_eq!(store.load_epoch_record(world).unwrap(), record);
+    }
+
+    #[test]
+    fn checked_epoch_exact_retry_requires_durable_bytes() {
+        use crate::transaction::{fail_next_atomic_post_rename_sync_for_test, fail_next_directory_sync_for_test};
+        let temp = tempfile::tempdir().unwrap();
+        let store = Storage::open(temp.path()).unwrap();
+        let world = WorldId([0x92; 32]);
+        let identity = swarm_core::PeerIdentity::from_secret_bytes([42; 32]);
+        let mut record = epoch_record(world, 2, 1, 1);
+        record.authority_peer_id = identity.peer_id();
+        record.authority_public_key = identity.public_key();
+        record.signature = identity.sign(&record.signing_bytes().unwrap());
+        let path = store.control_path(world, "epoch.postcard");
+        fail_next_atomic_post_rename_sync_for_test(&path);
+        assert!(store
+            .publish_non_recovery_epoch_at(None, &record)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        let bytes = fs::read(&path).unwrap();
+        drop(store);
+        let store = Storage::open(temp.path()).unwrap();
+        for directory in [path.parent().unwrap().to_path_buf(), store.world_dir(world)] {
+            fail_next_directory_sync_for_test(&directory);
+            assert!(store
+                .publish_non_recovery_epoch_at(Some(&record), &record)
+                .unwrap_err()
+                .to_string()
+                .contains("injected directory sync failure"));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        store.publish_non_recovery_epoch_at(Some(&record), &record).unwrap();
+        assert_eq!(store.load_epoch_record(world).unwrap(), record);
+    }
+
+    #[test]
+    fn ordinary_transfer_exact_retry_requires_durable_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Storage::open(temp.path()).unwrap();
+        let world = WorldId([0x93; 32]);
+        let record = AuthorityTransferV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            from_peer_id: PeerId([2; 32]),
+            to_peer_id: PeerId([3; 32]),
+            base_snapshot_hash: Hash32([4; 32]),
+            next_epoch: 2,
+            next_fencing_token: 2,
+            phase: TransferPhase::Prepared,
+            signer_peer_id: PeerId([2; 32]),
+            signer_public_key: [2; 32],
+            signature: vec![2; 64],
+        };
+        let path = store.control_path(world, "transfer.postcard");
+        assert_replay_retry_sync(&path, || store.save_transfer_record(&record));
+        assert_eq!(store.load_transfer_record(world).unwrap(), record);
+    }
+
+    #[test]
+    fn ordinary_sleep_exact_retry_requires_durable_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Storage::open(temp.path()).unwrap();
+        let world = WorldId([0x94; 32]);
+        let record = SleepRecordV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            latest_snapshot_hash: Hash32([3; 32]),
+            epoch: 1,
+            fencing_token: 1,
+            authority_peer_id: PeerId([2; 32]),
+            authority_public_key: [2; 32],
+            signature: vec![2; 64],
+        };
+        let path = store.control_path(world, "sleep.postcard");
+        assert_replay_retry_sync(&path, || store.save_sleep_record(&record));
+        assert_eq!(store.load_sleep_record(world).unwrap(), record);
+    }
+
+    #[test]
+    fn ordinary_reservation_exact_retry_requires_durable_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Storage::open(temp.path()).unwrap();
+        let world = WorldId([0x95; 32]);
+        let record = reservation(world, 6, 8, 12);
+        let path = store.control_path(world, "recovery-reservation.postcard");
+        assert_replay_retry_sync(&path, || store.save_recovery_reservation(&record));
+        let bytes = fs::read(&path).unwrap();
+        let mut refreshed = record.clone();
+        refreshed.nonce = [4; 32];
+        crate::transaction::fail_next_directory_sync_for_test(&store.world_dir(world));
+        assert!(store
+            .reserve_recovery(&refreshed)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(store.reserve_recovery(&refreshed).unwrap());
+        assert_eq!(store.load_recovery_reservation(world).unwrap(), record);
     }
 
     #[test]
