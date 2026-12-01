@@ -33,6 +33,7 @@ public final class SwarmCraftMod implements ModInitializer {
     private static final Duration CONTROLLER_TIMEOUT = Duration.ofSeconds(8);
     private static final Duration CONTROLLER_POLL_INTERVAL = Duration.ofMillis(250);
     private static final Duration PERMIT_POLL_INTERVAL = Duration.ofMillis(250);
+    private static final TerminalRuntimeFence TERMINAL_FENCE = new TerminalRuntimeFence();
     private static volatile Bridge bridge;
     private static volatile PermitGuard permitGuard;
 
@@ -78,7 +79,7 @@ public final class SwarmCraftMod implements ModInitializer {
             }
         } catch (Exception error) {
             LOGGER.error("Unable to start authenticated SwarmCraft lifecycle bridge; managed runtime will fail closed", error);
-            failClosedRuntime(server, "authenticated lifecycle bridge startup failed", error);
+            failClosedRuntime(server, "authenticated lifecycle bridge startup failed", 76);
         }
     }
 
@@ -187,7 +188,7 @@ public final class SwarmCraftMod implements ModInitializer {
         // not merely a file that happens to exist. Until the guard has seen
         // two successive controller heartbeats (or after it expires), refuse.
         private boolean hasLivePermit() {
-            return !closed.get() && watch.live(System.nanoTime());
+            return !TERMINAL_FENCE.active() && !closed.get() && watch.live(System.nanoTime());
         }
 
         private void expire(String reason) {
@@ -195,14 +196,7 @@ public final class SwarmCraftMod implements ModInitializer {
                 return;
             }
             LOGGER.error("SwarmCraft authority permit lost: {}. Saving then terminating non-canonically.", reason);
-            server.execute(() -> {
-                try {
-                    saveEverything(server);
-                } catch (Exception error) {
-                    LOGGER.error("Unable to save before authority permit termination", error);
-                }
-                System.exit(75);
-            });
+            failClosedRuntime(server, reason, 75);
         }
 
         @Override
@@ -317,7 +311,7 @@ public final class SwarmCraftMod implements ModInitializer {
             } else {
                 LOGGER.error("SwarmCraft controller ownership lost: {}. Saving and stopping server.", reason, cause);
             }
-            failClosedRuntime(server, reason, cause);
+            failClosedRuntime(server, reason, 76);
         }
 
         private void handle(String line) {
@@ -396,7 +390,7 @@ public final class SwarmCraftMod implements ModInitializer {
         private String runtimeChallengeReply(String requestId, String challengeNonce) {
             try {
                 PermitGuard guard = permitGuard;
-                if (closed.get() || controllerFailureStarted.get() || guard == null || !guard.hasLivePermit()) {
+                if (TERMINAL_FENCE.active() || closed.get() || controllerFailureStarted.get() || guard == null || !guard.hasLivePermit()) {
                     throw new IOException("managed server authority guard is not live");
                 }
                 String worldDirectory = valueOrEmpty(System.getenv("SWARMCRAFT_WORLD_DIR"));
@@ -420,7 +414,9 @@ public final class SwarmCraftMod implements ModInitializer {
 
         private void runSaveBarrier(String requestId, boolean shutdown) {
             try {
+                if (TERMINAL_FENCE.active()) throw new IOException("managed runtime is terminally fenced");
                 saveEverything(server);
+                if (TERMINAL_FENCE.active()) throw new IOException("managed runtime is terminally fenced");
                 send((shutdown ? "READY_FOR_SHUTDOWN" : "SAVE_COMPLETE") + "\t" + requestId);
                 if (shutdown) {
                     requestServerStop(server);
@@ -460,20 +456,19 @@ public final class SwarmCraftMod implements ModInitializer {
         }
     }
 
-    private static void failClosedRuntime(MinecraftServer server, String reason, Exception cause) {
-        server.execute(() -> {
+    private static void failClosedRuntime(MinecraftServer server, String reason, int exitCode) {
+        // This is a denial-only action after loss of the authenticated
+        // controller or required advancing permit. It never acknowledges a
+        // canonical save, and no later IPC/permit update can revive it.
+        TERMINAL_FENCE.begin(server::execute, () -> {
+            LOGGER.error("SwarmCraft terminal shutdown armed: {}; best-effort local save, noncanonical exit within {} seconds",
+                reason, TerminalRuntimeFence.SAVE_GRACE.toSeconds());
             try {
                 saveEverything(server);
             } catch (Exception saveError) {
-                LOGGER.error("Unable to complete save barrier while failing closed after {}", reason, saveError);
+                LOGGER.error("Unable to complete local save while failing closed after {}", reason, saveError);
             }
-            try {
-                requestServerStop(server);
-            } catch (Exception stopError) {
-                LOGGER.error("Unable to stop Minecraft cleanly after {}; terminating process", reason, stopError);
-                System.exit(76);
-            }
-        });
+        }, exitCode);
     }
 
     private static void saveEverything(MinecraftServer server) throws Exception {

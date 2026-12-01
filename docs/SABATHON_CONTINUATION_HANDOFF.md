@@ -559,3 +559,25 @@ Four scoped local code commits, not pushed:
   Gradle acquisition and strengthen candidate hash binding. No proprietary
   Minecraft jars uploaded. All failed evidence remains failed; rerun exact
   qualification after reviewed integration push. No merge/release.
+
+
+## 1 December: third hosted results and terminal-fence correction
+
+- Run 46649016687 at fc296c8 failed aggregate. Storage, CLI, network,
+  metadata/security, Fabric and remaining CLI integration passed.
+  Player/control reconnect regressions and strict promise-fence failed.
+  Independently verified daemon-crash real-runtime receipt: old JVM
+  exited 418.692 ms after fault, successor route at 36.811 s, old death
+  before successor birth, signed convergence and denied old-host stop.
+  Three scenario labels verified on that SHA only; four other signed
+  variants and real hung-resume exit timed out despite guard-loss logs.
+- Fix terminal Fabric loss: irreversible denial, best-effort local save,
+  independent 10 s nonzero halt deadline rather than a server-thread
+  System.exit deadlock. Preserve unconfirmed checkpoint and ownership
+  rules. Java 25 offline build including three child JVM tests passed.
+- Fix known-peer dial coalescing, bounded explicit hint reconnect and
+  old session request retirement. Local focused daemon unit and real
+  multi-daemon promise-fence tests passed. Observer retains failure log;
+  unrelated disposable process checked during hung-runtime fault.
+- Exact candidate rerun required; no promotion of past receipts, no
+  change to acceptance tracker, field/native or release authority.

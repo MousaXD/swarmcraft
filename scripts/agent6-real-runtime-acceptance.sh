@@ -28,6 +28,7 @@ OLD_GROUP=""
 OLD_JAVA_PID=""
 EVIDENCE="${SWARMCRAFT_P0_RUNTIME_EVIDENCE:-}"
 OBSERVER_PID=""
+UNRELATED_PID=""
 if [[ -n "$EVIDENCE" ]]; then
   mkdir -m 700 "$EVIDENCE"
   java -version >"$EVIDENCE/java-version.log" 2>&1
@@ -40,6 +41,11 @@ cleanup() {
   if [[ -n "$OBSERVER_PID" ]]; then
     kill "$OBSERVER_PID" 2>/dev/null || true
     wait "$OBSERVER_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$UNRELATED_PID" ]]; then
+    # Only the child spawned by this shell; never part of a product kill.
+    kill "$UNRELATED_PID" 2>/dev/null || true
+    wait "$UNRELATED_PID" 2>/dev/null || true
   fi
   if [[ -n "$EVIDENCE" ]]; then
     for scope in orphan hung; do
@@ -251,6 +257,9 @@ if [[ -n "$EVIDENCE" ]]; then
   done
   [[ -s "$EVIDENCE/hung/identity.json" ]]
   OLD_JAVA_PID="$(record_java_pid)"
+  sleep 180 &
+  UNRELATED_PID=$!
+  python3 scripts/ci-p0/runtime_identity.py capture-unrelated "$UNRELATED_PID" "$EVIDENCE/hung/unrelated-before.json"
   python3 scripts/ci-p0/runtime_identity.py signal "$EVIDENCE/hung/identity.json" STOP
   "$SWARM" --data-dir "$DATA" world stop "$WORLD"
   wait_phase blocked 75
@@ -275,6 +284,7 @@ if [[ -n "$EVIDENCE" ]]; then
   [[ ! -f "$DATA/worlds/$WORLD_HEX/metadata/sleep.postcard" ]]
   checkpoint >"$EVIDENCE/hung-exit-checkpoint.txt"
   cmp "$EVIDENCE/hung-before.txt" "$EVIDENCE/hung-exit-checkpoint.txt"
+  python3 scripts/ci-p0/runtime_identity.py check "$EVIDENCE/hung/unrelated-before.json" --output "$EVIDENCE/hung/unrelated-after.json"
   echo "AGENT6_HUNG_SHUTDOWN_UNCONFIRMED_EXIT=PASS world=$WORLD"
 else
   "$SWARM" --data-dir "$DATA" world stop "$WORLD"

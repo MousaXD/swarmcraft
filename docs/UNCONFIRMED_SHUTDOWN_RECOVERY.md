@@ -22,6 +22,22 @@ remove the marker. If Fabric recovers and the same authenticated barrier
 can finish, the normal checkpoint path can complete. A lost IPC session
 cannot certify a late response from a different connection.
 
+## Terminal loss of runtime authority
+
+A normal save-and-stop timeout is not itself authorization to force-kill an
+unfenced JVM. Independently, the Fabric guard rejects an expired advancing
+permit (six-second steady-state deadline, fifteen-second startup deadline)
+or a lost authenticated controller (eight-second heartbeat deadline).
+On terminal loss it permanently denies runtime challenges and save
+acknowledgements, schedules a best-effort local save, and arms an independent
+ten-second monotonic deadline for nonzero process exit. The managed JVM
+halts itself after the save returns or that deadline expires, without
+waiting on shutdown hooks that may join the same server thread. This
+is **not** a successful canonical checkpoint: unconfirmed records and
+original world data remain protected. A suspended JVM cannot execute its
+watchdog until scheduled again; after resume the expired guard is terminal.
+The observer must witness actual exit before teardown or relaunch.
+
 ## Explicit local archival (Linux/macOS)
 
 After the process has definitely exited, keep local hosting disabled

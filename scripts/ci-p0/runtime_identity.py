@@ -62,12 +62,13 @@ def observe(record, output, timeout, fabric_log=None):
         poll.register(fd, select.POLLIN)
         events = poll.poll(timeout * 1000)
         if not events or not events[0][1] & select.POLLIN:
+            write_json(output / "timeout.json", {
+                "pid": actual["pid"], "start_ticks": actual["start_ticks"],
+                "observed_monotonic_ns": time.monotonic_ns(), "pidfd_readable": False,
+            })
             raise TimeoutError("exact JVM did not exit before observer deadline")
         exited = time.monotonic_ns()
         exited_boot = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-        if fabric is not None:
-            fabric.seek(max(0, os.fstat(fabric.fileno()).st_size - 1024 * 1024))
-            (output / "fabric.log").write_bytes(fabric.read(1024 * 1024))
         write_json(output / "exit.json", {
             "pid": actual["pid"], "start_ticks": actual["start_ticks"], "boot_id": actual["boot_id"],
             "machine_id_sha256": actual["machine_id_sha256"],
@@ -77,9 +78,15 @@ def observe(record, output, timeout, fabric_log=None):
             "pidfd_readable": True,
         })
     finally:
-        if fabric is not None:
-            fabric.close()
-        os.close(fd)
+        try:
+            if fabric is not None:
+                # Retain the original log even on a failed termination.
+                fabric.seek(max(0, os.fstat(fabric.fileno()).st_size - 1024 * 1024))
+                (output / "fabric.log").write_bytes(fabric.read(1024 * 1024))
+        finally:
+            if fabric is not None:
+                fabric.close()
+            os.close(fd)
 
 def signal_exact(path, name=None, output=None):
     expected = json.loads(path.read_text())
@@ -118,6 +125,9 @@ if __name__ == "__main__":
     capture = sub.add_parser("capture")
     capture.add_argument("record", type=Path)
     capture.add_argument("output", type=Path)
+    unrelated = sub.add_parser("capture-unrelated")
+    unrelated.add_argument("pid", type=int)
+    unrelated.add_argument("output", type=Path)
     stamp = sub.add_parser("stamp")
     stamp.add_argument("output", type=Path)
     a = p.parse_args()
@@ -132,6 +142,13 @@ if __name__ == "__main__":
             write_json(a.output, actual)
         finally:
             os.close(fd)
+    elif a.command == "capture-unrelated":
+        actual = identity(a.pid)
+        if Path(actual["exe"]).name != "sleep" or actual["state"] in ("Z", "X", "x"):
+            raise ValueError("expected live disposable sleep process")
+        actual["observed_monotonic_ns"] = time.monotonic_ns()
+        write_json(a.output, actual)
+        signal_exact(a.output)
     elif a.command == "stamp":
         write_json(a.output, {"observed_monotonic_ns": time.monotonic_ns()})
     else:

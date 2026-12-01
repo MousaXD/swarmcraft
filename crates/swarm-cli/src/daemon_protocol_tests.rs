@@ -1714,3 +1714,30 @@ fn lease_publication_and_cleanup_preserve_future_reservation_and_sleep() {
     assert_eq!(calls.get(), 1);
     assert_eq!(storage.load_sleep_record(fixture.world).unwrap(), sleep);
 }
+
+#[test]
+fn retired_connection_drops_pending_lease_without_touching_other_peer() {
+    let fixture = fixture();
+    let peer = fixture.member.peer_id();
+    let other = fixture.authority.peer_id();
+    let transport = swarm_network::generate_transport_key().public().to_peer_id();
+    let generation = AuthorityGeneration { epoch: 2, fencing_token: 3 };
+    let membership_hash = Hash32([77; 32]);
+    let mut outbound = HashMap::new();
+    for (id, request_peer) in [("retired", peer), ("other", other)] {
+        outbound.insert(
+            id.to_owned(),
+            OutboundContext::Lease {
+                world: fixture.world,
+                peer: request_peer,
+                generation,
+                membership_hash,
+                sent_at: Instant::now(),
+            },
+        );
+    }
+    assert!(lease_request_pending(&outbound, fixture.world, peer, generation, membership_hash));
+    discard_peer_outbound_contexts(&mut outbound, transport, peer);
+    assert!(!lease_request_pending(&outbound, fixture.world, peer, generation, membership_hash));
+    assert!(lease_request_pending(&outbound, fixture.world, other, generation, membership_hash));
+}

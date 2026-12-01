@@ -129,3 +129,39 @@ tests passed, including ten additional independent simultaneous-dial
 executions. Network all-target/all-feature Clippy passed. Actual runtime
 and complete strict recovery remain unqualified until the new exact
 candidate passes every required case. Field and native gates remain open.
+
+
+## Third hosted run (fc296c8)
+
+Run [46649016687](https://github.com/MousaXD/swarmcraft/actions/runs/46649016687)
+completed with storage, CLI, network, metadata/security, Fabric and
+remaining CLI integration passing. Player/control failed two reconnect
+cases; strict recovery passed three/five, then promise-fence timed out.
+The aggregate correctly failed. Artifact downloads and portable names
+worked. Independent verification of the daemon-crash receipt qualified
+three scenario labels (daemon crash, successor failover and old-host
+reconnect) on that source only: old JVM pidfd exit 418.692 ms after fault,
+successor route verified 36.811 s after fault, no observed JVM lifetime
+overlap, signed successor certificate and replica convergence. The other
+four signed variants failed to observe actual exit within 90 seconds.
+The single-runtime run observed orphan exit and safe relaunch, and the
+hung shutdown blocked with unchanged checkpoint, but the resumed JVM
+failed to exit within the 120-second observer bound. No cleanup counted.
+
+The next candidate corrects two mechanisms: coalescing identity-bearing
+dial hints and retiring connection-bound pending requests on session
+replacement, and terminal Fabric loss of authority. The prior
+server-thread System.exit path could deadlock on Minecraft shutdown
+hooks; the new irreversible fence denies challenges and canonical save
+acknowledgements, attempts a local save and halts nonzero within a
+ten-second independent grace period. This does not authorize force-killing
+an unfenced JVM on ordinary shutdown timeout. Local Java 25 build and
+three child JVM termination regressions passed, as did the focused
+retired-connection and actual promise-fence tests. Independent observation
+now retains the old log even on timeout, and the hung-runtime gate checks
+an unrelated disposable process remains alive with the same identity.
+Actual current-source runtime and full exact-head aggregate remain to be
+measured. The repeated stale-permit runtime injection covers captured
+heartbeat replay; wrong-generation, regressing-counter and terminal
+replay policy also have Java-level tests, not yet separate real-server
+fault receipts. Do not conflate those scopes.

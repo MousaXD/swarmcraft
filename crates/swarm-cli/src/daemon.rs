@@ -644,6 +644,13 @@ pub async fn run(
                 }
             }
             _ = join_retry_tick.tick() => {
+                // Reconnect only the bounded, validated explicit dial hints.
+                // A failed initial dial or a replacement rejected by the
+                // remote must not strand an otherwise authorized voter.
+                // SwarmNode coalesces dials while connected or already dialing.
+                if let Err(error) = dial_explicit_application_peers(&mut node, explicit_application_peers) {
+                    warn!(%error, "explicit application peer reconnect deferred");
+                }
                 // Desktop stages invitations while its daemon is already running.
                 // Retry only signed, unexpired requests to authenticated inviters.
                 if let Err(error) = dial_invite_bootstraps(storage, &identity, &mut node, &leases.authenticated_peers) {
@@ -1090,7 +1097,11 @@ pub async fn run(
                         }
                         warn!(transport = %transport_peer, %error, "outbound peer request failed; replication will renegotiate after reconnect");
                     }
-                    NetworkEvent::Disconnected { transport_peer } => {
+                    NetworkEvent::Disconnected { transport_peer } | NetworkEvent::Connected { transport_peer } => {
+                        // ConnectionEstablished also revokes old connection-bound
+                        // authentication inside SwarmNode, even if another physical
+                        // connection is still open. Never keep an old lease/vote
+                        // or flood the replacement with pre-auth requests.
                         pending_remote_fabric.retain(|_, pending| {
                             if pending.transport == transport_peer {
                                 let _ = pending.response.try_send(Err(anyhow!("remote Fabric authority disconnected")));
@@ -1099,6 +1110,7 @@ pub async fn run(
                         });
                         live_quorum_driver.on_disconnect(&transport_peer);
                         if let Some(application_peer) = leases.authenticated_peers.remove(&transport_peer) {
+                            discard_peer_outbound_contexts(&mut outbound, transport_peer, application_peer);
                             leases.lease_acks.retain(|(_, peer), _| *peer != application_peer);
                             leases.recovery_votes.retain(|(_, peer), _| *peer != application_peer);
                             leases.membership_votes.retain(|(_, peer), _| *peer != application_peer);
@@ -1123,10 +1135,7 @@ pub async fn run(
                         }
                         leases.replications.retain(|(peer, _), _| *peer != transport_peer);
                         leases.pulls.disconnect(&mut outbound, transport_peer, Instant::now());
-                        info!(transport = %transport_peer, "peer disconnected");
-                    }
-                    NetworkEvent::Connected { transport_peer } => {
-                        info!(transport = %transport_peer, "transport connected; waiting for connection-bound application proof");
+                        info!(transport = %transport_peer, "transport session changed; fresh connection-bound proof required");
                     }
                     NetworkEvent::Discovered { transport_peer, address } => {
                         info!(transport = %transport_peer, %address, "peer discovered");
@@ -3524,6 +3533,36 @@ fn clear_replay_runtime(runtime: &mut LeaseRuntime, outbound: &mut HashMap<Strin
             OutboundContext::LiveQuorum { .. } => return true,
         };
         request_world != world
+    });
+}
+
+/// Pending requests tied to a retired peer session cannot delay a new
+/// lease, vote, join or status request, or accept a delayed old response.
+fn discard_peer_outbound_contexts(
+    outbound: &mut HashMap<String, OutboundContext>,
+    transport: TransportPeerId,
+    peer: PeerId,
+) {
+    outbound.retain(|_, context| match context {
+        OutboundContext::Manifest { transport: request_transport, .. } => *request_transport != transport,
+        OutboundContext::Lease { peer: request_peer, .. }
+        | OutboundContext::RecoveryBallot { peer: request_peer, .. }
+        | OutboundContext::Join { peer: request_peer, .. }
+        | OutboundContext::MembershipProposal { peer: request_peer, .. }
+        | OutboundContext::MembershipCommit { peer: request_peer, .. }
+        | OutboundContext::Epoch { peer: request_peer, .. }
+        | OutboundContext::Status { peer: request_peer, .. }
+        | OutboundContext::HostCapability { peer: request_peer, .. }
+        | OutboundContext::Transfer { peer: request_peer, .. }
+        | OutboundContext::Sleep { peer: request_peer, .. }
+        | OutboundContext::LiveQuorum { peer: request_peer, .. }
+        | OutboundContext::HistoricalReplayProof { peer: request_peer, .. }
+        | OutboundContext::StaleReplayProof { peer: request_peer, .. } => *request_peer != peer,
+        // Pulls are cancelled by PullRuntime::disconnect. These two legacy
+        // contexts have no peer key and cannot be removed by guessing.
+        OutboundContext::PullChunk(_)
+        | OutboundContext::BlobChunk { .. }
+        | OutboundContext::HistoricalReplayNext { .. } => true,
     });
 }
 

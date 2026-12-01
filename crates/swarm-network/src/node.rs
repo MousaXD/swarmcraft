@@ -354,10 +354,19 @@ impl SwarmNode {
     }
 
     pub fn dial(&mut self, address: Multiaddr) -> Result<()> {
-        if let Some(peer) = transport_peer_from_address(&address) {
+        // Identity-bearing hints must participate in libp2p's known-peer
+        // dial coalescing. Unknown-peer dials bypass the peer condition and
+        // can repeatedly replace an authenticated connection during restart.
+        let options = if let Some(peer) = transport_peer_from_address(&address) {
             self.swarm.behaviour_mut().kad.add_address(&peer, address.clone());
-        }
-        if let Err(error) = self.swarm.dial(address.clone()) {
+            DialOpts::peer_id(peer).addresses(vec![address.clone()]).build()
+        } else {
+            DialOpts::unknown_peer_id().address(address.clone()).build()
+        };
+        if let Err(error) = self.swarm.dial(options) {
+            if matches!(error, libp2p::swarm::DialError::DialPeerConditionFalse(_)) {
+                return Ok(());
+            }
             self.record_issue(
                 ConnectivityIssueKindV1::DirectDialFailed,
                 transport_peer_from_address(&address),
@@ -874,8 +883,11 @@ impl SwarmNode {
                     {
                         debug!(transport_peer = %peer, %address, "mDNS discovered peer");
                         self.swarm.behaviour_mut().kad.add_address(&peer, address.clone());
-                        if !self.swarm.is_connected(&peer) {
-                            if let Err(error) = self.swarm.dial(address.clone()) {
+                        // mDNS already supplies a transport identity. Never
+                        // start a parallel unknown-peer dial for that identity.
+                        let options = DialOpts::peer_id(peer).addresses(vec![address.clone()]).build();
+                        if let Err(error) = self.swarm.dial(options) {
+                            if !matches!(error, libp2p::swarm::DialError::DialPeerConditionFalse(_)) {
                                 self.record_issue(
                                     ConnectivityIssueKindV1::DirectDialFailed,
                                     Some(peer),

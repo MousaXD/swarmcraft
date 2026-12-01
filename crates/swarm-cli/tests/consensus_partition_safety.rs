@@ -736,7 +736,12 @@ fn promised_voters_cannot_renew_the_predecessors_lease_after_reconnecting() {
     let log_path = a._temp.path().join("authority.log");
     let log = fs::File::create(&log_path).unwrap();
     let mut daemon_a = ManagedChild(
-        daemon_command(&a, &[]).stdout(Stdio::from(log.try_clone().unwrap())).stderr(Stdio::from(log)).spawn().unwrap(),
+        daemon_command(&a, &[])
+            .env("RUST_LOG", "info,swarm_network::node=debug")
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
     );
     thread::sleep(Duration::from_millis(400));
     let mut daemon_b = spawn_daemon(&b, &[address(&a)]);
@@ -754,7 +759,11 @@ fn promised_voters_cannot_renew_the_predecessors_lease_after_reconnecting() {
             .lines()
             .any(|line| line.contains("LEASE_RECOVERY_FENCED") && line.contains(&peer.identity.peer_id().to_string()))
     };
-    wait_until("authenticated B refuses predecessor lease", Duration::from_secs(25), || refused(&b));
+    assert!(
+        poll_until(Duration::from_secs(25), || refused(&b)),
+        "timed out waiting for authenticated B refuses predecessor lease; authority log:\n{}",
+        fs::read_to_string(&log_path).unwrap_or_default()
+    );
     wait_until("unpromised C still supplies a majority", Duration::from_secs(25), || {
         permit(&a, world).is_some_and(|(ep, fence, _)| ep == epoch.epoch_number && fence == epoch.fencing_token)
     });
@@ -762,7 +771,11 @@ fn promised_voters_cannot_renew_the_predecessors_lease_after_reconnecting() {
     wait_until("old authority cannot count promised B alone", Duration::from_secs(15), || permit(&a, world).is_none());
     let c_promise = persist_vote(&c);
     let mut daemon_c = spawn_daemon(&c, &[address(&a)]);
-    wait_until("authenticated C refuses predecessor lease", Duration::from_secs(25), || refused(&c));
+    assert!(
+        poll_until(Duration::from_secs(25), || refused(&c)),
+        "timed out waiting for authenticated C refuses predecessor lease; authority log:\n{}",
+        fs::read_to_string(&log_path).unwrap_or_default()
+    );
 
     // Observe longer than two lease durations after both signed refusals.
     // An old permit must not reappear, nor may any promise disappear.

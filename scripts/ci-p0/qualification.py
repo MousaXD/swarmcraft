@@ -311,6 +311,18 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
             or len({(scope / name).read_bytes() for name in
                     ("hung-before.txt", "hung-after.txt", "hung-exit-checkpoint.txt")}) != 1):
             raise ValueError("hung shutdown was not observed fail-closed with unchanged canonical checkpoint")
+        unrelated_before = json.loads((scope / "hung/unrelated-before.json").read_text())
+        unrelated_after = json.loads((scope / "hung/unrelated-after.json").read_text())
+        if (unrelated_before["pid"] == hung_death["pid"]
+            or Path(unrelated_before["exe"]).name != "sleep"
+            or any(unrelated_before[k] != unrelated_after[k] for k in
+                   ("pid", "start_ticks", "machine_id_sha256", "boot_id", "pid_namespace", "exe"))
+            or unrelated_after["state"] in ("Z", "X", "x", "T", "t")
+            or not unrelated_before["observed_monotonic_ns"] < hung_death["observed_monotonic_ns"] < unrelated_after["observed_monotonic_ns"]):
+            raise ValueError("unrelated process not independently proven unaffected")
+        if not any(marker in (scope / "hung/fabric.log").read_text() for marker in
+                   ("SwarmCraft authority permit lost:", "SwarmCraft controller ownership lost:")):
+            raise ValueError("missing hung-runtime terminal fence evidence")
         for name in ("artifacts.json", "java-version.log", "binary-sha256.txt"):
             if not (scope / name).stat().st_size:
                 raise ValueError("missing runtime input evidence")

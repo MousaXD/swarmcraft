@@ -106,8 +106,14 @@ async fn hard_reconnect_preserves_transport_identity_and_authenticated_requests(
     .await
     .expect("node A should listen");
 
+    let listen_address = format!("{listen_address}/p2p/{transport_a}").parse::<libp2p::Multiaddr>().unwrap();
+    // Repeated explicit hints must coalesce while a connection is pending
+    // and must not invalidate the established application proof.
+    node_b.dial(listen_address.clone()).unwrap();
     node_b.dial(listen_address.clone()).unwrap();
     wait_for_authentication(&mut node_a, &mut node_b, app_a, app_b).await;
+    node_b.dial(listen_address.clone()).unwrap();
+    assert_eq!(node_b.application_peer(&transport_a), Some(app_a));
     assert_ping_round_trip(&mut node_b, &mut node_a, transport_a).await;
 
     // Simulate a hard peer restart. Do not drain node A's disconnect event first: the
