@@ -248,12 +248,15 @@ def run(binary: Path, artifacts: Path):
             readiness_result = app.execute("""
               const panel = document.getElementById('hostReadinessPanel');
               const title = document.getElementById('hostReadinessTitle');
+              const world = document.getElementById('world')?.value;
               return {
                 readinessOwned: window.__swarmcraftSvelteReadinessOwned === true
                   && typeof window.__swarmcraftSvelteReadiness?.select === 'function',
                 readinessNativeConfirmed: !!panel
                   && Number(panel.dataset.nativeReadinessVerifiedCount ?? -1) > 0
-                  && panel.dataset.nativeReadinessPhase === 'ready',
+                  && panel.dataset.nativeReadinessPhase === 'ready'
+                  && /^scworld:[a-f0-9]{64}$/.test(world || '')
+                  && panel.dataset.nativeReadinessWorld === world,
                 readinessNotBusy: !!panel && panel.getAttribute('aria-busy') === 'false',
                 readinessNoFalseGreen: !!panel && !!title
                   && (panel.className !== 'safety-panel safe'

@@ -269,6 +269,12 @@ The shutdown-readiness display is independently migrated through `host-readiness
 
 Vitest and source tests cover adversarial and contradictory Rust reports, malformed payloads, stale responses after world changes, timeout/retry and native-only invocation. Installed WebKitGTK QA now demands a fresh Rust host-readiness completion on the selected world, and verifies the Svelte header/name/safety match the actual selected native world row; artifact observations are allowlisted Booleans only, without source values.
 
+The verified-read counter credits only fresh, exact-world, recognized Rust
+states whose explicit boolean agrees with the state. A valid fresh `unknown`
+with `safe_to_shutdown: false` counts as a negative native observation, never
+as safe shutdown. Wrong-world, stale, unsupported, malformed or contradictory
+responses leave the counter unchanged and the phase unavailable.
+
 **Certification is outstanding** until new exact-head candidate CI, installed Linux GUI negative and positive controls, actual native Windows/macOS and independent Agent 00 review. Full world-detail action parity and signed hosting/consent/recovery systems are not migrated or certified; no production frontendDist cutover, merge or release.
 
 ## 2026-11-25: Sabathon #38 — cutover decision and rollback rehearsal

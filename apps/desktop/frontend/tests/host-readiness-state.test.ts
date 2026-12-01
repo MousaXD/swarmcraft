@@ -33,13 +33,14 @@ describe('Svelte read-only native Rust shutdown readiness', () => {
       expect(view.tone).not.toBe('safe');
       expect(view.title).not.toBe('Safe to shut down this PC');
     }
-    expect(parseNativeHostReadiness(fresh({state:'conflict'}), WORLD).tone).toBe('danger');
+    expect(parseNativeHostReadiness(fresh({state:'conflict',safe_to_shutdown:false}), WORLD).tone).toBe('danger');
     expect(parseNativeHostReadiness(fresh({state:'__proto__'}), WORLD).tone).toBe('warning');
     expect(parseNativeHostReadiness(fresh({state:'future_state'}), WORLD).tone).toBe('warning');
   });
   it('never renders sensitive peer addresses, errors, or arbitrary Rust detail text', () => {
     const result = parseNativeHostReadiness(fresh({
       state:'blocked_by_quorum',
+      safe_to_shutdown:false,
       detail:'private identity scinvite:token /home/user/.keys',
       peers:[{peer_id:'sensitive-peer'}],
       successor_peer_id:'private-successor',
@@ -128,7 +129,7 @@ describe('Svelte read-only native Rust shutdown readiness', () => {
     expect(first).toBe(second);
     await Promise.resolve();
     expect(fn).toHaveBeenCalledTimes(1);
-    resolve(fresh({state:'not_current_host'}));
+    resolve(fresh({state:'not_current_host',safe_to_shutdown:false}));
     await first;
     expect(get(controller.state)).toMatchObject({phase:'ready',verifiedReadCount:1});
   });
@@ -150,5 +151,41 @@ describe('Svelte read-only native Rust shutdown readiness', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+  it('does not credit stale, wrong-world, unsupported or contradictory envelopes as verified native reads', async () => {
+    const invalid = [
+      fresh({state:'safe',safe_to_shutdown:true}, OTHER),
+      fresh({state:'safe',safe_to_shutdown:true,generated_unix_ms:Date.now()-7000}),
+      fresh({state:'safe',safe_to_shutdown:false}),
+      fresh({state:'blocked_by_quorum',safe_to_shutdown:true}),
+      fresh({state:'blocked_by_quorum'}),
+      fresh({state:'future_state',safe_to_shutdown:false}),
+      fresh({state:'SAFE',safe_to_shutdown:true}),
+      fresh({state:'unknown',safe_to_shutdown:'false'}),
+      {state:'safe',safe_to_shutdown:true},
+      'not valid JSON',
+    ];
+    for (const response of invalid) {
+      const controller = createNativeHostReadinessController(async () => response);
+      await controller.select(WORLD);
+      expect(get(controller.state)).toMatchObject({
+        world:WORLD,phase:'unavailable',tone:'warning',busy:false,verifiedReadCount:0,
+      });
+      controller.clear();
+    }
+  });
+  it('credits a fresh explicit unknown report only as a validated negative observation, not a safe shutdown', async () => {
+    let response = fresh({state:'unknown',safe_to_shutdown:false});
+    const controller = createNativeHostReadinessController(async () => response);
+    await controller.select(WORLD);
+    expect(get(controller.state)).toMatchObject({
+      phase:'ready',tone:'neutral',verifiedReadCount:1,
+    });
+    response = fresh({state:'safe',safe_to_shutdown:false});
+    await controller.select(WORLD);
+    expect(get(controller.state)).toMatchObject({
+      phase:'unavailable',tone:'warning',verifiedReadCount:1,
+    });
+    controller.clear();
   });
 });

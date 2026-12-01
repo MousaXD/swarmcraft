@@ -718,6 +718,7 @@ test('Svelte host-readiness is native Rust-only, bounded, and cannot invent a sa
   assert.ok(view.includes("nativeBridge().invoke('host_readiness', { world })"));
   assert.ok(bridge.includes("host_readiness: { args: { world: string }; result: string }"));
   assert.ok(view.includes('data-native-readiness-phase={$readinessState.phase}'));
+  assert.ok(view.includes('data-native-readiness-world={$readinessState.world}'));
   assert.ok(view.includes('data-native-readiness-verified-count={$readinessState.verifiedReadCount}'));
   assert.ok(view.includes('{$readinessState.title}'));
   assert.ok(view.includes('{$readinessState.detail}'));
@@ -737,6 +738,7 @@ test('Svelte host-readiness is native Rust-only, bounded, and cannot invent a sa
     'Never expose arbitrary Rust errors, private peer addresses or paths');
   assert.ok(native.includes("mark_stage('native-svelte-host-readiness')"));
   assert.ok(native.includes('readinessNativeConfirmed:'));
+  assert.ok(native.includes('panel.dataset.nativeReadinessWorld === world'));
   assert.ok(native.includes('readinessNoFalseGreen:'));
   assert.ok(native.includes("'readinessNativeConfirmed'"));
   assert.ok(native.includes("'readinessNoFalseGreen'"));

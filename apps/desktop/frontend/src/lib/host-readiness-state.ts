@@ -58,7 +58,7 @@ export function parseNativeHostReadiness(
     return UNVERIFIED;
   }
   if (typeof body.state !== 'string') throw new Error('Missing native host readiness state.');
-  const state = body.state.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  const state = body.state;
   if (!Object.prototype.hasOwnProperty.call(STATES, state)) {
     return UNVERIFIED;
   }
@@ -68,11 +68,11 @@ export function parseNativeHostReadiness(
   if ((state === 'safe' || state === 'sleeping') && body.safe_to_shutdown !== true) {
     return UNVERIFIED;
   }
-  // A negative authoritative flag overrides contradictory state labels.
-  if (body.safe_to_shutdown === false) {
-    if (state === 'safe' || state === 'sleeping') {
-      return UNVERIFIED;
-    }
+  // Every other serialized Rust state (including a fresh "unknown"
+  // observation) must explicitly deny shutdown safety. A missing or
+  // contradictory flag is not a validated native read.
+  if (state !== 'safe' && state !== 'sleeping' && body.safe_to_shutdown !== false) {
+    return UNVERIFIED;
   }
   // Do not reflect arbitrary peer IDs, diagnostic errors or paths contained
   // in body.detail or body.peers into a privileged safety UI.
@@ -134,6 +134,12 @@ export function createNativeHostReadinessController(
       ]).then(result => {
         const mapped = parseNativeHostReadiness(result, world);
         if (epoch !== version || selectedWorld !== world) return;
+        if (mapped.proofValidUntil === null) {
+          state.set({
+            phase: 'unavailable', world, ...mapped, busy: false, verifiedReadCount,
+          });
+          return;
+        }
         verifiedReadCount += 1;
         state.set({
           phase: 'ready', world, ...mapped, busy: false, verifiedReadCount,

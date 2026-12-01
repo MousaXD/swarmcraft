@@ -534,7 +534,12 @@ window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
         available_mib:8192, physical_mib:16384, hard_process_memory_cap_guaranteed:false, checkpoint_state:'no_pending_checkpoint' };
     }
     case 'migration_capabilities': return { transfer: false, wake: false, reason: 'Browser smoke fixture' };
-    case 'host_readiness': return { eligible: false, reason: 'No selected world in browser smoke fixture' };
+    case 'host_readiness':
+      if (window.__swarmcraftReadinessFixture) {
+        return JSON.stringify({ world_id: args.world, generated_unix_ms: Date.now(),
+          state: 'blocked_by_quorum', safe_to_shutdown: false, ...window.__swarmcraftReadinessFixture });
+      }
+      return { eligible: false, reason: 'No selected world in browser smoke fixture' };
     case 'connectivity_status': return { state: 'nat_status_unknown' };
     case 'modrinth_search': return { items: [{ project_id: 'lithium', title: 'Lithium' }] };
     case 'curseforge_search': return { status: 'ok', data: { projects: [{ project_id: '123', name: 'Restricted mod' }] } };
@@ -1992,6 +1997,52 @@ const candidateNetworkingScenario = String.raw`(async () => {
   return { status: 'pass' };
 })()`;
 
+// A compiled-renderer regression with fixture IPC, not native acceptance.
+const candidateReadinessScenario = String.raw`(async () => {
+  const $ = id => document.getElementById(id);
+  const require = (condition, message) => { if (!condition) throw new Error(message); };
+  $('navWorlds').click();
+  const world = $('selectedWorldId').textContent.trim();
+  const panel = $('hostReadinessPanel');
+  const controller = window.__swarmcraftSvelteReadiness;
+  require(/^scworld:[a-f0-9]{64}$/.test(world), 'No selected world for readiness check');
+  require(!!panel && typeof controller?.select === 'function', 'Missing native readiness owner');
+  const count = () => Number(panel.dataset.nativeReadinessVerifiedCount);
+  const read = async fixture => {
+    controller.clear();
+    window.__swarmcraftReadinessFixture = fixture;
+    await controller.select(world);
+    await Promise.resolve();
+  };
+  const baseline = count();
+  try {
+    for (const fixture of [
+      {world_id: 'scworld:' + 'f'.repeat(64)},
+      {generated_unix_ms: Date.now() - 7000},
+      {state: 'safe', safe_to_shutdown: false},
+      {state: 'blocked_by_quorum', safe_to_shutdown: true},
+      {state: 'unsupported_state'},
+    ]) {
+      await read(fixture);
+      require(count() === baseline && panel.dataset.nativeReadinessPhase === 'unavailable',
+        'Invalid report credited as native readiness evidence');
+      require(!$('hostReadinessTitle').textContent.includes('Safe to shut down'), 'Invalid report showed safe shutdown');
+    }
+    await read({state: 'unknown', safe_to_shutdown: false});
+    require(count() === baseline + 1 && panel.dataset.nativeReadinessPhase === 'ready',
+      'Fresh explicit negative observation was not credited');
+    require(panel.dataset.nativeReadinessWorld === world, 'Native evidence not tied to selected world');
+    await read({state: 'blocked_by_quorum', safe_to_shutdown: false});
+    require(count() === baseline + 2 && panel.dataset.nativeReadinessPhase === 'ready',
+      'Valid blocked observation was not credited');
+    require($('hostReadinessTitle').textContent === 'World will go offline', 'Blocked quorum not visible');
+    require(!panel.classList.contains('safe'), 'Blocked quorum displayed green');
+    return {status: 'pass'};
+  } finally {
+    delete window.__swarmcraftReadinessFixture;
+  }
+})()`;
+
 async function runCandidateViewport(port, sessionId, url, width, height, screenshotPath) {
   await setViewport(port, sessionId, width, height);
   await webdriverRequest(port, `/session/${sessionId}/url`, { method: 'POST', body: { url } });
@@ -2013,6 +2064,7 @@ async function runCandidateViewport(port, sessionId, url, width, height, screens
     ['create-provider', scenario], ['recovery', recoveryScenario],
     ['selection', selectionScenario], ['branch', branchScenario], ['invitation', inviteScenario], ['import', importScenario],
     ['client-preparation', clientProfileScenario],
+    ['host-readiness', candidateReadinessScenario],
     ['network-reconciliation', candidateNetworkingScenario],
   ]) {
     const result = await executeAsync(port, sessionId, scenarioRunner, [script]);

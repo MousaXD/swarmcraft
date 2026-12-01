@@ -204,7 +204,7 @@
                   <button id="worldConflicts" class="text-button world-required" type="button">Review conflicts</button>
                 </section>
 
-                <section id="hostReadinessPanel" class={`safety-panel ${$readinessState.tone}`} data-native-readiness-phase={$readinessState.phase} data-native-readiness-verified-count={$readinessState.verifiedReadCount} aria-busy={$readinessState.busy} aria-labelledby="hostReadinessQuestion">
+                <section id="hostReadinessPanel" class={`safety-panel ${$readinessState.tone}`} data-native-readiness-phase={$readinessState.phase} data-native-readiness-world={$readinessState.world} data-native-readiness-verified-count={$readinessState.verifiedReadCount} aria-busy={$readinessState.busy} aria-labelledby="hostReadinessQuestion">
                   <div>
                     <span id="hostReadinessQuestion" class="section-label">Can I turn off this PC?</span>
                     <h3 id="hostReadinessTitle">{$readinessState.title}</h3>
