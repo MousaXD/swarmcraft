@@ -92,6 +92,29 @@ impl FirstContactReplayV1 {
 impl Storage {
     pub fn save_epoch_record(&self, record: &EpochRecordV1) -> Result<(), StorageError> {
         let _guard = self.lock_world_transaction(record.world_id)?;
+        if record.mode != EpochMode::Recovery {
+            let world = record.world_id;
+            let path = self.control_path(world, "epoch.postcard");
+            if canonical_file_exists(&path)? {
+                let current = self.load_epoch_record(world)?;
+                if current != *record {
+                    // An ordinary successor cannot consume a durable recovery
+                    // vote or outrun a staged majority proof. Check under the
+                    // same transaction lock as vote/proof publication.
+                    self.ensure_recovery_promise_superseded_locked(world)?;
+                    if self.load_pending_recovery_certificate_locked(&current)?.is_some() {
+                        return Err(StorageError::WorldMetadataMismatch);
+                    }
+                }
+            } else {
+                // Missing accepted state is not a license to bootstrap over
+                // surviving recovery evidence.
+                self.ensure_recovery_promise_superseded_locked(world)?;
+                if self.load_recovery_certificates(world)?.iter().any(Option::is_some) {
+                    return Err(StorageError::WorldMetadataMismatch);
+                }
+            }
+        }
         self.save_epoch_record_locked(record)
     }
 

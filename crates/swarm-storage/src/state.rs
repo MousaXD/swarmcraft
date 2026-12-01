@@ -726,7 +726,13 @@ mod tests {
             signature: Vec::new(),
         };
         epoch.signature = candidate.sign(&epoch.signing_bytes().unwrap());
-        store.save_epoch_record(&epoch).unwrap();
+        // Simulate already-persisted historical state, not an ordinary
+        // publication that would bypass the live recovery fence.
+        assert!(store.save_epoch_record(&epoch).is_err());
+        {
+            let _guard = store.lock_world_transaction(world).unwrap();
+            store.save_epoch_record_locked(&epoch).unwrap();
+        }
         assert!(store.clear_recovery_promise_after_epoch_advance(world, 5).is_err());
         assert_eq!(store.load_recovery_promise(world).unwrap(), persisted);
 
@@ -734,7 +740,11 @@ mod tests {
         epoch.epoch_number = 6;
         epoch.fencing_token = 9;
         epoch.signature = candidate.sign(&epoch.signing_bytes().unwrap());
-        store.save_epoch_record(&epoch).unwrap();
+        assert!(store.save_epoch_record(&epoch).is_err());
+        {
+            let _guard = store.lock_world_transaction(world).unwrap();
+            store.save_epoch_record_locked(&epoch).unwrap();
+        }
         assert!(store.clear_recovery_promise_after_epoch_advance(world, 5).is_err());
         assert!(store.clear_recovery_promise_after_epoch_advance(world, 6).unwrap());
         assert!(store.load_recovery_promise(world).is_err());

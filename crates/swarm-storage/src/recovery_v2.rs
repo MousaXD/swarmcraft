@@ -204,7 +204,7 @@ impl Storage {
         self.load_pending_recovery_certificate_locked(predecessor)
     }
 
-    fn load_pending_recovery_certificate_locked(
+    pub(crate) fn load_pending_recovery_certificate_locked(
         &self,
         predecessor: &EpochRecordV1,
     ) -> Result<Option<RecoveryCertificateV1>, StorageError> {
@@ -557,6 +557,17 @@ mod tests {
         );
         assert!(reopened.load_pending_recovery_certificate(&accepted_epoch_for(&next)).is_err());
         reopened.save_recovery_certificate(&current).unwrap();
+        let mut competing = accepted_epoch_for(&next);
+        competing.mode = EpochMode::Quorum;
+        assert!(reopened.save_epoch_record(&competing).is_err());
+        assert_eq!(reopened.load_epoch_record(world).unwrap(), accepted_epoch_for(&current));
+        assert_eq!(
+            reopened.load_pending_recovery_certificate(&accepted_epoch_for(&current)).unwrap(),
+            Some(next.clone())
+        );
+        // An exact replay of the already accepted ordinary or recovery
+        // epoch is not a new generation publication.
+        reopened.save_epoch_record(&accepted_epoch_for(&current)).unwrap();
         reopened.save_epoch_record(&accepted_epoch_for(&next)).unwrap();
         drop(reopened);
 
