@@ -92,7 +92,8 @@ impl Storage {
         let membership = self.load_membership_record(world)?;
         let descriptor = self.load_world_descriptor(world)?;
         swarm_core::verify_membership_signature(&membership).map_err(|_| invalid())?;
-        if membership.record_hash()? != ballot.membership_hash
+        if membership.epoch != expected.epoch_number
+            || membership.record_hash()? != ballot.membership_hash
             || membership.members != descriptor.members
             || !descriptor.member(ballot.candidate_peer_id).is_some_and(|member| {
                 !member.banned && member.authority_eligible && member.public_key == ballot.candidate_public_key
@@ -188,8 +189,46 @@ impl Storage {
         Ok(promise)
     }
 
-    /// Clear only after the accepted canonical epoch has advanced beyond this
-    /// promise. Callers must not use this as a timeout mechanism.
+    /// Denial-only fence for canonical writes that could change the base of
+    /// an outstanding vote. Only the actual signed accepted epoch can prove
+    /// that the promised generation is no longer in the future.
+    pub(crate) fn ensure_recovery_promise_superseded_locked(&self, world: WorldId) -> Result<(), StorageError> {
+        let promise = match self.load_recovery_promise(world) {
+            Ok(promise) => promise,
+            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let epoch = self.load_epoch_record(world)?;
+        self.validate_recovery_promise_supersession(&epoch, &promise)
+    }
+
+    fn validate_recovery_promise_supersession(
+        &self,
+        epoch: &EpochRecordV1,
+        promise: &DurableRecoveryPromiseV1,
+    ) -> Result<(), StorageError> {
+        if epoch.world_id != promise.ballot.world_id
+            || epoch.epoch_number < promise.ballot.target_epoch
+            || epoch.fencing_token < promise.ballot.target_fencing_token
+        {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        swarm_core::verify_signature(
+            epoch.authority_peer_id,
+            epoch.authority_public_key,
+            &epoch.signing_bytes()?,
+            &epoch.signature,
+        )
+        .map_err(|_| StorageError::WorldMetadataMismatch)?;
+        swarm_core::verify_recovery_ballot_signature(&promise.ballot)
+            .map_err(|_| StorageError::WorldMetadataMismatch)?;
+        swarm_core::verify_recovery_vote_signature(&promise.vote).map_err(|_| StorageError::WorldMetadataMismatch)
+    }
+
+    /// Clear only after the actual accepted signed canonical epoch has
+    /// advanced to or beyond both components of the promised generation.
+    /// The caller's observation is a CAS, not evidence of advancement.
+    /// Archive the exact signed promise bytes before removing the live fence.
     pub fn clear_recovery_promise_after_epoch_advance(
         &self,
         world: WorldId,
@@ -206,7 +245,20 @@ impl Storage {
         if accepted_epoch < promise.ballot.target_epoch {
             return Ok(false);
         }
-        durable_remove(&self.control_path_v2(world, "recovery-promise.postcard"))?;
+        let epoch = self.load_epoch_record(world)?;
+        if epoch.epoch_number != accepted_epoch {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        self.validate_recovery_promise_supersession(&epoch, &promise)?;
+        let path = self.control_path_v2(world, "recovery-promise.postcard");
+        let bytes = read_canonical_file(&path)?;
+        let exact: DurableRecoveryPromiseV1 = postcard::from_bytes(&bytes)?;
+        if exact != promise {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
+        self.archive_history_locked(world, &format!("recovery-promise-{hash}.postcard"), &bytes)?;
+        durable_remove(&path)?;
         Ok(true)
     }
 
@@ -636,12 +688,49 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (_, world) = test_world();
         let store = Storage::open(temp.path()).unwrap();
-        let bob = ballot(world, 2, 1);
-        store.promise_recovery_ballot(&bob, &vote(&bob, 6)).unwrap();
+        let candidate = swarm_core::PeerIdentity::from_secret_bytes([2; 32]);
+        let voter = swarm_core::PeerIdentity::from_secret_bytes([6; 32]);
+        let mut bob = ballot(world, 2, 1);
+        swarm_core::sign_recovery_ballot(&candidate, &mut bob).unwrap();
+        let mut signed_vote = vote(&bob, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut signed_vote).unwrap();
+        store.promise_recovery_ballot(&bob, &signed_vote).unwrap();
+        let persisted = store.load_recovery_promise(world).unwrap();
         assert!(!store.clear_recovery_promise_after_epoch_advance(world, 4).unwrap());
-        assert!(store.load_recovery_promise(world).is_ok());
-        assert!(store.clear_recovery_promise_after_epoch_advance(world, 5).unwrap());
+        // A caller-supplied integer cannot replace durable epoch evidence.
+        assert!(store.clear_recovery_promise_after_epoch_advance(world, 5).is_err());
+        let mut epoch = EpochRecordV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            epoch_number: 5,
+            fencing_token: 8,
+            previous_epoch_hash: None,
+            base_state_hash: bob.base_state_hash,
+            authority_peer_id: candidate.peer_id(),
+            authority_public_key: candidate.public_key(),
+            mode: EpochMode::Quorum,
+            reason: "cleanup fixture".into(),
+            signature: Vec::new(),
+        };
+        epoch.signature = candidate.sign(&epoch.signing_bytes().unwrap());
+        store.save_epoch_record(&epoch).unwrap();
+        assert!(store.clear_recovery_promise_after_epoch_advance(world, 5).is_err());
+        assert_eq!(store.load_recovery_promise(world).unwrap(), persisted);
+
+        epoch.previous_epoch_hash = Some(epoch.record_hash().unwrap());
+        epoch.epoch_number = 6;
+        epoch.fencing_token = 9;
+        epoch.signature = candidate.sign(&epoch.signing_bytes().unwrap());
+        store.save_epoch_record(&epoch).unwrap();
+        assert!(store.clear_recovery_promise_after_epoch_advance(world, 5).is_err());
+        assert!(store.clear_recovery_promise_after_epoch_advance(world, 6).unwrap());
         assert!(store.load_recovery_promise(world).is_err());
+        let bytes = postcard::to_allocvec(&persisted).unwrap();
+        let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
+        assert_eq!(
+            store.read_history_locked(world, &format!("recovery-promise-{hash}.postcard")).unwrap(),
+            Some(bytes)
+        );
     }
 
     #[test]

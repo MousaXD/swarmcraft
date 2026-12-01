@@ -494,6 +494,13 @@ fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
     invalid_vote.signature[0] ^= 1;
     assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &invalid_vote).is_err());
     assert!(storage.load_recovery_promise(world).is_err());
+    let (mut stale_ballot, mut stale_vote) = signed_recovery_ballot_and_vote(&fixture);
+    stale_ballot.base_snapshot_hash = Hash32([87; 32]);
+    sign_recovery_ballot(&fixture.authority, &mut stale_ballot).unwrap();
+    stale_vote.ballot_hash = stale_ballot.ballot_hash().unwrap();
+    sign_recovery_vote(&fixture.authority, &mut stale_vote).unwrap();
+    assert!(storage.promise_recovery_ballot_at(&prior, &stale_ballot, &stale_vote).is_err());
+    assert!(storage.load_recovery_promise(world).is_err());
 
     let descriptor = storage.load_world_descriptor(world).unwrap();
     let mut different_roster = descriptor.clone();
@@ -546,20 +553,42 @@ fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
         )
         .unwrap();
     fixture.authority.sign_snapshot(&mut head).unwrap();
-    storage.commit_snapshot(&head).unwrap();
-    assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).is_err());
-    assert_eq!(storage.load_recovery_promise(world).unwrap(), persisted);
-
-    let mut successor = EpochRecordV1 {
-        epoch_number: 1,
-        fencing_token: 1,
-        previous_epoch_hash: Some(prior.record_hash().unwrap()),
-        base_state_hash: head.state_root,
+    // Once the vote is durable, the reverse ordering must also fail:
+    // a concurrent ordinary checkpoint, membership prepare or transfer
+    // cannot mutate the accepted base under the same world lock.
+    assert!(storage.commit_snapshot(&head).is_err());
+    assert_eq!(
+        storage.latest_snapshot(world).unwrap().unwrap().manifest_hash().unwrap(),
+        base.manifest_hash().unwrap()
+    );
+    let (join, proposal, membership_vote) = signed_join(&fixture, unix_millis().unwrap() + 60_000);
+    assert!(storage.promise_join_membership_proposal(&proposal, &membership_vote, &join).is_err());
+    assert!(storage.load_membership_promise(world).is_err());
+    assert!(storage.save_membership_record(&proposal.proposed).is_err());
+    assert!(storage.save_world_descriptor(&different_roster).is_err());
+    assert_eq!(storage.load_world_descriptor(world).unwrap(), descriptor);
+    let mut transfer = AuthorityTransferV1 {
+        protocol_version: PROTOCOL_VERSION,
+        world_id: world,
+        from_peer_id: fixture.authority.peer_id(),
+        to_peer_id: fixture.member.peer_id(),
+        base_snapshot_hash: base.manifest_hash().unwrap(),
+        next_epoch: 1,
+        next_fencing_token: 1,
+        phase: TransferPhase::Prepared,
+        signer_peer_id: fixture.authority.peer_id(),
+        signer_public_key: fixture.authority.public_key(),
         signature: Vec::new(),
-        ..prior.clone()
     };
-    successor.signature = fixture.authority.sign(&successor.signing_bytes().unwrap());
-    storage.save_epoch_record(&successor).unwrap();
+    fixture.authority.sign_transfer(&mut transfer).unwrap();
+    assert!(storage.save_transfer_record(&transfer).is_err());
+    assert!(storage.load_transfer_record(world).is_err());
+    assert!(storage.clear_recovery_promise_after_epoch_advance(world, 1).is_err());
+    assert_eq!(storage.load_recovery_promise(world).unwrap(), persisted);
+    assert_eq!(storage.load_epoch_record(world).unwrap(), prior);
+
+    storage.save_recovery_certificate(&certificate).unwrap();
+    storage.save_epoch_record(&recovery).unwrap();
     assert!(storage.clear_recovery_promise_after_epoch_advance(world, 1).unwrap());
     assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).is_err());
     assert!(storage.load_recovery_promise(world).is_err());

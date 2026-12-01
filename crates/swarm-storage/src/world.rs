@@ -45,6 +45,10 @@ impl Storage {
                 Err(StorageError::WorldMetadataMismatch)
             };
         }
+        if self.load_world_descriptor(descriptor.world_id).is_ok_and(|existing| existing == descriptor) {
+            return Ok(());
+        }
+        self.ensure_recovery_promise_superseded_locked(descriptor.world_id)?;
         let bytes = serde_json::to_vec_pretty(&descriptor)?;
         durable_atomic_write(&self.world_protocol_path(descriptor.world_id, "descriptor.json"), &bytes)
     }
@@ -74,6 +78,7 @@ impl Storage {
             if self.first_contact_replay_pinned_locked(record.world_id)? {
                 return Err(StorageError::WorldMetadataMismatch);
             }
+            self.ensure_recovery_promise_superseded_locked(record.world_id)?;
             if !record.preserves_banned_members(&current)
                 || self
                     .pending_device_retirement_locked(record.world_id)?
@@ -123,6 +128,7 @@ impl Storage {
             if self.first_contact_replay_pinned_locked(record.world_id)? {
                 return Err(StorageError::WorldMetadataMismatch);
             }
+            self.ensure_recovery_promise_superseded_locked(record.world_id)?;
             let certified_bootstrap = self.certified_membership_bootstrap(record)?;
             if !certified_bootstrap && (record.sequence != 0 || record.previous_membership_hash.is_some()) {
                 return Err(StorageError::WorldMetadataMismatch);

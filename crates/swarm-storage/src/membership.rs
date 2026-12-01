@@ -255,6 +255,7 @@ impl Storage {
         if !proposal.validate_shape()? || !vote.matches_proposal(proposal)? {
             return Ok(MembershipPromiseResult::Rejected);
         }
+        self.ensure_recovery_promise_superseded_locked(proposal.proposed.world_id)?;
         // A durable promise cannot be discarded simply because its on-disk
         // representation is corrupt or unreadable. Only NotFound is absence.
         let existing = match self.load_membership_promise(proposal.proposed.world_id) {

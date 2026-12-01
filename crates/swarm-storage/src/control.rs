@@ -228,12 +228,14 @@ impl Storage {
             if existing == *transfer {
                 return Ok(());
             }
+            self.ensure_recovery_promise_superseded_locked(transfer.world_id)?;
             self.archive_history_locked(
                 existing.world_id,
                 &transfer_history_name(&existing, existing.phase),
                 &postcard::to_allocvec(&existing)?,
             )?;
         }
+        self.ensure_recovery_promise_superseded_locked(transfer.world_id)?;
         self.ensure_no_device_retirement_locked(transfer.world_id)?;
         let bytes = postcard::to_allocvec(transfer)?;
         durable_atomic_write(&path, &bytes)
