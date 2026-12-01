@@ -746,7 +746,7 @@ impl Storage {
                 return Err(StorageError::WorldMetadataMismatch);
             }
             if previous.anchor == *anchor && previous.proof == *proof {
-                return Ok(());
+                return durable_write_exact_or_absent(&path, &postcard::to_allocvec(&previous)?);
             }
             // A moving checkpoint head alone is not a retargeting event.
             // Freeze data replay until a certified membership change makes
@@ -796,7 +796,7 @@ impl Storage {
             }
             if retiring {
                 if previous == *proof {
-                    return Ok(());
+                    return self.confirm_pinned_stale_replay_locked(anchor, proof);
                 }
                 if proof.membership.last().ok_or(StorageError::WorldMetadataMismatch)?.sequence
                     <= previous.membership.last().ok_or(StorageError::WorldMetadataMismatch)?.sequence
@@ -887,6 +887,24 @@ impl Storage {
         Ok(Some((anchor, proof)))
     }
 
+    /// A visible pinned envelope may be the result of a successful rename
+    /// followed by a failed sync. Before publication, confirm the exact
+    /// existing envelope under the same world lock, including its namespace.
+    /// Never restore a missing retirement or replay record from memory.
+    pub(crate) fn confirm_pinned_stale_replay_locked(
+        &self,
+        anchor: &StaleReplayAnchorV1,
+        proof: &HistoricalReplayProofV1,
+    ) -> Result<(), StorageError> {
+        let world = anchor.epoch.world_id;
+        if self.read_pinned_stale_replay(world)?.as_ref() != Some(&(anchor.clone(), proof.clone())) {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        let name = if self.crash_retirement_pending(world)? { CRASH_RETIREMENT_REPLAY } else { STALE_REPLAY_PROOF };
+        let staged = StagedStaleReplayV1 { anchor: anchor.clone(), proof: proof.clone() };
+        durable_write_exact_or_absent(&self.control_path(world, name), &postcard::to_allocvec(&staged)?)
+    }
+
     pub(crate) fn read_pinned_stale_replay(
         &self,
         world: WorldId,
@@ -944,7 +962,12 @@ impl Storage {
                 return Err(StorageError::WorldMetadataMismatch);
             }
             if previous.proof == proof {
-                return Ok(());
+                // The validated legacy envelope may not yet have a wrapped
+                // record. Migrate it without replacing the legacy evidence.
+                return durable_write_exact_or_absent(
+                    &self.control_path(world, FIRST_CONTACT_REPLAY),
+                    &postcard::to_allocvec(&previous)?,
+                );
             }
             let previous_target = previous.proof.membership.last().ok_or(StorageError::WorldMetadataMismatch)?;
             // Freeze checkpoint-only growth. A strictly later certified
@@ -1338,6 +1361,384 @@ mod tests {
             reason: "test".into(),
             signature: vec![peer; 64],
         }
+    }
+
+    // Storage-level replay fixture with signed records and exact manifest
+    // bytes. The application-level verifier remains independently required;
+    // these tests exercise synchronization and CAS, not admission policy.
+    fn replay_retry_fixture(
+    ) -> (tempfile::TempDir, Storage, StaleReplayAnchorV1, HistoricalReplayProofV1, swarm_protocol::SnapshotManifestV1)
+    {
+        use crate::{SnapshotContext, WorldMetadataV1};
+        use swarm_core::{protocol_v2::sign_world_config, PeerIdentity};
+        use swarm_protocol::{
+            AuthorityPolicyV1, MembershipPolicyV1, RecoveryBallotV1, RecoveryCertificateV1, RecoveryVoteV1,
+            RuntimeCompatibilityManifestV1, WorldGenesisV1, WorldMemberV1, WorldPresentationV1, WorldVisibilityV1,
+            STORAGE_SCHEMA_VERSION,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let store = Storage::open(temp.path().join("data")).unwrap();
+        let alice = PeerIdentity::from_secret_bytes([41; 32]);
+        let bob = PeerIdentity::from_secret_bytes([42; 32]);
+        let compatibility = RuntimeCompatibilityManifestV1 {
+            minecraft_version: "26.1.2".into(),
+            loader_id: "fabric".into(),
+            loader_version: "0.19.3".into(),
+            swarmcraft_protocol_version: PROTOCOL_VERSION,
+            fabric_adapter_version: "test".into(),
+            required_server_mods: Vec::new(),
+            required_client_mods: Vec::new(),
+            datapacks: Vec::new(),
+        };
+        let mut members: Vec<_> = [&alice, &bob]
+            .into_iter()
+            .map(|peer| WorldMemberV1 {
+                peer_id: peer.peer_id(),
+                public_key: peer.public_key(),
+                authority_eligible: true,
+                banned: false,
+            })
+            .collect();
+        members.sort_by_key(|member| member.peer_id);
+        let genesis = WorldGenesisV1 {
+            protocol_version: PROTOCOL_VERSION,
+            minecraft_version: compatibility.minecraft_version.clone(),
+            fabric_loader_version: compatibility.loader_version.clone(),
+            compatibility_fingerprint: compatibility.fingerprint().unwrap(),
+            creation_nonce: [31; 32],
+            creator_public_key: alice.public_key(),
+            initial_membership: members.iter().map(|member| member.peer_id).collect(),
+        };
+        let world = genesis.world_id().unwrap();
+        store
+            .create_world(&WorldMetadataV1 {
+                storage_schema_version: STORAGE_SCHEMA_VERSION,
+                display_name: "replay-retry".into(),
+                world_id: world,
+                genesis: genesis.clone(),
+            })
+            .unwrap();
+        let source = temp.path().join("save");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("level.dat"), b"canonical checkpoint").unwrap();
+        let mut first_manifest = store
+            .snapshot_directory(
+                &source,
+                SnapshotContext {
+                    world,
+                    snapshot_number: 1,
+                    epoch: 1,
+                    sequence: 1,
+                    previous_snapshot_hash: None,
+                    authority_peer_id: alice.peer_id(),
+                    authority_public_key: alice.public_key(),
+                },
+            )
+            .unwrap();
+        alice.sign_snapshot(&mut first_manifest).unwrap();
+        store.commit_snapshot(&first_manifest).unwrap();
+        let mut first = EpochRecordV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            epoch_number: 1,
+            fencing_token: 1,
+            previous_epoch_hash: None,
+            base_state_hash: first_manifest.state_root,
+            authority_peer_id: alice.peer_id(),
+            authority_public_key: alice.public_key(),
+            mode: EpochMode::Quorum,
+            reason: "genesis".into(),
+            signature: Vec::new(),
+        };
+        first.signature = alice.sign(&first.signing_bytes().unwrap());
+        store.save_epoch_record(&first).unwrap();
+        let mut membership = MembershipRecordV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            epoch: 1,
+            sequence: 0,
+            previous_membership_hash: None,
+            members: members.clone(),
+            authority_peer_id: alice.peer_id(),
+            authority_public_key: alice.public_key(),
+            signature: Vec::new(),
+        };
+        alice.sign_membership(&mut membership).unwrap();
+        store.save_membership_record(&membership).unwrap();
+        let mut config = WorldConfigV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            sequence: 1,
+            previous_config_hash: None,
+            compatibility,
+            visibility: WorldVisibilityV1::Private,
+            authority_policy: AuthorityPolicyV1 { allow_solo_advancement: false, preferred_replication_factor: 3 },
+            membership_policy: MembershipPolicyV1::InviteOnly,
+            presentation: WorldPresentationV1 {
+                name: "replay-retry".into(),
+                description: String::new(),
+                tags: Vec::new(),
+                icon_hash: None,
+                approximate_region: None,
+            },
+            authority_peer_id: alice.peer_id(),
+            authority_public_key: alice.public_key(),
+            signature: Vec::new(),
+        };
+        sign_world_config(&alice, &mut config).unwrap();
+        store.save_world_config(&config).unwrap();
+        store
+            .save_world_descriptor(&WorldDescriptorV1 {
+                protocol_version: PROTOCOL_VERSION,
+                world_id: world,
+                compatibility_fingerprint: genesis.compatibility_fingerprint,
+                members,
+                preferred_replication_factor: 3,
+            })
+            .unwrap();
+        let anchor = store.stale_replay_anchor(world).unwrap();
+        let mut ballot = RecoveryBallotV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            base_epoch: 1,
+            base_fencing_token: 1,
+            target_epoch: 2,
+            target_fencing_token: 2,
+            round: 1,
+            candidate_peer_id: bob.peer_id(),
+            candidate_public_key: bob.public_key(),
+            base_snapshot_hash: anchor.head.manifest_hash,
+            base_state_hash: first_manifest.state_root,
+            membership_hash: membership.record_hash().unwrap(),
+            signature: Vec::new(),
+        };
+        swarm_core::sign_recovery_ballot(&bob, &mut ballot).unwrap();
+        let votes = [&alice, &bob]
+            .into_iter()
+            .map(|peer| {
+                let mut vote = RecoveryVoteV1 {
+                    protocol_version: PROTOCOL_VERSION,
+                    world_id: world,
+                    ballot_hash: ballot.ballot_hash().unwrap(),
+                    base_epoch: 1,
+                    target_epoch: 2,
+                    round: 1,
+                    candidate_peer_id: bob.peer_id(),
+                    voter_peer_id: peer.peer_id(),
+                    voter_public_key: peer.public_key(),
+                    signature: Vec::new(),
+                };
+                swarm_core::sign_recovery_vote(peer, &mut vote).unwrap();
+                vote
+            })
+            .collect();
+        let mut next = EpochRecordV1 {
+            epoch_number: 2,
+            fencing_token: 2,
+            previous_epoch_hash: Some(first.record_hash().unwrap()),
+            authority_peer_id: bob.peer_id(),
+            authority_public_key: bob.public_key(),
+            mode: EpochMode::Recovery,
+            reason: "recovery".into(),
+            signature: Vec::new(),
+            ..first.clone()
+        };
+        next.signature = bob.sign(&next.signing_bytes().unwrap());
+        let mut next_membership = MembershipRecordV1 {
+            epoch: 2,
+            sequence: 1,
+            previous_membership_hash: Some(membership.record_hash().unwrap()),
+            authority_peer_id: bob.peer_id(),
+            authority_public_key: bob.public_key(),
+            signature: Vec::new(),
+            ..membership.clone()
+        };
+        bob.sign_membership(&mut next_membership).unwrap();
+        let mut next_config = WorldConfigV1 {
+            sequence: 2,
+            previous_config_hash: Some(config.config_hash().unwrap()),
+            authority_peer_id: bob.peer_id(),
+            authority_public_key: bob.public_key(),
+            signature: Vec::new(),
+            ..config.clone()
+        };
+        sign_world_config(&bob, &mut next_config).unwrap();
+        // Reuse the already present blobs with a new exact signed manifest.
+        let mut second_manifest = first_manifest.clone();
+        second_manifest.snapshot_number = 2;
+        second_manifest.sequence = 2;
+        second_manifest.epoch = 2;
+        second_manifest.previous_snapshot_hash = Some(anchor.head.manifest_hash);
+        second_manifest.authority_peer_id = bob.peer_id();
+        second_manifest.authority_public_key = bob.public_key();
+        second_manifest.signature = Vec::new();
+        bob.sign_snapshot(&mut second_manifest).unwrap();
+        let mut proof = HistoricalReplayProofV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            genesis,
+            epochs: vec![first, next],
+            membership: vec![membership, next_membership],
+            membership_certificates: Vec::new(),
+            configs: vec![config, next_config],
+            checkpoints: vec![
+                HistoricalCheckpointV1::from_manifest(&first_manifest).unwrap(),
+                HistoricalCheckpointV1::from_manifest(&second_manifest).unwrap(),
+            ],
+            transitions: vec![HistoricalTransitionV1::Recovery(Box::new(RecoveryCertificateV1 { ballot, votes }))],
+            signature: Vec::new(),
+        };
+        proof.signature = bob.sign(&proof.signing_bytes().unwrap());
+        (temp, store, anchor, proof, second_manifest)
+    }
+
+    fn assert_replay_retry_sync(path: &std::path::Path, mut stage: impl FnMut() -> Result<(), StorageError>) {
+        use crate::transaction::fail_next_directory_sync_for_test;
+        let directory = path.parent().unwrap();
+        fail_next_directory_sync_for_test(directory);
+        assert!(stage().unwrap_err().to_string().contains("injected directory sync failure"));
+        let bytes = fs::read(path).unwrap();
+        fail_next_directory_sync_for_test(directory);
+        assert!(stage().unwrap_err().to_string().contains("injected directory sync failure"));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        stage().unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn stale_replay_pin_retry_requires_durable_exact_bytes() {
+        let (_temp, store, anchor, proof, _) = replay_retry_fixture();
+        let world = proof.world_id;
+        let path = store.control_path(world, STALE_REPLAY_PROOF);
+        assert_replay_retry_sync(&path, || store.stage_stale_replay_proof(&anchor, &proof));
+        let bytes = fs::read(path).unwrap();
+        let mut conflict = proof.clone();
+        conflict.epochs[1].reason = "different successor".into();
+        assert!(store.stage_stale_replay_proof(&anchor, &conflict).is_err());
+        assert_eq!(fs::read(store.control_path(world, STALE_REPLAY_PROOF)).unwrap(), bytes);
+        assert_eq!(store.load_epoch_record(world).unwrap(), anchor.epoch);
+    }
+
+    #[test]
+    fn crash_retirement_pin_retry_requires_durable_exact_bytes() {
+        let (_temp, store, anchor, proof, _) = replay_retry_fixture();
+        let world = proof.world_id;
+        let path = store.control_path(world, CRASH_RETIREMENT_REPLAY);
+        assert_replay_retry_sync(&path, || store.stage_verified_crash_retirement_replay(&anchor, &proof));
+        let bytes = fs::read(&path).unwrap();
+        let mut conflict = proof.clone();
+        conflict.epochs[1].reason = "different successor".into();
+        assert!(store.stage_verified_crash_retirement_replay(&anchor, &conflict).is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(store.crash_retirement_pending(world).unwrap());
+        assert!(store.load_epoch_record(world).is_err());
+    }
+
+    #[test]
+    fn first_contact_pin_retry_requires_durable_exact_bytes() {
+        let (temp, store, anchor, proof, _) = replay_retry_fixture();
+        let world = proof.world_id;
+        let joining = Storage::open(temp.path().join("joining")).unwrap();
+        joining.create_world(&store.load_world(world).unwrap()).unwrap();
+        // Fixture for the already committed admission boundary, before the
+        // first epoch. Full signed invitation acceptance is tested in CLI.
+        durable_atomic_write(
+            &joining.control_path(world, "membership.postcard"),
+            &postcard::to_allocvec(&anchor.membership).unwrap(),
+        )
+        .unwrap();
+        joining.save_world_descriptor(&anchor.descriptor).unwrap();
+        let hash = anchor.membership.record_hash().unwrap();
+        let encoded = postcard::to_allocvec(&proof).unwrap();
+        let path = joining.control_path(world, FIRST_CONTACT_REPLAY);
+        assert_replay_retry_sync(&path, || joining.stage_historical_replay_proof(world, hash, &encoded));
+        let bytes = fs::read(&path).unwrap();
+        let mut conflict = proof.clone();
+        conflict.epochs[1].reason = "different successor".into();
+        assert!(joining
+            .stage_historical_replay_proof(world, hash, &postcard::to_allocvec(&conflict).unwrap())
+            .is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(joining.load_epoch_record(world).is_err());
+    }
+
+    #[test]
+    fn exact_legacy_first_contact_pin_migrates_without_replacing_legacy_evidence() {
+        let (temp, store, anchor, proof, _) = replay_retry_fixture();
+        let world = proof.world_id;
+        let joining = Storage::open(temp.path().join("legacy-joining")).unwrap();
+        joining.create_world(&store.load_world(world).unwrap()).unwrap();
+        durable_atomic_write(
+            &joining.control_path(world, "membership.postcard"),
+            &postcard::to_allocvec(&anchor.membership).unwrap(),
+        )
+        .unwrap();
+        joining.save_world_descriptor(&anchor.descriptor).unwrap();
+        let hash = anchor.membership.record_hash().unwrap();
+        let encoded = postcard::to_allocvec(&proof).unwrap();
+        let legacy = joining.control_path(world, &format!("pending-replay-{hash}.postcard"));
+        durable_atomic_write(&legacy, &encoded).unwrap();
+        let path = joining.control_path(world, FIRST_CONTACT_REPLAY);
+        assert!(!path.exists());
+        assert_replay_retry_sync(&path, || joining.stage_historical_replay_proof(world, hash, &encoded));
+        assert_eq!(fs::read(legacy).unwrap(), encoded);
+        assert_eq!(joining.load_first_contact_replay(world).unwrap().unwrap().proof, proof);
+        assert!(joining.load_epoch_record(world).is_err());
+    }
+
+    #[test]
+    fn stale_publication_retry_confirms_pin_and_intent_before_canonical_writes() {
+        use crate::transaction::{fail_directory_sync_after_for_test, fail_next_directory_sync_for_test};
+        let (_temp, store, anchor, proof, second_manifest) = replay_retry_fixture();
+        let world = proof.world_id;
+        store.stage_stale_replay_proof(&anchor, &proof).unwrap();
+        let membership = proof.membership.last().unwrap();
+        store
+            .open_stale_replay_download(
+                membership.authority_peer_id,
+                membership.record_hash().unwrap(),
+                &second_manifest,
+            )
+            .unwrap()
+            .finalize()
+            .unwrap();
+        let candidate = store.stale_publication_candidate(world).unwrap().unwrap();
+        let metadata = store.world_dir(world).join("metadata");
+        let epoch_path = metadata.join("epoch.postcard");
+        let epoch_bytes = fs::read(&epoch_path).unwrap();
+        let intent_path = metadata.join("stale-replay-publish.intent.postcard");
+        fail_next_directory_sync_for_test(&metadata);
+        assert!(store
+            .begin_verified_stale_publication(&candidate)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        assert!(!intent_path.exists());
+        // Skip the successful pin sync; fail the first intent directory sync
+        // after its rename. The complete intent is now visible, not confirmed.
+        fail_directory_sync_after_for_test(&metadata, 1);
+        assert!(store
+            .begin_verified_stale_publication(&candidate)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        let intent_bytes = fs::read(&intent_path).unwrap();
+        assert_eq!(fs::read(&epoch_path).unwrap(), epoch_bytes);
+        assert!(store.stale_publication_pending(world).unwrap());
+        fail_directory_sync_after_for_test(&metadata, 1);
+        assert!(store
+            .finish_verified_stale_publication(&candidate)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        assert_eq!(fs::read(&epoch_path).unwrap(), epoch_bytes);
+        assert_eq!(fs::read(&intent_path).unwrap(), intent_bytes);
+        assert_eq!(store.raw_snapshot_manifests(world).unwrap().len(), 1);
+        store.begin_verified_stale_publication(&candidate).unwrap();
+        store.finish_verified_stale_publication(&candidate).unwrap();
+        assert!(!store.stale_publication_pending(world).unwrap());
+        assert_eq!(store.load_epoch_record(world).unwrap(), *proof.epochs.last().unwrap());
+        assert_eq!(store.latest_snapshot(world).unwrap().unwrap(), second_manifest);
     }
 
     #[test]

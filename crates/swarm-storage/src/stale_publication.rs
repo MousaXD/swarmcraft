@@ -5,8 +5,8 @@ use crate::{
     control::{crash_retirement_history_matches, transfer_history_name, StaleReplayAnchorV1},
     stale_replay::{staged_manifest_path, validate_staged_manifest},
     transaction::{
-        canonical_file_exists, create_unique_temp, durable_atomic_write, durable_remove, durable_rename_new, io_error,
-        read_canonical_file,
+        canonical_file_exists, create_unique_temp, durable_atomic_write, durable_remove, durable_rename_new,
+        durable_write_exact_or_absent, io_error, read_canonical_file,
     },
     CanonicalSnapshotHeadV1, CanonicalSnapshotRefV1, DurableMembershipPromiseV1, DurableRecoveryPromiseV1, Storage,
     StorageError,
@@ -344,9 +344,13 @@ impl Storage {
                 }
             }
             self.require_payload_space(world, additional)?;
-            durable_atomic_write(&self.stale_publication_path(world), &postcard::to_allocvec(&intent)?)?;
         }
-        Ok(())
+        // A pinned envelope or publication intent visible after a failed
+        // synchronization is not yet a durable publication prerequisite.
+        // The candidate CAS above prevents a different or missing pin from
+        // being installed by a retry.
+        self.confirm_pinned_stale_replay_locked(&candidate.anchor, &candidate.proof)?;
+        durable_write_exact_or_absent(&self.stale_publication_path(world), &postcard::to_allocvec(&intent)?)
     }
 
     /// Resume only the verified intent. All writes are exact or idempotent,
@@ -362,6 +366,13 @@ impl Storage {
             return Err(StorageError::WorldMetadataMismatch);
         }
         let StalePublicationCandidate { anchor, proof, manifests, sleep, reservation, recovery_promise } = candidate;
+        // finish can also be invoked directly on a recovered candidate.
+        // Re-confirm both exact existing prerequisites before canonical writes.
+        self.confirm_pinned_stale_replay_locked(anchor, proof)?;
+        durable_write_exact_or_absent(
+            &self.stale_publication_path(world),
+            &postcard::to_allocvec(&make_intent(anchor, proof)?)?,
+        )?;
         let root = self.stale_replay_data_dir(anchor)?;
         let isolated = Storage::open(root)?;
         let start = usize::try_from(anchor.head.snapshot_number).map_err(|_| StorageError::WorldMetadataMismatch)?;
@@ -692,13 +703,7 @@ fn exact_or_target(path: &Path, old: &[u8], target: &[u8], interrupted: bool) ->
 }
 
 fn write_once_exact(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
-    if canonical_file_exists(path)? {
-        if read_canonical_file(path)? != bytes {
-            return Err(StorageError::WorldMetadataMismatch);
-        }
-        return Ok(());
-    }
-    durable_atomic_write(path, bytes)
+    durable_write_exact_or_absent(path, bytes)
 }
 
 fn blob_path(storage: &Storage, world: WorldId, blob: &BlobDescriptor) -> PathBuf {

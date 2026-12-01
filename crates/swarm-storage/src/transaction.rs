@@ -305,14 +305,20 @@ fn move_file_write_through(source: &Path, destination: &Path, replace_existing: 
 // production configuration, an environment variable or a process-wide hook.
 #[cfg(test)]
 thread_local! {
-    static FAIL_NEXT_DIRECTORY_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static FAIL_NEXT_DIRECTORY_SYNC: std::cell::RefCell<Option<(PathBuf, usize)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub(crate) fn fail_next_directory_sync_for_test(directory: &Path) {
+    fail_directory_sync_after_for_test(directory, 0);
+}
+
+#[cfg(test)]
+pub(crate) fn fail_directory_sync_after_for_test(directory: &Path, successful_matches: usize) {
     FAIL_NEXT_DIRECTORY_SYNC.with(|target| {
         assert!(target.borrow().is_none(), "unconsumed directory sync test failure");
-        *target.borrow_mut() = Some(directory.to_path_buf());
+        *target.borrow_mut() = Some((directory.to_path_buf(), successful_matches));
     });
 }
 
@@ -320,12 +326,18 @@ pub(crate) fn sync_parent(parent: &Path) -> Result<(), StorageError> {
     #[cfg(test)]
     if FAIL_NEXT_DIRECTORY_SYNC.with(|target| {
         let mut target = target.borrow_mut();
-        if target.as_deref() == Some(parent) {
-            *target = None;
-            true
-        } else {
-            false
+        let Some((directory, remaining)) = target.as_mut() else {
+            return false;
+        };
+        if directory.as_path() != parent {
+            return false;
         }
+        if *remaining > 0 {
+            *remaining -= 1;
+            return false;
+        }
+        *target = None;
+        true
     }) {
         return Err(io_error(parent, std::io::Error::other("injected directory sync failure")));
     }
