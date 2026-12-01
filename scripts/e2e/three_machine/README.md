@@ -512,3 +512,15 @@ barrier if possible; never silently delete user saves.
 reviewed real-client artifacts were supplied, and the #84/#87 integrated
 candidate remains to be certified. Thus no field PASS, no certified package SHA,
 and no full E2E CI URL can truthfully be reported.
+
+## Physical-machine fault supplement
+
+The core process-crash and real-player/consent gate above is unchanged.
+After it passes and is independently reviewed, use
+[the physical-fault field runbook](PHYSICAL_FAULT_FIELD_RUNBOOK.md) for
+separately observed sleep, hibernation, power-loss and device/network-loss
+exercises. The additive read-only probe and verifier distinguish kernel
+boot identity and suspend-aware clock observations from application process
+suspension, bind exact original JVM identity and successor generation,
+and require independent physical-event and real-game media review.
+No actual physical run is certified by the local harness tests.

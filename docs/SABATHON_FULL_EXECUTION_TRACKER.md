@@ -882,3 +882,21 @@ The next candidate corrects deterministic artifact selection and effective
 Rust pinning, and implements all nine requested same-account runtime
 scenarios with independently checked receipts. Implementation is not
 qualification; keep tracker at 55/68 and retain all field/release blockers.
+
+### 1 December: phase 2 field qualification preparation
+
+[Exact hosted baseline f09e01d final evidence](https://github.com/MousaXD/swarmcraft/pull/143#issuecomment-7314232662):
+all 15 jobs, 984 enabled Rust tests, 11 strict recovery cases and nine
+actual managed-JVM scenario labels passed, aggregate PASS. No field/native
+promotion. A separate local field-tooling branch adds the four-case
+physical-fault supplement to the existing core field run, with exact old
+JVM/boot/clock receipts and independent media review. See the
+[phase 2 audit](P0_FIELD_PHASE2.md) and
+[physical-fault runbook](../scripts/e2e/three_machine/PHYSICAL_FAULT_FIELD_RUNBOOK.md).
+All 68 ledger states remain unchanged (55 scoped locally verified, 10
+in progress, 2 externally blocked, 1 not started). No actual installed
+candidate, independent devices, real player sessions or reviewer supplied
+for phase 2, so #13 and #37 remain blocked. No default production policy
+or qualified integration SHA changed. Continue core installed field
+journey first, then supplemental physical tests; keep native and release
+approvals separate.

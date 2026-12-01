@@ -636,3 +636,24 @@ Four scoped local code commits, not pushed:
   ownership, malformed and oversized inputs. Consent/revision gates intact.
   Local 8/8 support tests and exact failed integration regression passed;
   strict targeted Clippy passed. Requalify new exact head.
+
+## 1 December: field phase 2 preparation (separate local tooling branch)
+
+The exact hosted application baseline f09e01dc4cbf869d2a2276094140264b07a5358f
+passed 15/15 jobs, 984 enabled Rust regressions, 11/11 strict recovery and
+9/9 real JVM scenario labels. [Final independent aggregate/PR addendum](https://github.com/MousaXD/swarmcraft/pull/143#issuecomment-7314232662).
+No new production or hosted qualification commit.
+
+Separate local qualification/p0-field-20261201 branch implements read-only
+physical suspend, hibernate, power-loss and network-loss supplemental
+observations, exact original JVM PID/start and boot proof, signed successor
+and checkpoint convergence, core reviewed evidence binding and independent
+physical/gameplay media review. See [phase 2 audit and blockers](P0_FIELD_PHASE2.md)
+and [operator runbook](../scripts/e2e/three_machine/PHYSICAL_FAULT_FIELD_RUNBOOK.md).
+162 field verifier tests (44 new), 39 native acceptance, 61 release-policy,
+19 hosted harness and 15 artifact tests, Python compilation, formatting,
+offline locked metadata, policy and version passed. No physical device,
+real player or release certification, no automatic fault injection.
+The existing hosted baseline was not changed. Exact installer, approved
+independent physical hosts/networks/accounts and reviewer are required.
+All 68 entries reviewed; 55/68 scoped local verification unchanged.

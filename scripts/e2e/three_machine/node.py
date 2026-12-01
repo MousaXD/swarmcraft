@@ -646,6 +646,116 @@ def capture(a):
     return report
 
 
+# Linux suspend advances CLOCK_BOOTTIME but not CLOCK_MONOTONIC. A
+# SIGSTOP'ed process does not create this difference. Neither these clocks
+# nor a changed boot ID prove a physical power cut; independent review does.
+def physical_clock(salt):
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot):
+        fail("physical_boot_identity_unavailable")
+    first = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    boottime = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    last = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    if not 0 < first <= last <= first + 100_000_000 or boottime < first:
+        fail("physical_clock_observation_unavailable")
+    return {"boot_fingerprint": fp(salt, "boot:" + boot),
+            "monotonic_ns": (first + last) // 2, "boottime_ns": boottime,
+            "uncertainty_ns": last - first}
+
+
+def physical_process_stat(pid):
+    # /proc/PID/stat field 22 is starttime, after the final ')' of comm.
+    # Do not parse the process name as a whitespace-delimited token.
+    tail = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rsplit(") ", 1)[1].split()
+    start = int(tail[19])
+    if start <= 0 or tail[0] not in ("R", "S", "D", "Z", "T", "t", "X", "x", "K", "W", "P", "I"):
+        fail("physical_process_stat_invalid")
+    return tail[0], start
+
+
+def physical_process_identity(pid):
+    state, start = physical_process_stat(pid)
+    if state in ("Z", "X", "x"):
+        fail("physical_jvm_identity_not_live")
+    return {"pid": pid, "start_ticks": start}
+
+
+def observe_old_physical_jvm(pid, start, old_boot, current_boot):
+    # The expected identity is supplied from the earlier read-only capture.
+    # Never signal a process; a reused numeric PID is not our former JVM.
+    if (type(pid) is not int or pid <= 1 or type(start) is not int or start <= 0 or
+            not isinstance(old_boot, str) or not re.fullmatch(r"[0-9a-f]{64}", old_boot)):
+        fail("physical_old_jvm_reference_invalid")
+    receipt = {"pid": pid, "start_ticks": start, "boot_fingerprint": old_boot}
+    if current_boot != old_boot:
+        return {**receipt, "state": "boot_changed", "observed_start_ticks": None, "proc_state": None}
+    try:
+        state, actual_start = physical_process_stat(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return {**receipt, "state": "pid_absent", "observed_start_ticks": None, "proc_state": None}
+    observed = {**receipt, "observed_start_ticks": actual_start, "proc_state": state}
+    if actual_start != start:
+        return {**observed, "state": "pid_reused"}
+    if state in ("Z", "X", "x"):
+        return {**observed, "state": "exited"}
+    return {**observed, "state": "still_live"}
+
+
+def physical_runtime_inventory(root, world, binary, cli):
+    pids = world_server_inventory(root, world)
+    if pids is None or len(pids) > 1:
+        fail("physical_world_server_inventory_unavailable")
+    result = []
+    for pid in pids:
+        first = physical_process_identity(pid)
+        if not isolated_process(pid, "server", root, world, binary, cli):
+            fail("physical_jvm_not_owned_by_test_world")
+        if physical_process_identity(pid) != first:
+            fail("physical_jvm_identity_changed")
+        result.append(first)
+    return result
+
+
+def physical_capture(a):
+    # Read-only operation, no signals, suspend, reboot, firewall, consent or
+    # world mutations. Never target a normal personal data profile.
+    world = canonical_world_id(a.world)
+    if world is None or a.world.lower() != world:
+        fail("world_id_invalid")
+    path = Path(a.data_dir)
+    root = path.resolve(strict=True)
+    meta = root.stat()
+    if (path.is_symlink() or root.name != "swarmcraft-e2e" or os.geteuid() == 0 or
+            not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.geteuid() or
+            meta.st_mode & 0o022):
+        fail("physical_capture_requires_private_disposable_profile")
+    binary, cli = Path(a.binary).resolve(strict=True), Path(a.cli).resolve(strict=True)
+    first = physical_clock(a.salt)
+    old = physical_runtime_inventory(root, world, binary, cli)
+    report = capture(a)
+    current = physical_runtime_inventory(root, world, binary, cli)
+    last = physical_clock(a.salt)
+    if (old != current or len(current) != report["world_server_process_count"] or
+            bool(current) != report["minecraft_server_process_observed"] or
+            (current and current[0]["pid"] != a.server_pid)):
+        fail("physical_jvm_identity_changed_during_capture")
+    # Reject a suspend or reboot *inside* a stage; the fault belongs between
+    # stages. Allow the measured clock sampling uncertainty plus 100 ms.
+    if (first["boot_fingerprint"] != last["boot_fingerprint"] or
+            last["monotonic_ns"] < first["monotonic_ns"] or
+            abs((last["boottime_ns"] - first["boottime_ns"]) -
+                (last["monotonic_ns"] - first["monotonic_ns"])) >
+            first["uncertainty_ns"] + last["uncertainty_ns"] + 100_000_000):
+        fail("physical_clock_changed_during_capture")
+    report["physical"] = {"clock": last, "world_jvms": current}
+    old_args = (getattr(a, "old_pid", None), getattr(a, "old_start_ticks", None),
+                getattr(a, "old_boot_fingerprint", None))
+    if any(value is not None for value in old_args):
+        report["physical"]["old_jvm_observation"] = observe_old_physical_jvm(
+            *old_args, last["boot_fingerprint"])
+    return report
+
+
 def process_command(pid):
     return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").lower()
 
@@ -792,19 +902,20 @@ def crash(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("operation", choices=["preflight", "capture", "crash"])
-    for name in ("salt", "package", "binary", "cli", "data-dir", "world", "confirm"):
+    p.add_argument("operation", choices=["preflight", "capture", "crash", "physical-capture"])
+    for name in ("salt", "package", "binary", "cli", "data-dir", "world", "confirm", "old-boot-fingerprint"):
         p.add_argument("--" + name)
-    for name in ("pid", "desktop-pid", "daemon-pid", "client-pid", "server-pid"):
+    for name in ("pid", "desktop-pid", "daemon-pid", "client-pid", "server-pid", "old-pid", "old-start-ticks"):
         p.add_argument("--" + name, type=int)
     a = p.parse_args()
     if not a.salt or not re.fullmatch("[a-fA-F0-9]{64}", a.salt):
         fail("fingerprint_salt_invalid")
     try:
         data = {"ok": True, "operation": a.operation}
-        data.update({"preflight": preflight, "capture": capture, "crash": crash}[a.operation](a))
+        data.update({"preflight": preflight, "capture": capture, "crash": crash,
+                     "physical-capture": physical_capture}[a.operation](a))
         print(json.dumps(data, sort_keys=True))
-    except (OSError, subprocess.TimeoutExpired, tarfile.TarError, ValueError, TypeError):
+    except (OSError, subprocess.TimeoutExpired, tarfile.TarError, ValueError, TypeError, IndexError, AttributeError):
         fail("remote_probe_failed")
 
 

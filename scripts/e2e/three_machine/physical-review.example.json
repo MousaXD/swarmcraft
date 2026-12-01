@@ -1,0 +1,48 @@
+{
+  "case": "REPLACE_WITH_CASE",
+  "commit": "REPLACE_WITH_CANDIDATE_COMMIT",
+  "package_sha256": "REPLACE_WITH_PACKAGE_SHA256",
+  "base": {},
+  "observations_sha256": "REPLACE_WITH_OBSERVATIONS_SHA256",
+  "reviewer": "",
+  "evidence_url": "",
+  "independent_physical_devices_and_networks_verified": false,
+  "physical_fault_kind_and_duration_observed": false,
+  "old_host_remained_unavailable_until_successor_observed": false,
+  "actual_authenticated_gameplay_and_marker_restored": false,
+  "old_host_stale_hosting_attempt_denied": false,
+  "no_valid_conflicting_authoritative_operations_observed": false,
+  "redacted_media_and_package_provenance_verified": false,
+  "artifacts": [
+    {
+      "kind": "before",
+      "role": "alice",
+      "file": "evidence/alice/before.mp4",
+      "sha256": "REPLACE_WITH_REVIEWED_MEDIA_SHA256"
+    },
+    {
+      "kind": "physical_fault",
+      "role": "alice",
+      "file": "evidence/alice/physical_fault.mp4",
+      "sha256": "REPLACE_WITH_REVIEWED_MEDIA_SHA256"
+    },
+    {
+      "kind": "returned_fenced",
+      "role": "alice",
+      "file": "evidence/alice/returned_fenced.mp4",
+      "sha256": "REPLACE_WITH_REVIEWED_MEDIA_SHA256"
+    },
+    {
+      "kind": "survivor_gameplay",
+      "role": "bob",
+      "file": "evidence/bob/survivor_gameplay.mp4",
+      "sha256": "REPLACE_WITH_REVIEWED_MEDIA_SHA256"
+    },
+    {
+      "kind": "survivor_gameplay",
+      "role": "carol",
+      "file": "evidence/carol/survivor_gameplay.mp4",
+      "sha256": "REPLACE_WITH_REVIEWED_MEDIA_SHA256"
+    }
+  ]
+}

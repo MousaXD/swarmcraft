@@ -74,13 +74,13 @@ def media_magic_valid(file):
     return False
 
 
-def verify_review_artifacts(review, output):
+def verify_review_artifacts(review, output, required=REQUIRED):
     root = Path(output).resolve(strict=True)
     evidence_root = root / "evidence"
     require(evidence_root.is_dir() and not evidence_root.is_symlink(),
             "redacted_evidence_directory_missing")
     records = review.get("artifacts")
-    require(isinstance(records, list) and len(records) == len(REQUIRED),
+    require(isinstance(records, list) and len(records) == len(required),
             "required_real_player_artifact_count_missing")
     seen = set()
     fingerprints = set()
@@ -90,7 +90,7 @@ def verify_review_artifacts(review, output):
         require(isinstance(record, dict), "invalid_evidence_record")
         kind, role = record.get("kind"), record.get("role")
         pair = (kind, role)
-        require(pair in REQUIRED and pair not in seen,
+        require(pair in required and pair not in seen,
                 "missing_duplicate_or_wrong_role_artifact")
         seen.add(pair)
         name = record.get("file")
@@ -118,7 +118,7 @@ def verify_review_artifacts(review, output):
         # Only hash data and role labels are emitted; no private file paths.
         manifest.append({"kind": kind, "role": role, "sha256": observed, "size": size})
 
-    require(seen == REQUIRED, "real_player_artifacts_incomplete")
+    require(seen == required, "real_player_artifacts_incomplete")
     raw = json.dumps(sorted(manifest, key=lambda x: (x["kind"], x["role"])),
                      sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(raw).hexdigest()
