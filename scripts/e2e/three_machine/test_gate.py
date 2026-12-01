@@ -15,6 +15,15 @@ COMMIT = "b" * 40
 BOB = "bob-fp"
 ALICE = "alice-fp"
 CAROL = "carol-fp"
+EXECUTABLE_HASHES = {name: SHA for name in gate.EXECUTABLES}
+
+
+def installation(role):
+    return {"machine_fingerprint": "host-" + role, "egress_fingerprint": "wan-" + role,
+            "package_sha256": SHA, "package_version": "0.5.1",
+            "app_installed": True, "cli_installed": True, "all_required_sidecars_installed": True,
+            "os": "linux", "package_payload_verified": True,
+            "installed_executable_sha256": dict(EXECUTABLE_HASHES)}
 
 
 def config():
@@ -54,6 +63,7 @@ def node(role, stage):
     } if route_present else {"verified": False})
     return {
         "machine_fingerprint": "host-" + role,
+        "installed_executable_sha256": dict(EXECUTABLE_HASHES),
         "world_fingerprint": "world-fp",
         "identity_fingerprint": {"alice": ALICE, "bob": BOB, "carol": CAROL}[role],
         "authority_fingerprint": authority,
@@ -106,8 +116,7 @@ def fixtures(directory):
         "commit": COMMIT, "package_sha256": SHA,
         "observed_utc": "2026-11-08T00:00:00+00:00",
         "nodes": {
-            role: {"machine_fingerprint": "host-" + role,
-                   "egress_fingerprint": "wan-" + role} for role in gate.ROLES
+            role: installation(role) for role in gate.ROLES
         },
     })
     for index, (stage, roles) in enumerate(gate.STAGES.items(), 1):
@@ -126,6 +135,39 @@ def fixtures(directory):
 
 
 class TestFailClosed(unittest.TestCase):
+    def test_pinned_payload_is_required_at_preflight_and_offline_verification(self):
+        for invalid in (None, {}, {"desktop": SHA}, {**EXECUTABLE_HASHES, "desktop": "invalid"}):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temp:
+                out = Path(temp)
+                c = fixtures(out)
+                record = gate.load_json(out / "preflight.json")
+                record["nodes"]["bob"]["installed_executable_sha256"] = invalid
+                gate.save(out / "preflight.json", record)
+                with self.assertRaisesRegex(gate.Blocked, "installed_payload_not_verified_bob"):
+                    gate.verify(c, out)
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            c = fixtures(out)
+            probes = {role: installation(role) for role in gate.ROLES}
+            probes["carol"]["installed_executable_sha256"]["swarmcraft-runtime"] = "b" * 64
+            with patch.object(gate, "remote", side_effect=lambda c, role, operation: probes[role]):
+                with self.assertRaisesRegex(gate.Blocked, "installed_executable_sha_mismatch_between_nodes"):
+                    gate.preflight(c, out)
+
+    def test_rejects_same_version_executable_substitution_between_field_stages(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            c = fixtures(out)
+            checkpoint = gate.load_json(out / "checkpoint.json")
+            checkpoint["nodes"]["bob"]["installed_executable_sha256"]["swarmcraft-import"] = "b" * 64
+            gate.save(out / "checkpoint.json", checkpoint)
+            with self.assertRaisesRegex(gate.Blocked, "capture_installed_executables_changed_checkpoint_bob"):
+                gate.verify(c, out)
+            with patch.object(gate, "remote", side_effect=lambda c, role, operation, **kwargs:
+                              checkpoint["nodes"][role]):
+                with self.assertRaisesRegex(gate.Blocked, "capture_installed_executables_changed_checkpoint_bob"):
+                    gate.capture(c, out, "checkpoint", "a" * 64, None)
+
     def test_observation_digest_binds_staged_records_and_crash(self):
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)

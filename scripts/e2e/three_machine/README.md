@@ -21,6 +21,8 @@ accepted recovery epoch/fencing, and a guarded authority process crash.
 Every subsequent stage is bound to the **same machine fingerprint recorded
 in preflight** and the **same authenticated peer identity** observed in the
 accepted checkpoint; switching hosts or players between stages fails closed.
+Every capture also rehashes the same installed Desktop and four sidecars
+before and after probing. All five hashes must match the pinned preflight.
 
 Prerequisites: #82/#83 packaged startup acceptance, #84 actual enforced
 hosting consent (Bob opt-in; Carol 0 GB), and #87 genuine Tauri/Svelte desktop.
@@ -66,11 +68,16 @@ negative tests reject those ambiguous/multiline values.
 
 The preflight also requires an empty, successful `dpkg --verify` result for
 the installed package. Missing, modified or unverifiable dpkg-owned files
-block the test. This is an integrity check against the local package-manager
-database, **not** cryptographic proof that every installed byte came from the
-pinned `.deb`. An independent reviewer must still check the exact candidate
-build provenance and package SHA-256; no installation is field-certified by
-passing this preflight alone.
+block the test. In addition, preflight streams the pinned Debian payload
+using `dpkg-deb --fsys-tarfile` and GNU `timeout`, without extracting or
+executing archive members. It compares SHA-256 of the Desktop binary and
+four exact sibling sidecars to the corresponding installed regular
+executables. A clean package database for another build of the same version
+is insufficient. All three preflight manifests must match and each stage
+must retain those hashes; older receipts without this binding require a new
+preflight/run. This is executable-byte evidence, not full package content,
+remote attestation or gameplay proof. An independent reviewer must still
+check build provenance, package SHA-256 and real-player evidence.
 
 The command fails if the local or remote SHA differs from the expected
 candidate package. If one host fails, provision.json records which earlier

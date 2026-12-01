@@ -34,6 +34,8 @@ STAGES = {
     "carol_denied": ROLES,
 }
 SHA = re.compile(r"^[0-9a-fA-F]{64}$")
+EXECUTABLES = frozenset(("desktop", "swarmcraft", "swarmcraft-host",
+                         "swarmcraft-runtime", "swarmcraft-import"))
 COMMIT = re.compile(r"^[0-9a-fA-F]{40}$")
 SSH_TARGET = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.@:-]*$")
 
@@ -115,16 +117,30 @@ def remote(c, role, operation, **kwargs):
     return data
 
 
-def preflight(c, output):
-    probes = {role: remote(c, role, "preflight") for role in ROLES}
+def installation_preflight(c, probes):
+    require(set(probes) == set(ROLES), "preflight_roles_missing")
     require(len({p["machine_fingerprint"] for p in probes.values()}) == 3, "machines_not_independent")
     require(len({p["egress_fingerprint"] for p in probes.values()}) == 3, "external_networks_not_independent")
     require(all(p["package_sha256"].lower() == c["package_sha256"].lower() for p in probes.values()),
             "package_sha_mismatch")
     require(len({p["package_version"] for p in probes.values()}) == 1, "package_version_mismatch")
-    require(all(p["app_installed"] and p["cli_installed"] and p["all_required_sidecars_installed"]
+    require(all(p["app_installed"] is True and p["cli_installed"] is True and
+                p["all_required_sidecars_installed"] is True
                 and p["os"] == "linux" for p in probes.values()),
             "installed_linux_package_required")
+    for role, probe in probes.items():
+        hashes = probe.get("installed_executable_sha256")
+        require(probe.get("package_payload_verified") is True and
+                isinstance(hashes, dict) and set(hashes) == EXECUTABLES and
+                all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                    for value in hashes.values()), "installed_payload_not_verified_" + role)
+    require(all(p["installed_executable_sha256"] == probes["alice"]["installed_executable_sha256"]
+                for p in probes.values()), "installed_executable_sha_mismatch_between_nodes")
+
+
+def preflight(c, output):
+    probes = {role: remote(c, role, "preflight") for role in ROLES}
+    installation_preflight(c, probes)
     save(output / "preflight.json", {
         "commit": c["commit"], "package_sha256": c["package_sha256"],
         "observed_utc": datetime.now(timezone.utc).isoformat(),
@@ -134,6 +150,10 @@ def preflight(c, output):
 
 def capture(c, output, stage, world, pids):
     require(stage in STAGES, "unknown_capture_stage")
+    pre = load_json(output / "preflight.json")
+    require(pre["commit"] == c["commit"] and pre["package_sha256"] == c["package_sha256"],
+            "preflight_wrong_candidate")
+    installation_preflight(c, pre["nodes"])
     pid_data = load_json(pids) if pids else {}
     probes = {}
     for role in STAGES[stage]:
@@ -143,6 +163,9 @@ def capture(c, output, stage, world, pids):
             desktop_pid=local.get("desktop"), client_pid=local.get("client"),
             server_pid=local.get("server"),
         )
+        require(probes[role].get("installed_executable_sha256") ==
+                pre["nodes"][role]["installed_executable_sha256"],
+                "capture_installed_executables_changed_" + stage + "_" + role)
     save(output / (stage + ".json"), {
         "stage": stage, "commit": c["commit"], "package_sha256": c["package_sha256"],
         "observed_utc": datetime.now(timezone.utc).isoformat(),
@@ -195,8 +218,7 @@ def verify(c, output, review_file=None):
     pre = load_json(output / "preflight.json")
     require(pre["commit"] == c["commit"] and pre["package_sha256"] == c["package_sha256"],
             "preflight_wrong_candidate")
-    require(len({x["machine_fingerprint"] for x in pre["nodes"].values()}) == 3, "duplicate_machine")
-    require(len({x["egress_fingerprint"] for x in pre["nodes"].values()}) == 3, "duplicate_egress")
+    installation_preflight(c, pre["nodes"])
     previous_timestamp = timestamp(pre.get("observed_utc"), "preflight")
     stages = {}
     stage_times = {}
@@ -216,6 +238,9 @@ def verify(c, output, review_file=None):
             require(node.get("machine_fingerprint") ==
                     pre["nodes"][role]["machine_fingerprint"],
                     "capture_machine_changed_" + stage + "_" + role)
+            require(node.get("installed_executable_sha256") ==
+                    pre["nodes"][role]["installed_executable_sha256"],
+                    "capture_installed_executables_changed_" + stage + "_" + role)
             # Read-only same-user /proc enumeration must agree with the
             # supplied positive PID, including ABSENCE for player-only peers.
             # Missing PID by itself cannot conceal an active world-bound JVM.
