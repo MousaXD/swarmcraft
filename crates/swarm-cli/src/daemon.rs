@@ -2478,9 +2478,9 @@ fn maintain_authority_leases(
         if !has_quorum(member_count, visible_peers.len()) || candidates.is_empty() {
             continue;
         }
-        if elect_authority(&candidates)? != identity.peer_id() {
+        let Some(selection) = select_recovery_attempt(storage, identity, &epoch, &candidates)? else {
             continue;
-        }
+        };
 
         let recovery_generation =
             generation.checked_next().context("authority generation exhausted during crash recovery")?;
@@ -2495,6 +2495,7 @@ fn maintain_authority_leases(
                 visible_peers: &visible_peers,
                 recovery_generation,
                 wake: wake_requested,
+                selection,
             },
             node,
             outbound,
@@ -2502,6 +2503,55 @@ fn maintain_authority_leases(
         )?;
     }
     Ok(())
+}
+
+struct RecoverySelection {
+    required_certificate: Option<RecoveryCertificateV1>,
+}
+
+fn select_recovery_attempt(
+    storage: &Storage,
+    identity: &PeerIdentity,
+    previous: &EpochRecordV1,
+    candidates: &[AuthorityCandidate],
+) -> Result<Option<RecoverySelection>> {
+    if elect_authority(candidates)? == identity.peer_id() {
+        return Ok(Some(RecoverySelection { required_certificate: None }));
+    }
+    if !candidates.iter().any(|candidate| {
+        candidate.peer_id == identity.peer_id() && elect_authority(std::slice::from_ref(candidate)).is_ok()
+    }) {
+        return Ok(None);
+    }
+
+    // Ranking chooses a new proposal, not a replacement for an already
+    // certified value. A ready local candidate can resume only its exact
+    // staged majority proof with its own retained signed vote. The caller
+    // still requires visible quorum, expiry/sleep and eligible local state.
+    let Some(promise) = load_optional_recovery_promise(storage, previous.world_id)? else {
+        return Ok(None);
+    };
+    if promise.ballot.candidate_peer_id != identity.peer_id()
+        || promise.ballot.candidate_public_key != identity.public_key()
+        || promise.vote.voter_peer_id != identity.peer_id()
+        || promise.vote.voter_public_key != identity.public_key()
+    {
+        return Ok(None);
+    }
+    let Some(proof) = storage.load_pending_recovery_certificate(previous)? else {
+        return Ok(None);
+    };
+    if !pending_recovery_matches_promise(Some(&proof), Some(&promise)) {
+        return Ok(None);
+    }
+    let membership = storage.load_membership_record(previous.world_id)?;
+    verify_membership_signature(&membership)?;
+    verify_recovery_ballot_signature(&proof.ballot)?;
+    validate_recovery_voters(&proof, &membership)?;
+    // The driver must reread this exact proof; it must not start a fresh
+    // election if the certificate disappeared or changed after selection.
+    // Canonical-base and consent/durability checks still run before promotion.
+    Ok(Some(RecoverySelection { required_certificate: Some(proof) }))
 }
 
 struct RecoveryAttempt<'a> {
@@ -2514,6 +2564,7 @@ struct RecoveryAttempt<'a> {
     visible_peers: &'a [PeerId],
     recovery_generation: AuthorityGeneration,
     wake: bool,
+    selection: RecoverySelection,
 }
 
 /// Only a genuinely missing canonical promise is the absence of a durable vote.
@@ -2602,6 +2653,7 @@ fn drive_recovery_ballot(
         visible_peers,
         recovery_generation,
         wake,
+        selection,
     } = attempt;
     let world = descriptor.world_id;
     let consent = match hosting_budget::require_contribution(paths, world) {
@@ -2635,6 +2687,9 @@ fn drive_recovery_ballot(
     };
     let durable = load_optional_recovery_promise(storage, world)?;
     let pending = storage.load_pending_recovery_certificate(previous)?;
+    if selection.required_certificate.as_ref().is_some_and(|required| pending.as_ref() != Some(required)) {
+        return Ok(());
+    }
     if let Some(promise) = durable.as_ref() {
         if !same_recovery_value(&promise.ballot, &template)
             || promise.vote.voter_peer_id != identity.peer_id()

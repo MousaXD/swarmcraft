@@ -638,6 +638,98 @@ fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
 }
 
 #[test]
+fn certified_candidate_resume_is_not_a_fresh_candidate_election() {
+    let candidate = PeerIdentity::from_secret_bytes([42; 32]);
+    let higher_ranked = (1u8..41)
+        .map(|seed| PeerIdentity::from_secret_bytes([seed; 32]))
+        .find(|peer| peer.peer_id() < candidate.peer_id())
+        .expect("fixture includes a lower peer ID");
+    let fixture = fixture_with_extra_member(Some(&higher_ranked));
+    let storage = &fixture.storage;
+    let world = fixture.world;
+    let previous = storage.load_epoch_record(world).unwrap();
+    let source = fixture._temp.path().join("certified-resume");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("level.dat"), b"certified resume base").unwrap();
+    let mut base = storage
+        .snapshot_directory(
+            &source,
+            SnapshotContext {
+                world,
+                snapshot_number: 1,
+                epoch: previous.epoch_number,
+                sequence: 1,
+                previous_snapshot_hash: None,
+                authority_peer_id: fixture.authority.peer_id(),
+                authority_public_key: fixture.authority.public_key(),
+            },
+        )
+        .unwrap();
+    fixture.authority.sign_snapshot(&mut base).unwrap();
+    storage.commit_snapshot(&base).unwrap();
+    let observed = |peer: &PeerIdentity| AuthorityCandidate {
+        peer_id: peer.peer_id(),
+        accepted_epoch: previous.epoch_number,
+        canonical_sequence: base.sequence,
+        snapshot_complete: true,
+        compatible: true,
+        authority_eligible: true,
+        banned: false,
+    };
+    let candidates = vec![observed(&candidate), observed(&higher_ranked)];
+    assert_eq!(elect_authority(&candidates).unwrap(), higher_ranked.peer_id());
+    assert!(select_recovery_attempt(storage, &candidate, &previous, &candidates).unwrap().is_none());
+
+    let (mut ballot, mut vote) = signed_recovery_ballot_and_vote(&fixture);
+    ballot.candidate_peer_id = candidate.peer_id();
+    ballot.candidate_public_key = candidate.public_key();
+    ballot.base_snapshot_hash = base.manifest_hash().unwrap();
+    ballot.base_state_hash = base.state_root;
+    sign_recovery_ballot(&candidate, &mut ballot).unwrap();
+    vote.ballot_hash = ballot.ballot_hash().unwrap();
+    vote.candidate_peer_id = candidate.peer_id();
+    sign_recovery_vote(&candidate, &mut vote).unwrap();
+    assert_eq!(storage.promise_recovery_ballot_at(&previous, &ballot, &vote).unwrap(), RecoveryPromiseResult::Accepted);
+    let persisted = storage.load_recovery_promise(world).unwrap();
+    // A lone durable self vote does not qualify for the ranking override.
+    assert!(select_recovery_attempt(storage, &candidate, &previous, &candidates).unwrap().is_none());
+    let mut second = vote.clone();
+    sign_recovery_vote(&higher_ranked, &mut second).unwrap();
+    let proof = RecoveryCertificateV1 { ballot: ballot.clone(), votes: vec![vote, second] };
+    storage.stage_recovery_certificate_at(&previous, &proof, &candidate, true).unwrap();
+    let selection = select_recovery_attempt(storage, &candidate, &previous, &candidates)
+        .unwrap()
+        .expect("already certified local value must resume despite a newly preferred candidate");
+    assert_eq!(selection.required_certificate, Some(proof.clone()));
+    // Current eligibility remains required. This is not a general recovery reset.
+    assert!(select_recovery_attempt(storage, &candidate, &previous, &[observed(&higher_ranked)]).unwrap().is_none());
+    let mut unready = observed(&candidate);
+    unready.authority_eligible = false;
+    assert!(select_recovery_attempt(storage, &candidate, &previous, &[unready, observed(&higher_ranked)])
+        .unwrap()
+        .is_none());
+    assert!(select_recovery_attempt(storage, &higher_ranked, &previous, &candidates)
+        .unwrap()
+        .unwrap()
+        .required_certificate
+        .is_none());
+    assert_eq!(storage.load_recovery_promise(world).unwrap(), persisted);
+    assert_eq!(storage.load_pending_recovery_certificate(&previous).unwrap(), Some(proof));
+    assert_eq!(storage.load_epoch_record(world).unwrap(), previous);
+    // Only mutate this disposable fixture: a staged proof without its
+    // exact retained local vote must not authorize the ranking override.
+    let promise_path = storage.world_dir(world).join("metadata/recovery-promise.postcard");
+    let original = std::fs::read(&promise_path).unwrap();
+    std::fs::remove_file(&promise_path).unwrap();
+    assert!(select_recovery_attempt(storage, &candidate, &previous, &candidates).unwrap().is_none());
+    std::fs::write(&promise_path, b"corrupt").unwrap();
+    assert!(select_recovery_attempt(storage, &candidate, &previous, &candidates).is_err());
+    assert_eq!(std::fs::read(&promise_path).unwrap(), b"corrupt");
+    std::fs::write(&promise_path, original).unwrap();
+    assert_eq!(storage.load_recovery_promise(world).unwrap(), persisted);
+}
+
+#[test]
 fn recovery_request_failure_or_refusal_is_scoped_to_one_voter_and_ballot() {
     let fixture = fixture();
     let (ballot, local_vote) = signed_recovery_ballot_and_vote(&fixture);
