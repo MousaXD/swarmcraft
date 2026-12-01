@@ -88,6 +88,8 @@ class LocalFirstPolicyTests(unittest.TestCase):
             ("persist-credentials: false", "persist-credentials: true"),
             ("test \"$SIGNED_RUNTIME_RESULT\" = success", "true"),
             ("SOURCE_SHA: ${{ github.event.pull_request.head.sha }}", "SOURCE_SHA: ${{ github.sha }}"),
+            ("needs: fabric", "needs: recovery"),
+            ("p0-fabric-input/p0-fabric", "p0-fabric-input/p0-unreviewed"),
         ):
             with self.subTest(old=old):
                 self.reject_change("p0-runtime-qualification.yml", old, new)

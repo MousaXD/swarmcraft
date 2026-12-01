@@ -538,3 +538,24 @@ Four scoped local code commits, not pushed:
   until execution. Same-account reservation preserved; no independent-host
   claim. See docs/P0_HOSTED_RUNTIME_QUALIFICATION.md.
 - No new fully accepted tracker item, no merge/release or ownership mutation.
+
+
+## 1 December: second hosted results and connection/evidence correction
+
+- Exact run 46646430408 at 3c24ab9 failed aggregate: six execution jobs
+  passed (storage, CLI including strict Clippy, player/control, other CLI
+  integration, metadata/security, Fabric). Network simultaneous dials
+  and strict promise-fence timed out; strict three/five cases passed.
+  Single runtime blocked by Maven HTTP 429; all five signed runtime
+  tests failed after successful input pin installation, with artifacts
+  rejected by colon-containing filenames. Job logs preserved in
+  /tmp/swarmcraft-p0-run-46646430408/job-logs and available on GitHub.
+- Deterministic canonical connection selection and bounded fresh challenge
+  retries corrected in primary SwarmNode. Local 138 unit + 3 transport
+  acceptance tests, ten repeated simultaneous-dial runs and strict
+  network Clippy passed. Original auth deadline and admission budgets
+  remain, as do all runtime safety gates.
+- Portable evidence names and same-exact-run Fabric bundle remove repeat
+  Gradle acquisition and strengthen candidate hash binding. No proprietary
+  Minecraft jars uploaded. All failed evidence remains failed; rerun exact
+  qualification after reviewed integration push. No merge/release.

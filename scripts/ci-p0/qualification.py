@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 
@@ -68,18 +69,16 @@ SUITES = {
         ("strict-matrix", ["python3", "scripts/e2e/recovery_process_gate.py", "--output", "EVIDENCE/recovery"]),
     ],
     "fabric": [
-        ("fabric-build", ["gradle", "-p", "minecraft/fabric", "--no-daemon", "build", "clientReconnectCheck"]),
+        ("fabric-build", ["gradle", "-p", "minecraft/fabric", "--no-daemon", "build", "clientReconnectCheck",
+                          "clientReconnectProbeClasspath"]),
     ],
     "signed-runtime": [
-        ("fabric-build", ["gradle", "-p", "minecraft/fabric", "--no-daemon", "build",
-                          "clientReconnectProbeClasspath"]),
         ("signed-runtime", RUST + ["-p", "swarm-cli", "--test", "manual_transfer_process_gate",
           "--", "--ignored", "--exact", "hosted_live::real_minecraft_gateway_handoff_and_recovery",
           "--nocapture", "--test-threads=1"]),
     ],
     "runtime": [
         ("runtime-build", ["cargo", "build", "--locked", "-p", "swarm-cli", "--bins"]),
-        ("fabric-build", ["gradle", "-p", "minecraft/fabric", "--no-daemon", "build", "clientReconnectCheck"]),
         ("real-runtime", ["bash", "scripts/agent6-real-runtime-acceptance.sh"]),
     ],
 }
@@ -133,7 +132,45 @@ def redact_log(text: str, env: dict) -> str:
             text = text.replace(env[key], "[REDACTED]")
     return re.sub(r"scinvite:[0-9a-fA-F]+", "scinvite:[REDACTED]", text)
 
-def run(suite: str, sha: str, output: Path) -> int:
+BUNDLE_FILES = ("server-bridge.jar", "live-probe.jar", "reconnect.jar", "gson.jar")
+
+def create_fabric_bundle(output: Path) -> None:
+    build = ROOT / "minecraft/fabric/build"
+    jars = [p for p in (build / "libs").glob("swarmcraft-fabric-*.jar")
+            if not p.name.endswith("-sources.jar")]
+    if len(jars) != 1:
+        raise ValueError("expected one exact candidate Fabric bridge")
+    classpath = [Path(p) for p in
+                 (build / "client-reconnect-test/classpath.txt").read_text().strip().split(os.pathsep)]
+    prefixes = ("swarmcraft-reconnect-live-probe-test-only-", "swarmcraft-fabric-reconnect-", "gson-")
+    selected = []
+    for prefix in prefixes:
+        matches = [p for p in classpath if p.name.startswith(prefix) and p.suffix == ".jar"]
+        if len(matches) != 1:
+            raise ValueError("unexpected reconnect probe dependency: " + prefix)
+        selected.append(matches[0])
+    if len(classpath) != len(selected):
+        raise ValueError("unexpected extra reconnect probe dependencies")
+    bundle = output / "fabric-bundle"
+    bundle.mkdir()
+    for source, name in zip([jars[0], *selected], BUNDLE_FILES):
+        if not source.is_file() or not source.stat().st_size:
+            raise ValueError("missing built Fabric bundle input: " + name)
+        shutil.copyfile(source, bundle / name)
+
+def fabric_bundle_receipt(root: Path, sha: str, run_id: str, attempt: str) -> dict:
+    # Re-use only a passing, complete Fabric build from the same exact run.
+    # No external cache, proprietary Minecraft distribution or local attestation.
+    verify_suite(root, "fabric", sha, run_id, attempt)
+    folder = root / "p0-fabric"
+    bundle = folder / "fabric-bundle"
+    if {p.name for p in bundle.iterdir()} != set(BUNDLE_FILES):
+        raise ValueError("unexpected Fabric bundle inventory")
+    return {"revision": sha, "run_id": run_id, "run_attempt": attempt,
+            "report_sha256": digest(folder / "report.json"),
+            "jars": {name: digest(bundle / name) for name in BUNDLE_FILES}}
+
+def run(suite: str, sha: str, output: Path, fabric_evidence: Path | None = None) -> int:
     os.umask(0o077)
     source_check(sha)
     output.mkdir(parents=True, exist_ok=False)
@@ -158,16 +195,16 @@ def run(suite: str, sha: str, output: Path) -> int:
         "commands": [], "verdict": "INCOMPLETE",
     }
     write_json(output / "report.json", report)
+    if suite == "runtime" or signed_suite(suite):
+        if fabric_evidence is None:
+            raise ValueError("runtime requires same-run Fabric build evidence")
+        receipt = fabric_bundle_receipt(fabric_evidence, sha, report["run_id"], report["run_attempt"])
+        write_json(output / "fabric-input.json", receipt)
+        bundle = fabric_evidence / "p0-fabric/fabric-bundle"
+        env["SWARMCRAFT_FABRIC_MOD_JAR"] = str(bundle / BUNDLE_FILES[0])
+        env["SWARMCRAFT_RECONNECT_PROBE_CLASSPATH"] = os.pathsep.join(str(bundle / name) for name in BUNDLE_FILES[1:])
     for name, args in SUITES[suite]:
         args = [a.replace("EVIDENCE", str(output)) for a in args]
-        if signed_suite(suite) and name == "signed-runtime":
-            jars = list((ROOT / "minecraft/fabric/build/libs").glob("swarmcraft-fabric-*.jar"))
-            jars = [p for p in jars if not p.name.endswith("-sources.jar")]
-            if len(jars) != 1:
-                raise RuntimeError("expected one exact candidate Fabric bridge")
-            env["SWARMCRAFT_FABRIC_MOD_JAR"] = str(jars[0])
-            env["SWARMCRAFT_RECONNECT_PROBE_CLASSPATH"] = (
-                ROOT / "minecraft/fabric/build/client-reconnect-test/classpath.txt").read_text().strip()
         log = output / (name + ".log")
         print(f"{suite}: {name}", flush=True)
         with log.open("wb") as f:
@@ -195,12 +232,18 @@ def run(suite: str, sha: str, output: Path) -> int:
         write_json(output / "report.json", report)
         print(f"{suite}: {name}: exit {code}, capacity skip={row['capacity_skip']}", flush=True)
         if code or row["capacity_skip"]:
+            # Preserve the assertion location even when daemon diagnostics fill the tail.
+            for line in body.splitlines():
+                if "panicked at" in line or "assertion" in line or "timed out" in line:
+                    print(line, flush=True)
             print("\n".join(body.splitlines()[-35:]), flush=True)
             report["verdict"] = "FAILED"
             write_json(output / "report.json", report)
             return 1
         source_check(sha)
     report["finished"] = utc()
+    if suite == "fabric":
+        create_fabric_bundle(output)
     if suite == "runtime" or signed_suite(suite):
         qualified = verify_runtime_scope(output, suite)
         report["runtime_scenarios"] = {name: "PASS" if name in qualified else "NOT_RUN"
@@ -221,6 +264,20 @@ def verify_exit(folder: Path) -> dict:
         raise ValueError("exact real JVM exit not independently observed")
     return death
 
+def verify_runtime_artifacts(output: Path, scope: Path, signed: bool) -> None:
+    from runtime_inputs import PINS
+    inputs = json.loads((output / "fabric-input.json").read_text())
+    receipts = sorted(scope.glob("*-artifacts.json")) if signed else [scope / "artifacts.json"]
+    if len(receipts) != (2 if signed else 1):
+        raise ValueError("missing per-host runtime input receipts")
+    for receipt in receipts:
+        data = json.loads(receipt.read_text())
+        for key, (version, sha256, _) in PINS.items():
+            if data.get(key) != {"version": version, "sha256": sha256}:
+                raise ValueError("runtime receipt disagrees with exact artifact pin: " + key)
+        if data["swarmcraft_fabric"]["sha256"] != inputs["jars"]["server-bridge.jar"]:
+            raise ValueError("runtime receipt disagrees with exact-run bridge")
+
 def verify_runtime_scope(output: Path, suite: str) -> set[str]:
     if suite == "runtime":
         log = (output / "real-runtime.log").read_text()
@@ -231,6 +288,7 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
             if len(re.findall(r"^" + marker + r" .+$", log, re.MULTILINE)) != 1:
                 raise ValueError("missing exact runtime marker: " + marker)
         scope = output / "runtime"
+        verify_runtime_artifacts(output, scope, False)
         death = verify_exit(scope / "orphan")
         new = json.loads((scope / "relaunch.json").read_text())
         if (new["pid"], new["start_ticks"]) == (death["pid"], death["start_ticks"]):
@@ -267,6 +325,7 @@ def verify_runtime_scope(output: Path, suite: str) -> set[str]:
         if len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", log, re.MULTILINE)) != 1:
             raise ValueError("signed runtime test invocation incomplete")
         scope = output / "signed"
+        verify_runtime_artifacts(output, scope, True)
         mode = suite.removeprefix("signed-runtime-")
         if mode not in SIGNED_FAULTS or (scope / "fault-mode.txt").read_text() != mode:
             raise ValueError("wrong fault scenario")
@@ -376,7 +435,16 @@ def verify_suite(root: Path, suite: str, sha: str, run_id: str, attempt: str) ->
             if (row["revision"] != sha or row["verdict"] != "PASS" or row["log"] != name + ".log"
                 or verdict(name, row["exit_code"], (folder / "recovery" / row["log"]).read_text()) != "PASS"):
                 raise ValueError(f"recovery scenario {name} evidence invalid")
+    if suite == "fabric":
+        bundle = folder / "fabric-bundle"
+        if {p.name for p in bundle.iterdir()} != set(BUNDLE_FILES) or any(
+            not (bundle / name).is_file() or not (bundle / name).stat().st_size for name in BUNDLE_FILES
+        ):
+            raise ValueError("missing exact Fabric bundle")
     if suite == "runtime" or signed_suite(suite):
+        receipt = json.loads((folder / "fabric-input.json").read_text())
+        if receipt != fabric_bundle_receipt(root, sha, run_id, attempt):
+            raise ValueError("runtime Fabric input does not match exact-run build")
         qualified = verify_runtime_scope(folder, suite)
         if report.get("runtime_scenarios") != {name: "PASS" if name in qualified else "NOT_RUN" for name in RUNTIME_SCENARIOS}:
             raise ValueError("runtime scenario receipt disagrees with evidence")
@@ -407,10 +475,11 @@ def main() -> int:
     p.add_argument("suite", choices=[*SUITES, "aggregate"])
     p.add_argument("--sha", required=True)
     p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--fabric-evidence", type=Path)
     a = p.parse_args()
     if a.suite == "aggregate":
         return aggregate(a.output.resolve(), a.sha, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
-    return run(a.suite, a.sha, a.output.resolve())
+    return run(a.suite, a.sha, a.output.resolve(), a.fabric_evidence.resolve() if a.fabric_evidence else None)
 
 if __name__ == "__main__":
     raise SystemExit(main())

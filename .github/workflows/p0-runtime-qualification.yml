@@ -115,6 +115,7 @@ jobs:
 
   runtime:
     if: github.repository == 'MousaXD/swarmcraft' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.label.name == 'p0-hosted-qualification' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'integration/sabathon-p0-20261123' && github.event.pull_request.base.ref == 'main'
+    needs: fabric
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -134,12 +135,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - name: Retrieve exact-run Fabric build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          gradle-version: '9.5.1'
-          cache-disabled: true
+          name: p0-fabric
+          path: ${{ runner.temp }}/p0-fabric-input/p0-fabric
       - name: Execute qualification
-        run: python3 scripts/ci-p0/qualification.py runtime --sha "$SOURCE_SHA" --output "${RUNNER_TEMP}/p0-runtime"
+        run: python3 scripts/ci-p0/qualification.py runtime --sha "$SOURCE_SHA" --fabric-evidence "$RUNNER_TEMP/p0-fabric-input" --output "${RUNNER_TEMP}/p0-runtime"
       - name: Retain evidence (including failure)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -151,6 +153,7 @@ jobs:
 
   signed-runtime:
     if: github.repository == 'MousaXD/swarmcraft' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.event.label.name == 'p0-hosted-qualification' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'integration/sabathon-p0-20261123' && github.event.pull_request.base.ref == 'main'
+    needs: fabric
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -174,12 +177,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - name: Retrieve exact-run Fabric build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          gradle-version: '9.5.1'
-          cache-disabled: true
+          name: p0-fabric
+          path: ${{ runner.temp }}/p0-fabric-input/p0-fabric
       - name: Execute qualification
-        run: python3 scripts/ci-p0/qualification.py signed-runtime-${{ matrix.fault }} --sha "$SOURCE_SHA" --output "${RUNNER_TEMP}/p0-signed-runtime-${{ matrix.fault }}"
+        run: python3 scripts/ci-p0/qualification.py signed-runtime-${{ matrix.fault }} --sha "$SOURCE_SHA" --fabric-evidence "$RUNNER_TEMP/p0-fabric-input" --output "${RUNNER_TEMP}/p0-signed-runtime-${{ matrix.fault }}"
       - name: Retain evidence (including failure)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

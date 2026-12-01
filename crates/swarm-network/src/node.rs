@@ -1,7 +1,6 @@
 use crate::{
     admission::{
         application_connection_allowed, auth_challenge_expired, primary_connection_limits, AdmissionController,
-        AUTH_CHALLENGE_TIMEOUT,
     },
     build_peer_hello_proof,
     game_route_control::{
@@ -43,6 +42,44 @@ use tracing::{debug, info, warn};
 pub const WIRE_PROTOCOL: &str = "/swarmcraft/1";
 pub const BOOTSTRAP_ENV: &str = "SWARMCRAFT_BOOTSTRAP";
 pub const RELAY_ENV: &str = "SWARMCRAFT_RELAY";
+// Both endpoints must select the same physical connection on simultaneous
+// dials. Retry receiver challenges only inside their original deadline.
+const AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_AUTH_CHALLENGE_ATTEMPTS: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingAuthChallenge {
+    connection: ConnectionId,
+    nonce: [u8; 32],
+    started: Instant,
+    last_sent: Instant,
+    attempts: u8,
+}
+
+impl PendingAuthChallenge {
+    fn retry_due(&self, now: Instant) -> bool {
+        !auth_challenge_expired(self.started, now)
+            && self.attempts < MAX_AUTH_CHALLENGE_ATTEMPTS
+            && now.saturating_duration_since(self.last_sent) >= AUTH_RETRY_INTERVAL
+    }
+}
+
+fn prefer_new_application_connection(
+    local: TransportPeerId,
+    peer: TransportPeerId,
+    old_is_dialer: bool,
+    new_is_dialer: bool,
+    old_path: ConnectionPathKind,
+    new_path: ConnectionPathKind,
+) -> bool {
+    if old_path != new_path {
+        return new_path == ConnectionPathKind::DirectApplication;
+    }
+    // Keep the same connection at both endpoints for opposing directions.
+    // Same-direction replacements (including hard restarts) prefer the new one.
+    old_is_dialer == new_is_dialer || new_is_dialer == (local < peer)
+}
+
 const GAME_ROUTE_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const GAME_ROUTE_CONTROL_BUDGET_WINDOW: Duration = Duration::from_secs(2);
 
@@ -144,7 +181,8 @@ pub struct SwarmNode {
     game_route_events_rx: Option<mpsc::Receiver<GameRouteControlEvent>>,
     game_route_rpc_tx: mpsc::Sender<GameRouteRpcCommand>,
     game_route_rpc_rx: mpsc::Receiver<GameRouteRpcCommand>,
-    pending_challenges: HashMap<TransportPeerId, (ConnectionId, [u8; 32], Instant)>,
+    pending_challenges: HashMap<TransportPeerId, PendingAuthChallenge>,
+    application_connections: HashMap<TransportPeerId, HashMap<ConnectionId, bool>>,
     active_connections: HashMap<TransportPeerId, ConnectionId>,
     connection_counts: HashMap<TransportPeerId, usize>,
     connection_paths: HashMap<ConnectionId, ConnectionPathKind>,
@@ -240,6 +278,7 @@ impl SwarmNode {
             game_route_rpc_tx,
             game_route_rpc_rx,
             pending_challenges: HashMap::new(),
+            application_connections: HashMap::new(),
             active_connections: HashMap::new(),
             connection_counts: HashMap::new(),
             connection_paths: HashMap::new(),
@@ -611,21 +650,21 @@ impl SwarmNode {
 
     pub async fn next_event(&mut self) -> Result<NetworkEvent> {
         loop {
-            self.expire_stale_auth_challenges();
+            self.drive_auth_challenges();
             let mut command = None;
             let event = tokio::select! {
                 received = self.game_route_rpc_rx.recv() => {
                     command = received;
                     None
                 }
-                event = tokio::time::timeout(AUTH_CHALLENGE_TIMEOUT, self.swarm.select_next_some()) => event.ok(),
+                event = tokio::time::timeout(AUTH_RETRY_INTERVAL, self.swarm.select_next_some()) => event.ok(),
             };
             if let Some(command) = command {
                 self.handle_game_route_rpc(command);
                 continue;
             }
             let Some(event) = event else { continue };
-            self.expire_stale_auth_challenges();
+            self.drive_auth_challenges();
             match event {
                 SwarmEvent::NewListenAddr { address, .. } => {
                     self.diagnostics.record_local_address(address.to_string());
@@ -683,14 +722,33 @@ impl SwarmNode {
                     debug!(transport_peer = %peer_id, %connection_id, %num_established, relayed = endpoint.is_relayed(), ?path_kind, "peer connected");
 
                     if application_path {
-                        // Application request-response selects by peer ID.
-                        // Replace a superseded application connection before
-                        // issuing the new connection-bound PeerHello challenge.
-                        let previous = self.active_connections.insert(peer_id, connection_id);
-                        let defer_challenge = previous
-                            .filter(|previous| *previous != connection_id && num_established.get() > 1)
-                            .is_some_and(|previous| self.swarm.close_connection(previous));
-                        if !defer_challenge {
+                        let is_dialer = endpoint.is_dialer();
+                        let directions = self.application_connections.entry(peer_id).or_default();
+                        directions.insert(connection_id, is_dialer);
+                        if let Some(previous) = self.active_connections.get(&peer_id).copied() {
+                            if previous != connection_id {
+                                if let (Some(&previous_direction), Some(&previous_path)) =
+                                    (directions.get(&previous), self.connection_paths.get(&previous))
+                                {
+                                    let replace = prefer_new_application_connection(
+                                        *self.swarm.local_peer_id(),
+                                        peer_id,
+                                        previous_direction,
+                                        is_dialer,
+                                        previous_path,
+                                        path_kind,
+                                    );
+                                    let (winner, loser) =
+                                        if replace { (connection_id, previous) } else { (previous, connection_id) };
+                                    self.active_connections.insert(peer_id, winner);
+                                    let _ = self.swarm.close_connection(loser);
+                                    // No challenge while request-response can select either link.
+                                    return Ok(NetworkEvent::Connected { transport_peer: peer_id });
+                                }
+                            }
+                        }
+                        self.active_connections.insert(peer_id, connection_id);
+                        if num_established.get() == 1 {
                             self.issue_auth_challenge(peer_id, connection_id)?;
                         }
                     } else {
@@ -709,6 +767,12 @@ impl SwarmNode {
                     self.connection_paths.remove(&connection_id);
                     self.refresh_connectivity_paths();
                     self.connection_counts.insert(peer_id, num_established as usize);
+                    if let Some(connections) = self.application_connections.get_mut(&peer_id) {
+                        connections.remove(&connection_id);
+                        if connections.is_empty() {
+                            self.application_connections.remove(&peer_id);
+                        }
+                    }
                     self.pending_game_route
                         .retain(|_, pending| pending.peer != peer_id || pending.connection_id != connection_id);
                     if self
@@ -722,12 +786,13 @@ impl SwarmNode {
                     if self
                         .pending_challenges
                         .get(&peer_id)
-                        .is_some_and(|(challenge_connection, _, _)| *challenge_connection == connection_id)
+                        .is_some_and(|challenge| challenge.connection == connection_id)
                     {
                         self.pending_challenges.remove(&peer_id);
                     }
                     if num_established == 0 {
                         self.active_connections.remove(&peer_id);
+                        self.application_connections.remove(&peer_id);
                         self.connection_counts.remove(&peer_id);
                         self.authenticated.remove(&peer_id);
                         self.game_authenticated.write().expect("game auth registry poisoned").remove(&peer_id);
@@ -737,13 +802,25 @@ impl SwarmNode {
                         return Ok(NetworkEvent::Disconnected { transport_peer: peer_id });
                     }
 
-                    if let Some(active) =
-                        self.active_connections.get(&peer_id).copied().filter(|active| *active != connection_id)
+                    if num_established == 1
+                        && !self.bootstrap_peers.contains(&peer_id)
+                        && !self.relay_peers.contains(&peer_id)
                     {
-                        if self.bootstrap_peers.contains(&peer_id) || self.relay_peers.contains(&peer_id) {
-                            continue;
+                        // A closing canonical link may leave its former duplicate
+                        // alive. Re-select the sole physical survivor, but always
+                        // require fresh proof before authorizing it.
+                        if let Some(active) = self
+                            .application_connections
+                            .get(&peer_id)
+                            .and_then(|connections| connections.keys().next().copied())
+                        {
+                            self.active_connections.insert(peer_id, active);
+                            if !self.pending_challenges.contains_key(&peer_id)
+                                && !self.authenticated.contains_key(&peer_id)
+                            {
+                                self.issue_auth_challenge(peer_id, active)?;
+                            }
                         }
-                        self.issue_auth_challenge(peer_id, active)?;
                     }
                     debug!(transport_peer = %peer_id, %connection_id, remaining_connections = num_established, "peer connection closed; replacement requires fresh application proof");
                 }
@@ -1159,22 +1236,22 @@ impl SwarmNode {
         connection_id: ConnectionId,
         proof: &crate::wire::PeerHelloProofV1,
     ) -> Result<()> {
-        let (challenge_connection, expected_challenge, issued_at) = self
+        let challenge = self
             .pending_challenges
             .get(&peer)
             .copied()
             .ok_or_else(|| anyhow!("no live receiver challenge exists for this proof"))?;
-        if challenge_connection != connection_id
+        if challenge.connection != connection_id
             || self.active_connections.get(&peer).is_none_or(|active| *active != connection_id)
             || self.connection_counts.get(&peer).copied() != Some(1)
-            || auth_challenge_expired(issued_at, Instant::now())
+            || auth_challenge_expired(challenge.started, Instant::now())
         {
             return Err(anyhow!("connection was replaced or challenge expired before proof verification"));
         }
         // Reject stale or invalid proofs without consuming the current
         // challenge or resetting its deadline. Only a verified proof may
         // consume it; silent/invalid peers still expire under existing limits.
-        verify_peer_hello_proof(proof, expected_challenge, &peer, self.swarm.local_peer_id())?;
+        verify_peer_hello_proof(proof, challenge.nonce, &peer, self.swarm.local_peer_id())?;
         self.pending_challenges.remove(&peer);
         Ok(())
     }
@@ -1184,7 +1261,17 @@ impl SwarmNode {
         OsRng.fill_bytes(&mut challenge);
         self.authenticated.remove(&peer);
         self.game_authenticated.write().expect("game auth registry poisoned").remove(&peer);
-        self.pending_challenges.insert(peer, (connection_id, challenge, Instant::now()));
+        let now = Instant::now();
+        self.pending_challenges.insert(
+            peer,
+            PendingAuthChallenge {
+                connection: connection_id,
+                nonce: challenge,
+                started: now,
+                last_sent: now,
+                attempts: 1,
+            },
+        );
         self.swarm.behaviour_mut().request_response.send_request(&peer, WireRequest::HelloChallenge { challenge });
         Ok(())
     }
@@ -1194,8 +1281,8 @@ impl SwarmNode {
         let stale = self
             .pending_challenges
             .iter()
-            .filter_map(|(peer, (connection_id, _, issued_at))| {
-                auth_challenge_expired(*issued_at, now).then_some((*peer, *connection_id))
+            .filter_map(|(peer, challenge)| {
+                auth_challenge_expired(challenge.started, now).then_some((*peer, challenge.connection))
             })
             .collect::<Vec<_>>();
         for (peer, connection_id) in stale {
@@ -1207,6 +1294,27 @@ impl SwarmNode {
             }
             let _ = self.swarm.close_connection(connection_id);
             warn!(transport_peer = %peer, %connection_id, "authentication challenge expired; closing silent connection");
+        }
+    }
+
+    fn drive_auth_challenges(&mut self) {
+        self.expire_stale_auth_challenges();
+        let now = Instant::now();
+        for (peer, challenge) in &mut self.pending_challenges {
+            if !challenge.retry_due(now)
+                || self.active_connections.get(peer) != Some(&challenge.connection)
+                || self.connection_counts.get(peer) != Some(&1)
+            {
+                continue;
+            }
+            // Fresh nonce, fixed original deadline, existing admission budget.
+            OsRng.fill_bytes(&mut challenge.nonce);
+            challenge.attempts += 1;
+            challenge.last_sent = now;
+            self.swarm
+                .behaviour_mut()
+                .request_response
+                .send_request(peer, WireRequest::HelloChallenge { challenge: challenge.nonce });
         }
     }
 
@@ -1349,7 +1457,13 @@ mod connectivity_path_tests {
         let superseded = ConnectionId::new_unchecked(10);
         let challenge = [9; 32];
         let issued = Instant::now();
-        let pending = (active, challenge, issued);
+        let pending = PendingAuthChallenge {
+            connection: active,
+            nonce: challenge,
+            started: issued,
+            last_sent: issued,
+            attempts: 1,
+        };
         node.active_connections.insert(peer, active);
         node.connection_counts.insert(peer, 1);
         node.pending_challenges.insert(peer, pending);
@@ -1366,13 +1480,45 @@ mod connectivity_path_tests {
         assert!(!node.pending_challenges.contains_key(&peer));
         assert!(node.verify_pending_auth_proof(peer, active, &valid).is_err());
 
-        let expired = (active, challenge, Instant::now() - AUTH_CHALLENGE_TIMEOUT);
+        let expired =
+            PendingAuthChallenge { started: Instant::now() - crate::admission::AUTH_CHALLENGE_TIMEOUT, ..pending };
         node.pending_challenges.insert(peer, expired);
         assert!(node.verify_pending_auth_proof(peer, active, &valid).is_err());
         assert_eq!(node.pending_challenges.get(&peer), Some(&expired));
         node.expire_stale_auth_challenges();
         assert!(!node.pending_challenges.contains_key(&peer));
         assert!(!node.active_connections.contains_key(&peer));
+    }
+
+    #[test]
+    fn simultaneous_dial_selection_agrees_at_both_endpoints() {
+        let a = Keypair::generate_ed25519().public().to_peer_id();
+        let b = Keypair::generate_ed25519().public().to_peer_id();
+        let path = ConnectionPathKind::DirectApplication;
+        for first_is_dialer in [false, true] {
+            let replace_a = prefer_new_application_connection(a, b, first_is_dialer, !first_is_dialer, path, path);
+            let replace_b = prefer_new_application_connection(b, a, !first_is_dialer, first_is_dialer, path, path);
+            assert_eq!(replace_a, replace_b);
+        }
+        assert!(prefer_new_application_connection(a, b, true, true, path, path));
+        assert!(prefer_new_application_connection(a, b, true, false, ConnectionPathKind::RelayedApplication, path));
+    }
+
+    #[test]
+    fn challenge_retry_is_bounded_by_original_deadline_and_attempts() {
+        let started = Instant::now();
+        let pending = PendingAuthChallenge {
+            connection: ConnectionId::new_unchecked(1),
+            nonce: [1; 32],
+            started,
+            last_sent: started,
+            attempts: 1,
+        };
+        assert!(!pending.retry_due(started));
+        assert!(pending.retry_due(started + AUTH_RETRY_INTERVAL));
+        assert!(!pending.retry_due(started + crate::admission::AUTH_CHALLENGE_TIMEOUT));
+        assert!(!PendingAuthChallenge { attempts: MAX_AUTH_CHALLENGE_ATTEMPTS, ..pending }
+            .retry_due(started + AUTH_RETRY_INTERVAL));
     }
 
     #[test]

@@ -611,8 +611,11 @@ mod hosted_live {
                     .output()
                     .unwrap();
                 assert!(receipt.status.success(), "runtime input pins: {}", String::from_utf8_lossy(&receipt.stderr));
-                fs::write(Path::new(&root).join(format!("{}-artifacts.json", peer.identity.peer_id())), receipt.stdout)
-                    .unwrap();
+                fs::write(
+                    Path::new(&root).join(format!("{}-artifacts.json", peer.identity.peer_id().to_hex())),
+                    receipt.stdout,
+                )
+                .unwrap();
             }
         }
         String::from_utf8(output.stdout).unwrap()

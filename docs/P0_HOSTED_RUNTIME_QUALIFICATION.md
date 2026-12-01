@@ -64,7 +64,7 @@ production resolver now selects the shipped API and installer versions for
 the supported runtime line instead of floating to a new compatible-looking
 API. An absent exact API or changed artifact bytes fails closed. Existing
 managed locks retain their original verified bytes; no automatic repair. No
-Minecraft or third-party binaries are committed or uploaded. Java 25
+Minecraft or proprietary binaries are committed or uploaded. Java 25
 and Gradle 9.5.1 are used; record actual Java version. No admission
 threshold, runtime process guard, or signed authority policy is changed.
 
@@ -99,3 +99,33 @@ failed. These are exact prior-source receipts, not current-source results.
 The next candidate fixes artifact selection, pins the effective Rust
 toolchain, modernizes chunk iteration without altering address semantics,
 and extends actual-runtime coverage to all nine requested hosted scenarios.
+
+
+## Second hosted run (3c24ab9)
+
+Run [46646430408](https://github.com/MousaXD/swarmcraft/actions/runs/46646430408)
+completed with storage, CLI, player/control, remaining CLI integration,
+metadata/security and Fabric passing. CLI strict Clippy now passed with
+the exact Rust toolchain. Real signed-runtime jobs passed pinned artifact
+installation and reached actual Minecraft launches, but all five tests
+failed; their evidence uploads also failed because colon-prefixed peer
+IDs were used as filenames. The single-runtime job failed before launch
+on Maven Central HTTP 429. Network simultaneous dials and the strict
+recovery promise-fence case timed out in authentication; only the first
+two strict recovery scenarios completed. Aggregate failed.
+
+The next candidate fixes opposing duplicate-dial selection deterministically,
+retains the original challenge deadline and admission budget, and permits
+at most three challenge attempts on the same canonical connection. It
+uses portable peer-ID hex filenames, preserves failure assertion locations
+in hosted logs, and builds Fabric once per exact run. Runtime jobs consume
+only that run's checked Fabric artifact bundle: three project-built jars
+and the exact resolved open-source Gson test dependency, not Minecraft or
+other proprietary artifacts. The aggregator binds all per-host runtime
+input receipts to the exact bridge hash and official artifact pins.
+
+Local network regression: 138 unit tests and all three transport acceptance
+tests passed, including ten additional independent simultaneous-dial
+executions. Network all-target/all-feature Clippy passed. Actual runtime
+and complete strict recovery remain unqualified until the new exact
+candidate passes every required case. Field and native gates remain open.
