@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import zipfile
 
-from verify_artifacts import (COMMIT, expected_groups, preview_package_names, sha256_file,
+from verify_artifacts import (COMMIT, RELEASE_SCOPES, expected_groups, preview_package_names, sha256_file,
                               verify_checksum, verify_fabric_metadata)
 
 
@@ -84,7 +84,7 @@ def verify(directory: Path, release: dict, commit: str, version: str, *, legacy:
         require(set(manifest) == {"commit", "version", "channel", "scope", "assets"}
                 and manifest["commit"] == commit and manifest["version"] == version
                 and manifest["channel"] == "preview"
-                and manifest["scope"] == "current-workflow artifact checksums, not a signing attestation",
+                and manifest["scope"] == RELEASE_SCOPES["preview"],
                 "manifest source/version/channel/scope mismatch")
         groups = expected_groups("preview", commit)
         records = {r["platform"]: r for r in manifest["assets"]}

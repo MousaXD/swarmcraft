@@ -113,6 +113,9 @@ is not a new publication bypass. Sign only the exact reviewed asset
 inventory, including `release-provenance.json`, checksums and native
 signing receipts for stable Windows/macOS packages. For stable the
 provenance channel is `production`; preview must use `preview`.
+The signer independently checks the exact canonical package names,
+provenance scope, and embedded Fabric mod identity, version and server
+environment, even when the supplied checksums and provenance agree.
 Debian package metadata is read with `dpkg-deb -f` (no packaged code or
 maintainer script execution). The AppImage must carry the expected
 x86-64 ELF type-2 header. Native receipts are byte-bound release-job

@@ -8,12 +8,13 @@ import zipfile
 from unittest.mock import patch
 
 from publish_preview import publish, staged_assets
-from verify_artifacts import preview_package_names, expected_groups, sha256_file, verify
+from verify_artifacts import preview_package_names, expected_groups, sha256_file, verify, workspace_version
 
 
 REPO = "example/swarmcraft"
 COMMIT = "a" * 40
 TAG = f"main-snapshot-{COMMIT}"
+VERSION = workspace_version()
 
 
 class PreviewPublisherTests(unittest.TestCase):
@@ -27,15 +28,15 @@ class PreviewPublisherTests(unittest.TestCase):
         for platform, group in expected_groups("preview", COMMIT).items():
             directory = source / group
             directory.mkdir(parents=True)
-            package = directory / preview_package_names("0.5.1")[platform]
+            package = directory / preview_package_names(VERSION)[platform]
             if platform == "fabric":
                 with zipfile.ZipFile(package, "w") as jar:
                     jar.writestr("fabric.mod.json", json.dumps(
-                        {"id": "swarmcraft", "version": "0.5.1", "environment": "server"}))
+                        {"id": "swarmcraft", "version": VERSION, "environment": "server"}))
             else:
                 package.write_text(platform)
             package.with_name(package.name + ".sha256").write_text(f"{sha256_file(package)}  {package.name}\n")
-        verify(source, self.staging, "preview", COMMIT, "0.5.1")
+        verify(source, self.staging, "preview", COMMIT, VERSION)
         self.expected = staged_assets(self.staging, COMMIT)
         self.releases = {"main-latest": {"draft": False, "assets": ["previous-installer"]}}
         self.refs = []
@@ -116,7 +117,7 @@ class PreviewPublisherTests(unittest.TestCase):
         manifest = json.loads(provenance.read_text())
         package = next(item for item in manifest["assets"] if item["platform"] == "linux")
         old = self.staging / package["file"]
-        wrong = self.staging / "SwarmCraft_10.5.1_amd64.deb"
+        wrong = self.staging / f"SwarmCraft_1{VERSION}_amd64.deb"
         old.rename(wrong)
         old.with_name(old.name + ".sha256").unlink()
         wrong.with_name(wrong.name + ".sha256").write_text(f"{sha256_file(wrong)}  {wrong.name}\n")
@@ -132,6 +133,51 @@ class PreviewPublisherTests(unittest.TestCase):
             self.publish()
         self.assertTrue(self.releases[TAG]["draft"])
         self.assertEqual(self.promotions, 0)
+
+    def test_incorrect_provenance_scope_or_group_blocks_publication(self):
+        path = self.staging / "release-provenance.json"
+        original = path.read_text()
+        for field in ("scope", "source_artifact"):
+            with self.subTest(field=field):
+                manifest = json.loads(original)
+                if field == "scope":
+                    manifest["scope"] = "independent native signing attestation"
+                else:
+                    manifest["assets"][0][field] = "other-run"
+                path.write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, "provenance"):
+                    self.publish()
+                self.assertNotIn(TAG, self.releases)
+
+    def test_duplicate_provenance_field_blocks_publication(self):
+        path = self.staging / "release-provenance.json"
+        original = path.read_text().rstrip()
+        path.write_text(original[:-1] + ', "commit": "' + COMMIT + '"}')
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            self.publish()
+        self.assertNotIn(TAG, self.releases)
+
+    def test_self_consistent_wrong_workspace_version_blocks_publication(self):
+        path = self.staging / "release-provenance.json"
+        manifest = json.loads(path.read_text())
+        version = "999.999.999"
+        for row in manifest["assets"]:
+            old = self.staging / row["file"]
+            new = self.staging / preview_package_names(version)[row["platform"]]
+            old.rename(new)
+            old.with_name(old.name + ".sha256").unlink()
+            if row["platform"] == "fabric":
+                with zipfile.ZipFile(new, "w") as jar:
+                    jar.writestr("fabric.mod.json", json.dumps(
+                        {"id": "swarmcraft", "version": version, "environment": "server"}))
+            digest = sha256_file(new)
+            new.with_name(new.name + ".sha256").write_text(f"{digest}  {new.name}\n")
+            row.update(file=new.name, sha256=digest, bytes=new.stat().st_size)
+        manifest["version"] = version
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "version"):
+            self.publish()
+        self.assertNotIn(TAG, self.releases)
 
 
 if __name__ == "__main__":

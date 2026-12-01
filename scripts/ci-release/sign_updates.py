@@ -16,8 +16,9 @@ import subprocess
 import tempfile
 import time
 
-from verify_artifacts import (expected_groups, expected_status_file, verify_native_signing_receipt,
-                              verify_checksum, unique_object)
+from verify_artifacts import (RELEASE_SCOPES, expected_groups, expected_status_file,
+                              preview_package_names, verify_fabric_metadata,
+                              verify_native_signing_receipt, verify_checksum, unique_object)
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_DOMAIN = b"SwarmCraft update manifest v1\0"
@@ -93,7 +94,9 @@ def inventory(args):
     expected_channel = "production" if args.channel == "stable" else "preview"
     require(data["commit"] == args.expected_commit and data["version"] == args.expected_version
             and data["channel"] == expected_channel, "provenance does not match separately reviewed release")
+    require(data["scope"] == RELEASE_SCOPES[expected_channel], "incorrect release provenance scope")
     groups = expected_groups(expected_channel, args.expected_commit)
+    canonical = preview_package_names(args.expected_version)
     if args.channel == "stable":
         safe_file(args.artifacts, expected_status_file("linux"))
     expected = {"linux-x86_64-deb", "windows-x86_64-nsis", "macos-aarch64-dmg", "macos-x86_64-dmg"}
@@ -119,24 +122,18 @@ def inventory(args):
         platform = row["platform"]
         require(platform in groups and row["source_artifact"] == groups[platform],
                 "release artifact not bound to reviewed exact-run group")
+        expected_name = (f"SwarmCraft_{args.expected_version}_amd64.AppImage"
+                         if platform == "linux" and path.name.endswith(".AppImage")
+                         else canonical[platform])
+        require(path.name == expected_name, "installer or Fabric canonical filename mismatch")
         if platform == "fabric":
-            require(path.name == f"swarmcraft-fabric-{args.expected_version}.jar" and "fabric" not in seen,
-                    "unexpected Fabric artifact")
+            require("fabric" not in seen, "unexpected Fabric artifact")
+            verify_fabric_metadata(path, args.expected_version)
             seen.add("fabric")
             continue
         target = package_target(platform, path.name)
         require(target in expected and target not in seen, "ambiguous or unsupported release installer target")
         seen.add(target)
-        lower = path.name.lower()
-        require(lower.startswith("swarmcraft") and f"_{args.expected_version}_" in path.name,
-                "installer filename version mismatch")
-        require(
-            (target.startswith("linux-") and ("amd64" in lower or "x86_64" in lower))
-            or (target == "windows-x86_64-nsis" and "x64" in lower and lower.endswith("-setup.exe"))
-            or (target == "macos-aarch64-dmg" and ("arm64" in lower or "aarch64" in lower))
-            or (target == "macos-x86_64-dmg" and ("x86_64" in lower or "x64" in lower)),
-            "installer filename architecture mismatch",
-        )
         # Inspect Linux package identity without executing any packaged code
         # or maintainer script. Other native checks remain bound to the
         # already reviewed signing receipts.

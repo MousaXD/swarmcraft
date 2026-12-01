@@ -43,6 +43,11 @@ All builder jobs depend on validation. The read-only package verification job ru
 
 Each preview is published under `main-snapshot-<full commit SHA>`. The publisher checks the byte count and SHA-256 digest of every uploaded asset while the release is still a draft, then binds the tag to that commit and publishes the prerelease. An interrupted upload leaves the previous releases available on the GitHub Releases page. A rerun can resume a draft whose existing assets match the verified files. A conflicting draft or tag requires operator review.
 
+Before any remote release mutation, the preview publisher also rechecks the
+staged manifest against the checked-out workspace version, exact source
+artifact groups, canonical package names and the preview-only provenance
+scope. Duplicate JSON fields are rejected rather than silently resolved.
+
 The existing `main-latest` release is retained for legacy clients. To roll back the application, obtain the previous complete snapshot from GitHub Releases, verify the checksums, stop the application and preserve the current profile. Use the current CLI's read-only [profile compatibility and rollback preflight](PROFILE_UPGRADE.md). The historical targets refuse initialized data; never downgrade a live profile or reconnect a copied historical identity. Published historical executables predate this guard, so the operator preflight is mandatory. The historical 0.5.0 release lacks a commit-bound provenance manifest. Preview Windows installers are unsigned and macOS disk images are ad-hoc signed development builds.
 
 ### Versioned `vX.Y.Z`

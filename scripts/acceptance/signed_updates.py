@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 from profile_upgrade import inventory, sha
 
@@ -85,6 +86,11 @@ def make_fixture(base, version, commit):
                            check=True, stdout=subprocess.DEVNULL, timeout=30)
             require(subprocess.check_output(["dpkg-deb", "-f", str(path), "Version"], text=True).strip() == version,
                     "fixture package version mismatch")
+        elif platform == "fabric":
+            # Inert metadata-only JAR, not an executable mod or a release.
+            with zipfile.ZipFile(path, "w") as jar:
+                jar.writestr("fabric.mod.json", json.dumps(
+                    {"id": "swarmcraft", "version": version, "environment": "server"}))
         else:
             path.write_bytes(f"INERT OFFLINE SIGNING FIXTURE {platform} {version}\n".encode())
         (folder / f"{name}.sha256").write_text(f"{sha(path)}  {name}\n")

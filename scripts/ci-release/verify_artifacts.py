@@ -26,6 +26,15 @@ PLATFORM_EXTENSIONS = {
     "macos-x86_64": (".dmg",),
     "fabric": (".jar",),
 }
+RELEASE_SCOPES = {
+    "preview": "current-workflow artifact checksums, not a signing attestation",
+    "production": "current-workflow artifact checksums and hash-bound native verification receipts; not independent publisher trust verification",
+}
+
+
+def workspace_version() -> str:
+    with (ROOT / "Cargo.toml").open("rb") as stream:
+        return tomllib.load(stream)["workspace"]["package"]["version"]
 
 
 def reject(reason: str) -> None:
@@ -125,7 +134,7 @@ def unique_object(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            reject(f"duplicate signing evidence field: {key}")
+            reject(f"duplicate JSON field: {key}")
         result[key] = value
     return result
 
@@ -235,8 +244,7 @@ def verify(source: Path, output: Path, channel: str, commit: str, version: str) 
             "commit": commit,
             "version": version,
             "channel": channel,
-            "scope": ("current-workflow artifact checksums, not a signing attestation" if channel == "preview"
-                      else "current-workflow artifact checksums and hash-bound native verification receipts; not independent publisher trust verification"),
+            "scope": RELEASE_SCOPES[channel],
             "assets": evidence,
         }, indent=2) + "\n", encoding="utf-8"
     )
@@ -250,9 +258,7 @@ def main() -> None:
     parser.add_argument("--channel", choices=("preview", "production"), required=True)
     parser.add_argument("--commit", required=True)
     args = parser.parse_args()
-    with (ROOT / "Cargo.toml").open("rb") as stream:
-        version = tomllib.load(stream)["workspace"]["package"]["version"]
-    results = verify(args.source, args.output, args.channel, args.commit, version)
+    results = verify(args.source, args.output, args.channel, args.commit, workspace_version())
     for entry in results:
         print(f"VERIFIED {entry['platform']} {entry['file']} sha256={entry['sha256']} bytes={entry['bytes']}")
     print(f"PASS: {len(results)} checked packages from exact-run groups at {args.commit}")
