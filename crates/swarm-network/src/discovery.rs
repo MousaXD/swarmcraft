@@ -1021,7 +1021,7 @@ fn transport_peer_from_address(address: &Multiaddr) -> Option<TransportPeerId> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use rand_core::OsRng;
+    use getrandom::{rand_core::UnwrapErr, SysRng};
     use swarm_protocol::{peer_id_from_public_key, PeerHelloV1};
 
     #[test]
@@ -1047,7 +1047,8 @@ mod tests {
             nonce: [0; 32],
             signature: vec![0; 64],
         };
-        assert!(DiscoveryNode::new(Keypair::generate_ed25519(), hello, SigningKey::generate(&mut OsRng)).is_err());
+        assert!(DiscoveryNode::new(Keypair::generate_ed25519(), hello, SigningKey::generate(&mut UnwrapErr(SysRng)))
+            .is_err());
     }
 
     #[test]
@@ -1074,7 +1075,7 @@ mod tests {
 
     #[tokio::test]
     async fn denied_connection_does_not_preload_request_response_state() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let public_key = key.verifying_key().to_bytes();
         let mut hello = PeerHelloV1 {
             peer_id: peer_id_from_public_key(&public_key),

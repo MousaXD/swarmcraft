@@ -31,6 +31,7 @@ blake3.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
+getrandom.workspace = true
 chacha20poly1305 = "=0.10.1"
 fs2.workspace = true
 hex.workspace = true
@@ -41,7 +42,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
-snow = "=0.10.0"
+snow = "=0.10.1"
 tempfile.workspace = true
 zeroize = "=1.9.0"
 tokio.workspace = true

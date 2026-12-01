@@ -8,6 +8,7 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use futures::StreamExt;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use libp2p::{
     identify, identity,
     multiaddr::Protocol,
@@ -15,7 +16,6 @@ use libp2p::{
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux, SwarmBuilder,
 };
-use rand_core::OsRng;
 use std::{
     net::{Ipv4Addr, SocketAddrV4, TcpListener as StdTcpListener},
     sync::{
@@ -184,8 +184,8 @@ async fn signed_route_control_and_gateway_operate_over_authenticated_relay() {
             }
         });
 
-        let host_key = SigningKey::generate(&mut OsRng);
-        let player_key = SigningKey::generate(&mut OsRng);
+        let host_key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let player_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let host_app = peer_id_from_public_key(&host_key.verifying_key().to_bytes());
         let player_app = peer_id_from_public_key(&player_key.verifying_key().to_bytes());
         let mut host = SwarmNode::new(generate_transport_key(), hello(&host_key, 1), host_key.clone()).unwrap();

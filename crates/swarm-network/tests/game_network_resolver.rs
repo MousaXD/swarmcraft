@@ -3,7 +3,7 @@
 //! network resolver, NOT real quorum decisions, Java IPC or Minecraft gameplay.
 
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::{
     collections::HashSet,
     net::{Ipv4Addr, SocketAddrV4, TcpListener as StdTcpListener},
@@ -150,9 +150,9 @@ async fn network_resolver_requires_signed_host_challenge_and_fresh_independent_e
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let host_key = SigningKey::generate(&mut OsRng);
-        let unresponsive_key = SigningKey::generate(&mut OsRng);
-        let player_key = SigningKey::generate(&mut OsRng);
+        let host_key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let unresponsive_key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let player_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let host_app = peer_id_from_public_key(&host_key.verifying_key().to_bytes());
         let unresponsive_app = peer_id_from_public_key(&unresponsive_key.verifying_key().to_bytes());
         let player_app = peer_id_from_public_key(&player_key.verifying_key().to_bytes());

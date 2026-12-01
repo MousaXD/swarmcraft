@@ -168,3 +168,64 @@ pub(crate) fn authenticate(
     remaining(deadline)?;
     Ok(channel)
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn noise_nn_matches_legacy_snow_cacophony_transcript() {
+        // Historical published vector shipped with snow 0.10.0,
+        // tests/vectors/cacophony.txt, this exact production suite.
+        // Fixed ephemeral keys are PUBLIC test values, never used in authenticate().
+        let prologue = hex::decode("4a6f686e2047616c74").unwrap();
+        let init_key = hex::decode("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a").unwrap();
+        let resp_key = hex::decode("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b").unwrap();
+        let mut init = snow::Builder::new("Noise_NN_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
+            .fixed_ephemeral_key_for_testing_only(&init_key)
+            .prologue(&prologue)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut resp = snow::Builder::new("Noise_NN_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
+            .fixed_ephemeral_key_for_testing_only(&resp_key)
+            .prologue(&prologue)
+            .unwrap()
+            .build_responder()
+            .unwrap();
+        let vectors = [
+            ("4c756477696720766f6e204d69736573", "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"),
+            ("4d757272617920526f746862617264", "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843ff34a6759d06e7733c83aeb5556c15bc762b664b3ba0556b1e7eaea4168bb6"),
+            ("462e20412e20486179656b", "79285da88da3535f52b07b70006c85706de7ddb1fd3dddac995b7e"),
+            ("4361726c204d656e676572", "ffdad3a7f0db4c39077f223659c5c1d107666405566ecdf4ab53bf"),
+            ("4a65616e2d426170746973746520536179", "2b9801f5084b9a7e9df57382fb4af099a63cd8ff97bc3284c4c5f28994be58ae46"),
+            ("457567656e2042f6686d20766f6e2042617765726b", "6c94a97c5de175c870fb9e8d5c50c59d20752b0695baf24e151011ee46a184a65b444e9d97"),
+        ];
+        let mut output = [0u8; 128];
+        let mut plain = [0u8; 128];
+        for (i, (payload, ciphertext)) in vectors[..2].iter().enumerate() {
+            let payload = hex::decode(payload).unwrap();
+            let ciphertext = hex::decode(ciphertext).unwrap();
+            let (sender, receiver) = if i == 0 { (&mut init, &mut resp) } else { (&mut resp, &mut init) };
+            let n = sender.write_message(&payload, &mut output).unwrap();
+            assert_eq!(&output[..n], ciphertext.as_slice());
+            let m = receiver.read_message(&ciphertext, &mut plain).unwrap();
+            assert_eq!(&plain[..m], payload.as_slice());
+        }
+        let hash = hex::decode("a621e3943a29c1d984b43727697fbec096107d0b569031ac7e0f1131de19f4f4").unwrap();
+        assert_eq!(init.get_handshake_hash(), hash.as_slice());
+        assert_eq!(resp.get_handshake_hash(), hash.as_slice());
+        let mut init = init.into_transport_mode().unwrap();
+        let mut resp = resp.into_transport_mode().unwrap();
+        for (i, (payload, ciphertext)) in vectors[2..].iter().enumerate() {
+            let payload = hex::decode(payload).unwrap();
+            let ciphertext = hex::decode(ciphertext).unwrap();
+            let (sender, receiver) = if i % 2 == 0 { (&mut init, &mut resp) } else { (&mut resp, &mut init) };
+            let n = sender.write_message(&payload, &mut output).unwrap();
+            assert_eq!(&output[..n], ciphertext.as_slice());
+            let mut tampered = ciphertext.clone();
+            tampered[0] ^= 1;
+            assert!(receiver.read_message(&tampered, &mut plain).is_err());
+            let m = receiver.read_message(&ciphertext, &mut plain).unwrap();
+            assert_eq!(&plain[..m], payload.as_slice());
+        }
+    }
+}

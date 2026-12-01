@@ -829,13 +829,13 @@ pub fn run(paths: &DataPaths, command: UpdateCommand) -> Result<()> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use rand_core::OsRng;
+    use getrandom::{rand_core::UnwrapErr, SysRng};
 
     const TIME: u64 = 1_800_000_000;
     const TARGET: &str = "linux-x86_64-deb";
 
     fn key_and_state(channel: Channel) -> (SigningKey, State) {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let raw = key.verifying_key().to_bytes();
         let mut state = State { channel, ..Default::default() };
         *state.pin_mut(channel).unwrap() =

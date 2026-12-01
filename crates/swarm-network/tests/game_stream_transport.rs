@@ -5,8 +5,8 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use libp2p::StreamProtocol;
-use rand_core::OsRng;
 use std::time::{Duration, Instant};
 use swarm_network::{
     game_route::GAME_STREAM_PROTOCOL, generate_transport_key, NetworkEvent, SwarmNode, WireRequest, WireResponse,
@@ -32,8 +32,8 @@ async fn authenticated_game_substream_echoes_bytes_without_snapshot_protocol(
     listen_address: &str,
     transport_name: &str,
 ) {
-    let key_a = SigningKey::generate(&mut OsRng);
-    let key_b = SigningKey::generate(&mut OsRng);
+    let key_a = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let key_b = SigningKey::generate(&mut UnwrapErr(SysRng));
     let application_a = peer_id_from_public_key(&key_a.verifying_key().to_bytes());
     let application_b = peer_id_from_public_key(&key_b.verifying_key().to_bytes());
     let mut node_a = SwarmNode::new(generate_transport_key(), hello(&key_a, 1), key_a).unwrap();

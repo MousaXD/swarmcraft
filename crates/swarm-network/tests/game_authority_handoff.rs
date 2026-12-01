@@ -5,7 +5,7 @@
 //! accepted Minecraft transfer or world-state certification.
 
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddrV4, TcpListener as StdTcpListener},
@@ -246,9 +246,9 @@ async fn old_host_is_fenced_and_fresh_successor_rejoins_same_gateway_port() {
             std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let world = WorldId([31; 32]);
-        let key_a = SigningKey::generate(&mut OsRng);
-        let key_b = SigningKey::generate(&mut OsRng);
-        let key_player = SigningKey::generate(&mut OsRng);
+        let key_a = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let key_b = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let key_player = SigningKey::generate(&mut UnwrapErr(SysRng));
         let app_a = peer_id_from_public_key(&key_a.verifying_key().to_bytes());
         let app_b = peer_id_from_public_key(&key_b.verifying_key().to_bytes());
         let app_player = peer_id_from_public_key(&key_player.verifying_key().to_bytes());

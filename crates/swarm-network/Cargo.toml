@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 ed25519-dalek.workspace = true
+getrandom.workspace = true
 fs2.workspace = true
 futures.workspace = true
 libp2p.workspace = true

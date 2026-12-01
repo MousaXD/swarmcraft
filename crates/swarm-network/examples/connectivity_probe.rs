@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::{env, time::Duration};
 use swarm_network::{generate_transport_key, SwarmNode};
 use swarm_protocol::{peer_id_from_public_key, PeerHelloV1, PROTOCOL_VERSION};
@@ -10,7 +10,7 @@ const PROBE_TARGET_ENV: &str = "SWARMCRAFT_PROBE_TARGET";
 const PROBE_SECONDS_ENV: &str = "SWARMCRAFT_PROBE_SECONDS";
 
 fn signed_probe_hello() -> (PeerHelloV1, SigningKey) {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let public_key = key.verifying_key().to_bytes();
     let mut hello = PeerHelloV1 {
         peer_id: peer_id_from_public_key(&public_key),

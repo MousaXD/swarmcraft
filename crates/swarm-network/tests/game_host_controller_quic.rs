@@ -4,7 +4,7 @@
 //! real canonical quorum or live Fabric runtime readiness.
 
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -141,8 +141,8 @@ async fn request_with_polled_network_driver(
 #[tokio::test]
 async fn asynchronous_host_controller_only_returns_authenticated_fail_closed_route_replies() {
     timeout(Duration::from_secs(25), async {
-        let host_key = SigningKey::generate(&mut OsRng);
-        let player_key = SigningKey::generate(&mut OsRng);
+        let host_key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let player_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let host_app = peer_id_from_public_key(&host_key.verifying_key().to_bytes());
         let player_app = peer_id_from_public_key(&player_key.verifying_key().to_bytes());
         let mut host =
@@ -245,7 +245,7 @@ async fn asynchronous_host_controller_only_returns_authenticated_fail_closed_rou
 async fn oversized_reply_queue_cannot_disable_host_route_action_bounds() {
     let source = Arc::new(RefusingCanonicalAuthority::default());
     let signer = Arc::new(AuthenticatedGameRouteHostSigner::new(
-        SigningKey::generate(&mut OsRng),
+        SigningKey::generate(&mut UnwrapErr(SysRng)),
         generate_transport_key().public().to_peer_id(),
         source.clone(),
         tempfile::tempdir().unwrap().path().join("unused-sequences"),
@@ -263,8 +263,8 @@ async fn oversized_reply_queue_cannot_disable_host_route_action_bounds() {
 #[tokio::test]
 async fn signed_offers_and_single_use_challenges_cross_the_real_host_controller() {
     timeout(Duration::from_secs(25), async {
-        let host_key = SigningKey::generate(&mut OsRng);
-        let player_key = SigningKey::generate(&mut OsRng);
+        let host_key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let player_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let host_app = peer_id_from_public_key(&host_key.verifying_key().to_bytes());
         let player_app = peer_id_from_public_key(&player_key.verifying_key().to_bytes());
         let mut host =

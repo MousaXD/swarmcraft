@@ -4,7 +4,7 @@
 //! real majority votes, or certified remote home-network relay behavior.
 
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddrV4, TcpListener as StdTcpListener},
@@ -147,8 +147,8 @@ async fn authenticated_quic_game_stream_round_trip_and_consent_withdrawal() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let host_key = SigningKey::generate(&mut OsRng);
-        let player_key = SigningKey::generate(&mut OsRng);
+        let host_key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let player_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let host_hello = hello(&host_key, 1);
         let player_hello = hello(&player_key, 2);
         let host_app = host_hello.peer_id;

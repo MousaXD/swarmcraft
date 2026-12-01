@@ -1,5 +1,5 @@
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::time::Duration;
 use swarm_network::{
     generate_transport_key, load_or_create_transport_key, ConnectivityIssueKindV1, NetworkEvent, SwarmNode,
@@ -80,8 +80,8 @@ async fn hard_reconnect_preserves_transport_identity_and_authenticated_requests(
     let transport_a_path = temp.path().join("a/transport.key");
     let transport_b_path = temp.path().join("b/transport.key");
 
-    let app_key_a = SigningKey::generate(&mut OsRng);
-    let app_key_b = SigningKey::generate(&mut OsRng);
+    let app_key_a = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let app_key_b = SigningKey::generate(&mut UnwrapErr(SysRng));
     let hello_a = signed_hello(&app_key_a, 1);
     let hello_b = signed_hello(&app_key_b, 2);
     let app_a = hello_a.peer_id;
@@ -126,7 +126,7 @@ async fn hard_reconnect_preserves_transport_identity_and_authenticated_requests(
 
 #[tokio::test]
 async fn invalid_bootstrap_address_is_rejected_and_diagnosed() {
-    let app_key = SigningKey::generate(&mut OsRng);
+    let app_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let hello = signed_hello(&app_key, 9);
     let mut node = SwarmNode::new(generate_transport_key(), hello, app_key.clone()).unwrap();
     let invalid_bootstrap = "/ip4/127.0.0.1/udp/4001/quic-v1".parse().unwrap();

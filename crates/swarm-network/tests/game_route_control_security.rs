@@ -4,12 +4,12 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use futures::StreamExt;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use libp2p::{
     request_response::{self, cbor, ProtocolSupport},
     swarm::SwarmEvent,
     PeerId as TransportPeerId, StreamProtocol, SwarmBuilder,
 };
-use rand_core::OsRng;
 use std::time::Duration;
 use swarm_network::{
     game_route_control::{
@@ -22,7 +22,7 @@ use swarm_protocol::{peer_id_from_public_key, PeerHelloV1, WorldId, PROTOCOL_VER
 use tokio::time::timeout;
 
 fn new_node() -> SwarmNode {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let public_key = key.verifying_key().to_bytes();
     let mut hello = PeerHelloV1 {
         peer_id: peer_id_from_public_key(&public_key),

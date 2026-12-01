@@ -3,7 +3,7 @@
 //! not certify real accepted quorum, Fabric IPC readiness or Java gameplay.
 
 use ed25519_dalek::SigningKey;
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -90,7 +90,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let host_key = SigningKey::generate(&mut OsRng);
+        let host_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let host_transport = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
         let member_transport = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
         let member = PeerId([21; 32]);

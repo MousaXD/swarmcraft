@@ -5,8 +5,8 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use libp2p::StreamProtocol;
-use rand_core::OsRng;
 use std::time::Duration;
 use swarm_network::{
     game_route::GAME_STREAM_PROTOCOL, generate_transport_key, NetworkEvent, SwarmNode, WireRequest, WireResponse,
@@ -38,8 +38,8 @@ fn signed_hello(key: &SigningKey, nonce: u8) -> PeerHelloV1 {
 #[tokio::test]
 async fn snapshot_ping_progresses_while_authenticated_game_bytes_face_backpressure() {
     timeout(Duration::from_secs(25), async {
-        let key_host = SigningKey::generate(&mut OsRng);
-        let key_player = SigningKey::generate(&mut OsRng);
+        let key_host = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let key_player = SigningKey::generate(&mut UnwrapErr(SysRng));
         let app_host = peer_id_from_public_key(&key_host.verifying_key().to_bytes());
         let app_player = peer_id_from_public_key(&key_player.verifying_key().to_bytes());
         let mut host = SwarmNode::new(generate_transport_key(), signed_hello(&key_host, 1), key_host).unwrap();

@@ -8,8 +8,8 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use libp2p::{multiaddr::Protocol, Multiaddr, StreamProtocol};
-use rand_core::OsRng;
 use std::time::{Duration, Instant};
 use swarm_network::{
     game_route::GAME_STREAM_PROTOCOL,
@@ -82,8 +82,8 @@ fn hello(key: &SigningKey, nonce: u8) -> PeerHelloV1 {
 #[tokio::test]
 async fn encrypted_game_substream_survives_a_real_local_libp2p_relay_circuit() {
     timeout(Duration::from_secs(80), async {
-        let host_key = SigningKey::generate(&mut OsRng);
-        let player_key = SigningKey::generate(&mut OsRng);
+        let host_key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let player_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let host_app = peer_id_from_public_key(&host_key.verifying_key().to_bytes());
         let player_app = peer_id_from_public_key(&player_key.verifying_key().to_bytes());
         let mut host = SwarmNode::new(generate_transport_key(), hello(&host_key, 1), host_key).unwrap();
@@ -171,7 +171,7 @@ async fn encrypted_game_substream_survives_a_real_local_libp2p_relay_circuit() {
 
         // An unknown transport identity cannot reserve or authenticate
         // through the actual production relay, even with a valid PeerHello.
-        let rogue_key = SigningKey::generate(&mut OsRng);
+        let rogue_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let mut rogue = SwarmNode::new(generate_transport_key(), hello(&rogue_key, 3), rogue_key).unwrap();
         rogue.configure_relay(relay_peer, relay_address.clone()).unwrap();
         let admitted = timeout(Duration::from_secs(3), async {
@@ -376,7 +376,7 @@ async fn connect_isolated_relay_pair(
 async fn private_relay_caps_bulk_circuit_without_disconnect_of_independent_pair() {
     timeout(Duration::from_secs(60), async {
         let make_node = |nonce| {
-            let key = SigningKey::generate(&mut OsRng);
+            let key = SigningKey::generate(&mut UnwrapErr(SysRng));
             SwarmNode::new(generate_transport_key(), hello(&key, nonce), key).unwrap()
         };
         let mut bulk_host = make_node(1);
@@ -618,7 +618,7 @@ async fn private_relay_expires_staggered_active_circuits_without_cross_disconnec
         const SECONDS: u64 = 20;
         const BYTES: u64 = 64 * 1024 * 1024;
         let make = |nonce| {
-            let key = SigningKey::generate(&mut OsRng);
+            let key = SigningKey::generate(&mut UnwrapErr(SysRng));
             SwarmNode::new(generate_transport_key(), hello(&key, nonce), key).unwrap()
         };
         let (mut bulk_host, mut bulk_player, mut interactive_host, mut interactive_player) = (make(1), make(2), make(3), make(4));

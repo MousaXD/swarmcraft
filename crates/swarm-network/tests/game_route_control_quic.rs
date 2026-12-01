@@ -2,7 +2,7 @@
 //! canonical quorum/runtime evidence. This is NOT production authorization.
 
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use swarm_network::{
     game_route::{
@@ -175,8 +175,8 @@ impl FreshAuthoritySource for SyntheticCurrentAuthority {
 
 #[tokio::test]
 async fn signed_offer_and_challenge_traverse_separate_authenticated_control_channel() {
-    let key_host = SigningKey::generate(&mut OsRng);
-    let key_player = SigningKey::generate(&mut OsRng);
+    let key_host = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let key_player = SigningKey::generate(&mut UnwrapErr(SysRng));
     let app_host = peer_id_from_public_key(&key_host.verifying_key().to_bytes());
     let app_player = peer_id_from_public_key(&key_player.verifying_key().to_bytes());
     let mut host = SwarmNode::new(generate_transport_key(), signed_hello(&key_host, 1), key_host.clone()).unwrap();
@@ -321,7 +321,7 @@ async fn signed_offer_and_challenge_traverse_separate_authenticated_control_chan
 
 #[tokio::test]
 async fn unsubscribed_or_dropped_route_controller_cannot_send_control_requests() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let mut node = SwarmNode::new(generate_transport_key(), signed_hello(&key, 1), key).unwrap();
     let peer = generate_transport_key().public().to_peer_id();
     let request = Request::Offer { world_id: WorldId([9; 32]) };
