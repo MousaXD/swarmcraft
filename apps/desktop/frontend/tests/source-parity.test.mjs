@@ -52,7 +52,7 @@ test('Svelte component split retains every legacy DOM binding and every view', a
   }
 });
 
-test('PR 88 native startup watchdog stays byte-for-byte intact', async () => {
+test('shipping and candidate use byte-for-byte identical startup watchdogs', async () => {
   assert.equal(await source('../public/bootstrap.js'), await source('../../src/bootstrap.js'));
 });
 

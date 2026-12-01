@@ -240,22 +240,61 @@ class NativeObservationTests(unittest.TestCase):
     def test_negative_requires_visible_failure_and_actionable_retry_not_just_exception(self):
         mapping = {"#status": ("Startup failed", True),
                    "#startupFailure": ("SwarmCraft could not start (module-load, initial setup).", True),
-                   "#retryStartup": ("Retry startup", True)}
-        ui = self.FakeUI(mapping)
-        with patch.object(qa.time, "sleep"), patch.object(qa, "wait", side_effect=lambda reason, predicate, *args: qa.require(predicate(), reason)):
-            report = qa.run_negative(lambda *_: ui, Path("/binary"), Path("/data"), Path("/artifacts"))
-            self.assertTrue(report["visible_failure"])
-            self.assertEqual(ui.presses, ["#retryStartup"])
-            self.assertEqual(ui.screens, ["failure.png", "retry-failure.png"])
-            for changed in (
-                {"#nodeBadge": ("Ready", True)},
-                {"#startupFailure": ("Arbitrary error", True)},
-                {"#retryStartup": ("Retry startup", False)},
-                {"#status": ("Starting", True)},
-            ):
-                invalid = self.FakeUI({**mapping, **changed})
+                   "#retryStartup": ("Retry startup", True),
+                   "#startupAttempt": ("Startup attempt 1, started 2026-12-01T08:00:00.000Z.", True)}
+
+        def immediate_wait(reason, predicate, *args):
+            value = predicate()
+            qa.require(value, reason)
+            return value
+
+        def run(ui, reload_expected):
+            return qa.run_negative(lambda *_: ui, Path("/binary"), Path("/data"), Path("/artifacts"),
+                                   reload_expected=reload_expected)
+
+        with patch.object(qa, "wait", side_effect=immediate_wait):
+            for reload_expected in (True, False):
+                good = 1 if reload_expected else 2
+                wrong = 2 if reload_expected else 1
+                ui = self.FakeUI(dict(mapping))
+                original_press = ui.press
+
+                def advance(target):
+                    original_press(target)
+                    ui.mapping["#startupAttempt"] = (
+                        f"Startup attempt {good}, started 2026-12-01T08:00:01.000Z.", True)
+
+                with patch.object(ui, "press", side_effect=advance):
+                    report = run(ui, reload_expected)
+                self.assertTrue(report["new_startup_attempt_observed"])
+                self.assertEqual(report["initial_attempt"]["number"], 1)
+                self.assertEqual(report["retried_attempt"]["number"], good)
+                self.assertEqual(ui.presses, ["#retryStartup"])
+                self.assertEqual(ui.screens, ["failure.png", "retry-failure.png"])
+
+                # Click delivery without a real new attempt must never pass.
                 with self.assertRaises(qa.Failure):
-                    qa.run_negative(lambda *_: invalid, Path("/binary"), Path("/data"), Path("/artifacts"))
+                    run(self.FakeUI(dict(mapping)), reload_expected)
+                invalid = self.FakeUI(dict(mapping))
+                with patch.object(invalid, "press", side_effect=lambda target: invalid.mapping.update(
+                        {"#startupAttempt": (f"Startup attempt {wrong}, started 2026-12-01T08:00:01.000Z.", True)})):
+                    with self.assertRaises(qa.Failure):
+                        run(invalid, reload_expected)
+                for changed in (
+                    {"#nodeBadge": ("Ready", True)},
+                    {"#startupFailure": ("Arbitrary error", True)},
+                    {"#retryStartup": ("Retry startup", False)},
+                    {"#status": ("Starting", True)},
+                    {"#startupAttempt": ("Startup attempt 1, started 2026-99-01T08:00:00.000Z.", True)},
+                    {"#startupAttempt": ("Startup attempt 2, started 2026-12-01T08:00:00.000Z.", True)},
+                    {"#startupAttempt": ("Startup attempt unknown.", True)},
+                ):
+                    invalid = self.FakeUI({**mapping, **changed})
+                    with self.assertRaises(qa.Failure):
+                        run(invalid, reload_expected)
+                missing = self.FakeUI({key: value for key, value in mapping.items() if key != "#startupAttempt"})
+                with self.assertRaises(qa.Failure):
+                    run(missing, reload_expected)
 
     def test_startup_requires_header_node_and_completed_world_list(self):
         self.assertTrue(qa.READY.ax()["exactIdentifier"])

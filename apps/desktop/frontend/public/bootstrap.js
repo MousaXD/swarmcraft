@@ -7,6 +7,12 @@
   let failed = false;
   let phase = 'Loading desktop JavaScript';
   const errors = [];
+  // Identify the actual startup lifecycle, not the number of error events
+  // or Retry clicks. A document reload starts a new lifetime; repeated
+  // backend setup within the same document advances its attempt number.
+  let attempt = 1;
+  let attemptStartedAt = new Date().toISOString();
+  let setupStarted = false;
 
   const byId = (id) => document.getElementById(id);
   const safeMessage = (error) => {
@@ -61,6 +67,9 @@
     banner.replaceChildren();
     const explanation = document.createElement('span');
     explanation.textContent = `SwarmCraft could not start (${kind}, ${phase}). ${message}`;
+    const attemptDetail = document.createElement('p');
+    attemptDetail.id = 'startupAttempt';
+    attemptDetail.textContent = `Startup attempt ${attempt}, started ${attemptStartedAt}.`;
     const retry = document.createElement('button');
     retry.id = 'retryStartup';
     retry.type = 'button';
@@ -73,7 +82,7 @@
         window.location.reload();
       }
     });
-    banner.append(explanation, document.createTextNode(' '), retry);
+    banner.append(explanation, attemptDetail, retry);
     banner.hidden = false;
   }
 
@@ -83,6 +92,11 @@
     get failed() { return failed; },
     begin() {
       stopWatchdog();
+      if (setupStarted || failed) {
+        attempt += 1;
+        attemptStartedAt = new Date().toISOString();
+      }
+      setupStarted = true;
       failed = false;
       complete = false;
       errors.length = 0;

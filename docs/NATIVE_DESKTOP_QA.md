@@ -187,12 +187,16 @@ commit/tree and all installer/installed file hashes. It runs:
    immediately. It never starts Java or treats a preference as live authority.
 3. The separately installed broken-module QA package must visibly show
    `Startup failed`, an actionable diagnostic and an enabled
-   `Retry startup` action. The action is clicked and failure must remain
-   observable afterward. A driver exception or process crash alone fails.
+   `Retry startup` action. Clicking it must produce a new document startup
+   attempt and an independently visible failure. The shared watchdog reports
+   the startup attempt number and UTC start time; repeated errors and clicks
+   alone do not advance it. A stale failure banner, driver exception or
+   process crash alone fails.
 4. The candidate is copied to a new disposable location; only its copied
    CLI sidecar is removed. On macOS only that damaged QA copy is ad-hoc
    re-signed and verified to avoid treating an OS signature refusal as
-   the expected application diagnostic. Repeat the negative observation.
+   the expected application diagnostic. Repeat the negative observation,
+   requiring the next backend startup attempt rather than a document reload.
    Verify the original installed CLI hash is unchanged.
 
 The read-only packaged CLI verification is a cross-check of actual GUI

@@ -501,7 +501,9 @@ window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
         world_id: 'scworld:' + 'b'.repeat(64), snapshot_hash: 'd'.repeat(64),
         display_name: 'Recovered: Recovery source',
       });
-    case 'initialize_node': return 'SwarmCraft initialized';
+    case 'initialize_node':
+      if (window.__swarmcraftMissingSidecarFixture) throw new Error('fixture missing CLI sidecar');
+      return 'SwarmCraft initialized';
     case 'identity':
     case 'node_identity': return 'Peer ID: scpeer:' + 'd'.repeat(64);
     case 'ensure_daemon_running': return 12345;
@@ -1812,17 +1814,27 @@ async function startCandidateFixture() {
     'Build the pinned Svelte candidate before running compiled parity');
   assert.ok(html.includes('/bootstrap.js'), 'Candidate must retain startup watchdog');
   const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.png': 'image/png', '.svg': 'image/svg+xml' };
+  const startupLoads = new Map();
   const server = http.createServer(async (request, response) => {
     try {
       const url = new URL(request.url, 'http://127.0.0.1');
       if (url.pathname === '/fixture-ipc.js') {
         response.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' });
-        response.end(tauriFixture);
+        response.end(tauriFixture + (url.searchParams.get('startup') === 'missing-sidecar'
+          ? '\nwindow.__swarmcraftMissingSidecarFixture = true;\n' : ''));
         return;
       }
       if (url.pathname === '/') {
+        const mode = url.searchParams.get('startup');
+        if (mode) startupLoads.set(mode, (startupLoads.get(mode) || 0) + 1);
+        // Use the compiled entry and real watchdog. Only the missing module
+        // URL or the native-bridge fixture is damaged, never the diagnostic.
+        const page = mode === 'broken-module'
+          ? html.replace(/(<script\b[^>]*type="module"[^>]*src=")\/assets\/[^"]+/, '$1/assets/required-entry-deliberately-missing.js')
+          : html;
         response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
-        response.end(html.replace('<head>', '<head><script src="/fixture-ipc.js"></script>'));
+        response.end(page.replace('<head>', '<head><script src="/fixture-ipc.js' +
+          (mode === 'missing-sidecar' ? '?startup=missing-sidecar' : '') + '"></script>'));
         return;
       }
       // Serve only built static assets; never arbitrary repo/user files.
@@ -1845,8 +1857,71 @@ async function startCandidateFixture() {
   });
   return {
     url: 'http://127.0.0.1:' + server.address().port + '/',
+    startupLoads: mode => startupLoads.get(mode) || 0,
     close: () => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }),
   };
+}
+
+// These scenarios are browser evidence only, never native installation or
+// missing-sidecar IPC acceptance. Prove the actual reload request or the new
+// initialize_node call independently of the watchdog's rendered attempt.
+async function runStartupRetryGate(local, fixture, width, height) {
+  const sessionId = 'local';
+  await setViewport(local, sessionId, width, height);
+  for (const mode of ['broken-module', 'missing-sidecar']) {
+    const loads = fixture.startupLoads(mode);
+    await webdriverRequest(local, '/session/local/url', {
+      method: 'POST', body: { url: fixture.url + '?startup=' + mode },
+    });
+    const observe = async before => {
+      for (let i = 0; i < 320; i++) {
+        const state = await execute(local, sessionId, `
+          const $ = id => document.getElementById(id);
+          const retry = $('retryStartup'), attempt = $('startupAttempt');
+          if ($('status')?.textContent !== 'Startup failed' || !retry || retry.disabled
+              || !attempt || !$('startupFailure')?.getClientRects().length
+              || !attempt.getClientRects().length || !retry.getClientRects().length) return null;
+          return {attempt: attempt.textContent, calls: (window.__swarmcraftCalls || [])
+            .filter(call => call.command === 'initialize_node').length,
+            ready: $('nodeBadge')?.textContent === 'Ready'};
+        `);
+        if (state && state.attempt !== before) {
+          assert.equal(state.ready, false);
+          assert.match(state.attempt, /^Startup attempt [12], started \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\.$/);
+          return state;
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.fail('New startup failure not observed: ' + mode);
+    };
+    const first = await observe();
+    assert.match(first.attempt, /^Startup attempt 1,/);
+    assert.equal(first.calls, mode === 'broken-module' ? 0 : 1);
+    assert.equal(fixture.startupLoads(mode), loads + 1);
+    await tabTo(local, sessionId, '#retryStartup');
+    assert.equal(await execute(local, sessionId,
+      'return getComputedStyle(document.activeElement).outlineStyle !== "none"'), true);
+    const screenshot = async stage => {
+      const geometry = await execute(local, sessionId, `
+        const retry = document.getElementById('retryStartup');
+        const rect = retry.getBoundingClientRect();
+        return rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth &&
+          rect.bottom <= innerHeight && document.documentElement.scrollWidth <= innerWidth;
+      `);
+      assert.equal(geometry, true, 'Startup retry is clipped at ' + width + 'x' + height);
+      const bytes = Buffer.from(await webdriverRequest(local, '/session/local/screenshot'), 'base64');
+      assert.deepEqual(pngDimensions(bytes), { width, height });
+      await writeFile(path.join(evidenceRoot, `startup-${mode}-${width}x${height}-${stage}.png`), bytes);
+    };
+    await screenshot('initial');
+    await keyInput(local, sessionId, 'Enter');
+    const next = await observe(first.attempt);
+    assert.match(next.attempt, mode === 'broken-module' ? /^Startup attempt 1,/ : /^Startup attempt 2,/);
+    assert.equal(next.calls, mode === 'broken-module' ? 0 : 2);
+    assert.equal(fixture.startupLoads(mode), loads + (mode === 'broken-module' ? 2 : 1));
+    await tabTo(local, sessionId, '#retryStartup');
+    await screenshot('retried');
+  }
 }
 
 // Exercise the compiled Svelte controls against an intentionally delayed or
@@ -1967,6 +2042,9 @@ test('current Desktop module graph initializes, owns canonical Create, and rende
       for (const [width, height] of [[980, 760], [720, 560], [1280, 900]]) {
         await runCandidateViewport(local, 'local', fixture.url, width, height,
           path.join(evidenceRoot, `candidate-${width}x${height}.png`));
+      }
+      for (const [width, height] of [[980, 760], [720, 560]]) {
+        await runStartupRetryGate(local, fixture, width, height);
       }
     } finally {
       try { if (local) await local.close(); } finally { await fixture.close(); }

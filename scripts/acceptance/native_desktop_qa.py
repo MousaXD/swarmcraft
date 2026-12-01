@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from datetime import datetime
 import errno
 import hashlib
 import ipaddress
@@ -200,6 +201,7 @@ ONE_WORLD = text("worldCount", "1 world")
 FAIL = text("status", "Startup failed")
 BANNER = text("startupFailure", "SwarmCraft could not start (", True)
 RETRY = button("retryStartup", "Retry startup")
+STARTUP_ATTEMPT = text("startupAttempt", "Startup attempt ", True)
 PLAYER_ONLY = text("hostingContributionStatus", "Player only — 0 MiB / 0 CPU")
 OPTED_IN = text("hostingContributionStatus", "Hosting resource preference saved")
 
@@ -896,20 +898,49 @@ def run_positive(factory, binary, profile, guest, artifacts, candidate, lan_ip):
             "unverified_route_reconnect_disabled": True, "host_consent_restart_withdraw": candidate}
 
 
-def run_negative(factory, binary, profile, artifacts):
+def startup_attempt(ui):
+    value = ui.read(STARTUP_ATTEMPT)["value"]
+    match = re.fullmatch(r"Startup attempt ([1-9][0-9]{0,8}), started (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\.", value)
+    require(match is not None, "invalid visible startup attempt diagnostic")
+    try:
+        datetime.fromisoformat(match[2].replace("Z", "+00:00"))
+    except ValueError:
+        raise Failure("invalid visible startup attempt timestamp") from None
+    return int(match[1]), match[2]
+
+
+def run_negative(factory, binary, profile, artifacts, *, reload_expected):
     with factory(binary, profile) as ui:
         def observed():
-            require(not read_is(ui, READY, "Ready"), "broken package reported a ready device")
-            return (read_is(ui, FAIL, "Startup failed") and
+            require(not read_is(ui, READY, "Ready") and not read_is(ui, HEADER_READY, "Ready"),
+                    "broken package reported readiness")
+            if (read_is(ui, FAIL, "Startup failed") and
                     read_is(ui, BANNER, "SwarmCraft could not start (", prefix=True) and
-                    read_is(ui, RETRY, "Retry startup") and ui.read(RETRY)["enabled"])
-        wait("visible startup failure and retry", observed)
+                    read_is(ui, RETRY, "Retry startup") and ui.read(RETRY)["enabled"] is True):
+                return startup_attempt(ui)
+            return False
+
+        before = wait("visible startup failure and retry", observed)
+        require(before[0] == 1, "fresh negative session did not begin at first startup attempt")
         ui.screenshot(artifacts / "failure.png")
         click(ui, RETRY)
-        time.sleep(1)
-        wait("failure remains visible after retry", observed)
+        def retried():
+            after = observed()
+            if not after or after == before:
+                return False
+            if reload_expected:
+                require(after[0] == 1 and after[1] != before[1],
+                        "broken module did not begin a new document startup")
+            else:
+                require(after[0] == before[0] + 1,
+                        "missing sidecar did not begin the next backend startup attempt")
+            return after
+        after = wait("new failed startup attempt after retry", retried)
         ui.screenshot(artifacts / "retry-failure.png")
-    return {"visible_failure": True, "retry_clicked": True, "failure_visible_after_retry": True}
+    return {"visible_failure": True, "retry_clicked": True, "failure_visible_after_retry": True,
+            "new_startup_attempt_observed": True, "retry_kind": "reload" if reload_expected else "backend",
+            "initial_attempt": {"number": before[0], "started_utc": before[1]},
+            "retried_attempt": {"number": after[0], "started_utc": after[1]}}
 
 
 def copy_missing_sidecar(binary, destination):
@@ -1009,12 +1040,14 @@ def run_matrix(args):
             stage = "broken-module"
             dest = evidence / stage
             dest.mkdir()
-            report["results"][stage] = run_negative(factory, binaries["broken"], fresh_profile(root, stage), dest)
+            report["results"][stage] = run_negative(factory, binaries["broken"], fresh_profile(root, stage), dest,
+                                                    reload_expected=True)
             stage = "missing-sidecar"
             dest = evidence / stage
             dest.mkdir()
             copy = copy_missing_sidecar(binaries["candidate"], root / ("Missing.app" if system == "macos" else "missing"))
-            report["results"][stage] = run_negative(factory, copy, fresh_profile(root, stage), dest)
+            report["results"][stage] = run_negative(factory, copy, fresh_profile(root, stage), dest,
+                                                    reload_expected=False)
             require(sha(sidecar(binaries["candidate"], "swarmcraft")) == records["candidate"]["files"]["swarmcraft"],
                     "original installed sidecar changed")
         report["complete"] = True
