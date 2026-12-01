@@ -3,12 +3,16 @@
 //! Anything hashed or signed is encoded with postcard and a domain separator.
 //! JSON is intentionally not used for canonical bytes.
 
+mod listing_metadata;
+pub use listing_metadata::{listing_language_tag, listing_region, new_listing_presentation, LISTING_REGIONS};
+
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const STORAGE_SCHEMA_VERSION: u16 = 1;
+pub const MAX_INVITE_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
 
 const WORLD_GENESIS_DOMAIN: &[u8] = b"swarmcraft/world-genesis/v1\0";
 pub const BLOB_HASH_DOMAIN: &[u8] = b"swarmcraft/blob/v1\0";
@@ -227,6 +231,11 @@ pub struct EpochRecordV1 {
 }
 
 impl EpochRecordV1 {
+    /// Hash of the complete signed epoch record, used by its successor.
+    pub fn record_hash(&self) -> Result<Hash32, ProtocolError> {
+        Ok(Hash32::from_domain_bytes(b"swarmcraft/epoch-record/v1\0", &postcard::to_allocvec(self)?))
+    }
+
     pub fn signing_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
         let unsigned = (
             self.protocol_version,
@@ -337,6 +346,11 @@ pub struct InviteV1 {
 }
 
 impl InviteV1 {
+    /// Exact signed bearer commitment; does not disclose the invitation token.
+    pub fn record_hash(&self) -> Result<Hash32, ProtocolError> {
+        Ok(Hash32::from_domain_bytes(b"swarmcraft/invite-record/v1\0", &postcard::to_allocvec(self)?))
+    }
+
     pub fn signing_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
         let unsigned = (
             self.protocol_version,

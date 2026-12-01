@@ -56,6 +56,13 @@ A replica accepts the lease only when protocol, membership, identity and generat
 
 The authority counts fresh acknowledgements from non-banned canonical members. A local `authority.permit` heartbeat is refreshed only while the required quorum is fresh.
 
+Acknowledgement freshness is measured from the outbound request's local
+monotonic send time, not the time its response arrives. A delayed response
+cannot restart a lease's freshness window. Current authority/generation and
+durable recovery fences are checked on acknowledgement; an old rejection
+cannot remove a newer unrelated acknowledgement. This is not a proof that a
+previous JVM has exited.
+
 The Fabric bridge watches this permit for multi-member worlds. If the permit stops changing, the Minecraft process is fenced and terminated rather than being allowed to continue writing as if it still held canonical authority.
 
 This permit is a local runtime enforcement mechanism. It does not replace the signed canonical epoch/lease state.
@@ -128,8 +135,8 @@ A recovery promise prevents a peer from later helping an older/incompatible roun
 Important properties:
 
 - the round is monotonic for the same recovery base;
-- a higher valid round can supersede an abandoned earlier candidate/round;
-- old rounds become stale once an intersecting majority has moved forward;
+- a higher valid round can renew the same candidate on the same canonical base, but cannot change an already promised candidate identity;
+- a voter rejects stale rounds; an already formed certificate is not proved absent merely by observing a higher round;
 - a ballot on a different canonical base is not interchangeable with the current recovery attempt;
 - votes are signed and bound to the ballot/candidate/round.
 
@@ -145,7 +152,61 @@ The runtime validates the certificate shape against canonical membership and ver
 
 The certificate is persisted **before** the new recovery epoch is promoted.
 
-That ordering matters: a crash after the certificate write but before epoch promotion can retry safely without granting an older recovery round authority.
+Production recovery vote writes, certificate staging and direct successor
+publication revalidate the exact signed predecessor, canonical snapshot
+manifest and signed membership under the storage world transaction lock.
+Ordinary new checkpoint, membership prepare/record/descriptor, and transfer
+writes refuse an unresolved future recovery promise under that same lock.
+Ordinary epoch publication also refuses a future durable vote or pending
+recovery certificate under the lock; it cannot bootstrap over surviving
+recovery evidence when the accepted epoch is missing. Exact replay of an
+already accepted ordinary epoch is not a new publication. This is a
+denial-only storage fence, not a new authority transition or a proof of
+old-writer quiescence.
+The checked publication path validates unique canonical voter signatures and
+the original majority threshold, and refuses to replace a different pending
+certificate. Local promotion additionally requires the candidate's exact
+durable vote in the certificate. Proof and successor publication are
+serialized; a crash between their durable writes leaves the proof staged.
+The caller still checks runtime eligibility, consent and payload integrity.
+A promise is consumed only after checking the actual signed accepted epoch
+and fencing token, and its exact signed bytes are archived before removal.
+These guards do not implement arbitrary conflicting-promise reconciliation,
+nor do they certify every non-recovery control transition or old-writer exit.
+
+A staged majority certificate also fences its predecessor on a replica that
+did not vote for it. The shared recovery-evidence check covers canonical
+checkpoint, configuration, membership, transfer, sleep and ordinary epoch
+writes, as well as daemon lease/permit and live freshness checks. An
+unaccepted observation cannot substitute for the actual accepted epoch.
+Ordinary production epoch publication checks the signed expected predecessor
+and exact next epoch/fence under the transaction lock; this is not a
+substitute for the caller's transition-specific authorization. With a pending
+certificate, only replay of the exact durable existing vote is idempotent;
+a new or higher-round vote cannot replace it. The candidate restores its
+exact durable self-vote and ballot, even without a staged certificate.
+A peer's authenticated rejection (including the maximum reported round)
+is an abstention for that request, not an instruction to raise the round
+or discard other voters' signed evidence. A delayed failure or refusal
+is scoped to the requesting peer and ballot hash. With no local durable
+promise a fresh candidate begins at round one; lost or conflicting
+history must not be repaired by guessing a larger round. Pending proofs
+still require an exact durable matching self-vote. Inconsistent or
+malformed evidence stays blocking. This prevents refusal-driven round
+churn; it does not bound storage growth from other signed higher-round
+requests or resolve a true incompatible quorum of durable votes.
+
+On source `63d0f4e`, all eight local consensus-process scenarios actually
+ran and passed, including the exact-certificate restart and three- and
+five-voter quorum recovery, with no capacity skips. The strict four-case
+runner retained case-specific markers, exit status and host memory samples.
+The runtime supervisor was intentionally omitted in these isolated debug
+process tests, not in production. This qualifies the local consensus
+scenarios, not real Minecraft termination, authenticated gameplay, or
+independent-host safety. See the continuation handoff for the raw evidence.
+
+
+That ordering matters: a crash after the certificate write but before epoch promotion can resume the exact durable signed ballot and certificate. The candidate still needs its matching local promise, the exact accepted predecessor, verified checkpoint, committed membership, visible quorum, runtime capability and local hosting consent. Every certificate signature is rechecked. Neither stored certificate presence nor restart grants a live permit.
 
 ---
 
@@ -184,15 +245,126 @@ This keeps three separate concepts distinct:
 
 ## What happens if the elected successor dies?
 
-This changed materially from v0.1.
+The current implementation deliberately locks an already accepted recovery
+value (candidate, key, canonical base and target generation), including when
+the candidate disappears. Raising the round does not authorize changing that
+value. The process-level `recovery_successor_dies` regression kills a candidate
+after it has persisted a majority certificate, verifies that another candidate
+cannot obtain a conflicting permit, restarts the certified candidate and
+requires the exact original certificate to be adopted. It does not demonstrate
+takeover by a different candidate while the certified one stays unavailable.
 
-The old preview could safely stall if a successor died after durable reservation but before recovery completed.
+Lease acknowledgement freshness is bound to the original local request send
+time, authority generation and exact signed membership record observed by the
+requester. The local publisher holds the canonical world transaction lock
+across its final durable-state checks and permit publication. It recounts
+authenticated acknowledgements after lock acquisition and again immediately
+before the visible heartbeat replacement (after staging and fsync). A denied
+replacement may advance the private counter floor, but cannot refresh the
+visible permit. A stale tick cannot erase a future signed recovery reservation;
+superseded reservation bytes are archived before removal. These checks are
+local serialization and freshness checks, not a signed remote roster receipt
+or proof of remote JVM termination. On the receive side, the acknowledgement
+and local monotonic lease observation are now serialized under the same
+world lock against durable recovery, membership, transfer and sleep decisions.
+The voter must be an actual active signed member. A replica whose membership
+has not yet promoted may acknowledge the exact accepted successor only from
+its signed immediate predecessor roster: for Recovery, the original signed
+majority proof must match that roster; a changed ordinary authority must
+match the committed signed transfer. This catch-up allowance does not permit
+local runtime publication before the roster has promoted. The clock check immediately before rename
+does not bound arbitrary operating-system scheduling or filesystem delays.
 
-Current 0.2.x recovery uses monotonic ballots/promises. If an earlier recovery attempt is abandoned, a later valid candidate can propose a **strictly higher round on the same canonical base** and collect a new majority certificate.
+A durable vote for the next generation also fences renewal of the predecessor's
+authority lease, even after voter restart. A dissenting voter does not count
+toward an old-generation lease or fresh game-route proof; independently signed
+majorities are still required. Corrupt or unreadable promises deny renewal.
 
-Majority intersection plus durable promises prevents the abandoned older round from later becoming valid again after an intersecting quorum has advanced.
+### Incomplete competing promises — unresolved boundary
 
-This behavior is covered by the process-level `recovery_successor_dies` acceptance test and is treated as a permanent regression gate.
+An interrupted election can persist minority promises without a locally
+available complete certificate. Absence of a certificate on the observing
+device does not prove that another device never collected one. In a three-voter
+world, for example, A's vote for candidate X may be the only such vote, or B
+may already have signed X as well. A cannot distinguish those histories by
+waiting for a timeout. Clearing its vote or allowing a new candidate at a
+higher round could destroy the majority-intersection protection.
+
+A safe continuation must distinguish a known certified value from an election
+for which no certificate can possibly exist. This requires a separately
+reviewed, durably recorded and authenticated reconciliation protocol; a new
+round, missing file, stale status, disconnected candidate or clock timeout is
+not such evidence. Direct recovery and verified historical replay support narrow adoption of a
+known, independently verified majority certificate over an exact-base minority
+promise. The local signed vote remains immutable and is archived before removal
+after durable publication. The certificate must bind the same predecessor,
+checkpoint and original signed voter set; a different-candidate promise must
+not belong to a voter included in the competing certificate. This does not
+authorize a new vote, arbitrary conflict resolution, or takeover without a
+known certificate.
+
+Immutable authority and membership history now uses a shared exact-or-absent
+publication boundary. New archives are staged and synchronized before rename;
+an exact existing record is re-synchronized, including its enclosing directory
+and containing namespace, before a caller may replace or retire live state.
+An existing mismatched record or linked archive namespace is refused, not
+repaired by replacement. This also applies to first-contact publication's
+exact intent and prerequisite records. Membership certificate history no longer
+writes partial records directly to final archive names. The world lock
+serializes supported writers. On Unix the file and directory synchronization
+is explicit; Windows continues to use write-through rename and file flushing,
+not a claimed equivalent directory-fsync guarantee. Actual sudden-power-loss
+and native filesystem behavior remain separate qualification.
+
+Exact recovery-vote retries and candidate restart confirmation now recheck
+the stored promise under the canonical base lock and require the file and
+directory synchronization boundary to succeed. Confirmation cannot create a
+missing promise or replace another ballot. Local candidate certificate
+staging also confirms its exact self-vote; a retry of an already staged exact
+proof re-synchronizes its existing slot(s) before epoch publication.
+This addresses the visible-rename/failed-directory-sync window in these
+recovery paths; it is not a blanket proof of every control-record replay,
+native power-loss qualification or remote runtime quiescence.
+
+Same-value higher-round votes now preserve the exact previous live promise
+in the existing content-addressed recovery-promise history before replacing
+it. The same world transaction holds through archive and replacement.
+An exact archive replay confirms the archive directory synchronization before
+proceeding; conflicting bytes or storage failure leave the live vote/fence
+in place. Exact same-round replay requires the same ballot and voter bytes.
+This retains historical signed evidence prospectively; it does not reconstruct
+votes overwritten by older versions, establish that a missing vote never
+existed, or change certificate adoption rules. Each replacement retains
+another history record; bounded growth/retention and round-churn policy
+remain separate work. Never discard evidence merely to restore liveness.
+
+A separately scoped [certificate-exclusion reference](rfcs/recovery-certificate-exclusion.md)
+now specifies a conservative bound over irreversible frozen reports from the
+original voter set, including all missing voters and superseded rounds. Its
+finite model validates one possible no-known-certificate path under a fixed
+canonical base and ideal durable authenticated journals. It does not implement
+production freeze records, a new voting phase, mixed-version fencing or
+old-writer quiescence, and does not authorize clearing real promises.
+
+Before activating a reconciliation transition, independently verify:
+
+- one exact predecessor, checkpoint, signed voter set, generation and value;
+- non-equivocating durable votes and proof that previously issued votes cannot
+  form a competing certificate, including votes from unavailable peers;
+- serialization of snapshot publication, membership/transfer preparation and
+  recovery promises under the appropriate canonical transaction boundaries;
+- old-writer quiescence: voter lease expiry is not by itself proof of managed
+  Minecraft process exit, and delayed lease responses and permit watchdog
+  timing must be included in the proof;
+- preservation of signed evidence across interruption/restart and authenticated
+  replay, with no automatic timeout clearing or mixed-version bypass;
+- full negative process tests and independent real-machine partition,
+  predecessor-exit and saved-marker acceptance.
+
+Until that protocol is qualified, retain conflicting promises, withhold
+uncertified authority and offer the separately documented verified
+recovered-copy workflow when it applies. It creates a different private world,
+not a takeover of the original.
 
 ---
 

@@ -88,7 +88,7 @@ fn hosting_capacity_for_process_test() -> bool {
 }
 
 fn peer_fixture() -> PeerFixture {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
     let paths = DataPaths::from_root(temp.path().join("data"));
     let storage = Storage::open(paths.root.clone()).unwrap();
     let identity = PeerIdentity::load_or_create(&paths).unwrap();
@@ -101,7 +101,11 @@ fn transport_address(peer: &PeerFixture) -> String {
     format!("/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{}", peer.port, peer.transport_peer)
 }
 
-fn spawn_daemon(peer: &PeerFixture, bootstraps: &[String]) -> ManagedChild {
+fn spawn_daemon(peer: &PeerFixture, application_peers: &[String]) -> ManagedChild {
+    spawn_daemon_profile(peer, application_peers, false)
+}
+
+fn spawn_daemon_profile(peer: &PeerFixture, application_peers: &[String], replica_only: bool) -> ManagedChild {
     let mut command = Command::new(env!("CARGO_BIN_EXE_swarmcraft"));
     command
         .arg("--data-dir")
@@ -110,10 +114,15 @@ fn spawn_daemon(peer: &PeerFixture, bootstraps: &[String]) -> ManagedChild {
         .arg("--listen")
         .arg(format!("/ip4/127.0.0.1/udp/{}/quic-v1", peer.port))
         .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
+        .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    if !bootstraps.is_empty() {
-        command.env("SWARMCRAFT_BOOTSTRAP", bootstraps.join(","));
+    if replica_only {
+        command.arg("--replica-only");
+    }
+    // These are world voters, NOT bootstrap infrastructure. Bootstrap peers
+    // intentionally do not receive authenticated application PeerHello.
+    for address in application_peers {
+        command.arg("--peer").arg(address);
     }
     ManagedChild(command.spawn().unwrap())
 }
@@ -216,7 +225,7 @@ fn runtime_ready(peer: &PeerFixture, world: WorldId, endpoint: &str, trigger: Mi
 fn write_mock_java(path: &Path) {
     fs::write(
         path,
-        r#"#!/usr/bin/env python3
+        r##"#!/usr/bin/env python3
 import os
 import pathlib
 import socket
@@ -236,6 +245,17 @@ pathlib.Path(world, "swarmcraft-migration-smoke.txt").write_text("started-after-
 def encoded(value):
     return value.encode("utf-8").hex()
 
+# The supervisor requires an actually listening private Minecraft socket;
+# no WORLD_INFO frame alone constitutes a successful Java server startup.
+properties = dict(line.split("=", 1) for line in pathlib.Path("server.properties").read_text(encoding="utf-8").splitlines() if "=" in line and not line.startswith("#"))
+assert properties["server-ip"] == "127.0.0.1"
+assert properties["online-mode"] == "true"
+assert properties["enable-rcon"] == "false"
+assert properties["enable-query"] == "false"
+game_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+game_listener.bind(("127.0.0.1", int(properties["server-port"])))
+game_listener.listen(4)
+
 with socket.create_connection((host, port), timeout=5) as connection:
     writer = connection.makefile("w", encoding="utf-8", newline="\n")
     writer.write("AUTH\t" + token + "\n")
@@ -244,7 +264,7 @@ with socket.create_connection((host, port), timeout=5) as connection:
     reader = connection.makefile("r", encoding="utf-8")
     while reader.readline():
         pass
-"#,
+"##,
     )
     .unwrap();
     let mut permissions = fs::metadata(path).unwrap().permissions();
@@ -254,6 +274,9 @@ with socket.create_connection((host, port), timeout=5) as connection:
 
 #[test]
 fn hard_kill_recovers_one_authority_and_stale_peer_resyncs() {
+    #[cfg(target_os = "linux")]
+    swarm_cli::runtime_process_guard::inspect_account_hosting_ownership()
+        .expect("runtime process gate blocked by account ownership; use an isolated test host");
     if !hosting_capacity_for_process_test() {
         return;
     }
@@ -396,7 +419,7 @@ fn hard_kill_recovers_one_authority_and_stale_peer_resyncs() {
 
     let mut daemon_a = spawn_daemon(&a, &[]);
     thread::sleep(Duration::from_secs(1));
-    let _daemon_b = spawn_daemon(&b, std::slice::from_ref(&a_addr));
+    let _daemon_b = spawn_daemon_profile(&b, std::slice::from_ref(&a_addr), true);
     thread::sleep(Duration::from_secs(1));
     let _daemon_c = spawn_daemon(&c, &[a_addr.clone(), b_addr.clone()]);
 
@@ -435,6 +458,15 @@ fn hard_kill_recovers_one_authority_and_stale_peer_resyncs() {
             .is_some_and(|(epoch, fencing, heartbeat)| epoch == 2 && fencing == 2 && heartbeat >= 2)
     });
     assert!(permit_generation(loser, world).is_none());
+    assert!(swarm_cli::hosting_budget::hosting_profile_guard(&b.paths).is_err());
+    assert!(!b.paths.root.join("runtime").join(world.to_hex()).exists());
+    assert!(b
+        .storage
+        .load_recovery_certificate(world)
+        .unwrap()
+        .votes
+        .iter()
+        .any(|vote| vote.voter_peer_id == b.identity.peer_id()));
     wait_until("recovered authority runtime ready", Duration::from_secs(30), || {
         runtime_ready(winner, world, winner_endpoint, MigrationTrigger::AutomaticRecovery)
     });
@@ -498,7 +530,7 @@ fn hard_kill_recovers_one_authority_and_stale_peer_resyncs() {
     }
     request_world_wake(&c.paths, &c.storage, world).unwrap();
 
-    let _wake_voter = spawn_daemon(&b, &[]);
+    let _wake_voter = spawn_daemon_profile(&b, &[], true);
     thread::sleep(Duration::from_secs(1));
     let _wake_authority = spawn_daemon(&c, std::slice::from_ref(&b_addr));
 
@@ -518,6 +550,15 @@ fn hard_kill_recovers_one_authority_and_stale_peer_resyncs() {
             .is_some_and(|(epoch, fencing, heartbeat)| epoch == 3 && fencing == 3 && heartbeat >= 2)
     });
     assert!(permit_generation(&b, world).is_none());
+    assert!(swarm_cli::hosting_budget::hosting_profile_guard(&b.paths).is_err());
+    assert!(!b.paths.root.join("runtime").join(world.to_hex()).exists());
+    assert!(b
+        .storage
+        .load_recovery_certificate(world)
+        .unwrap()
+        .votes
+        .iter()
+        .any(|vote| vote.voter_peer_id == b.identity.peer_id()));
     wait_until("woken authority runtime ready", Duration::from_secs(30), || {
         runtime_ready(&c, world, "carol.test:25565", MigrationTrigger::WorldWake)
     });

@@ -13,6 +13,7 @@ path = "src/root.rs"
 blake3.workspace = true
 directories.workspace = true
 ed25519-dalek.workspace = true
+getrandom.workspace = true
 postcard.workspace = true
 rand_core.workspace = true
 serde.workspace = true
@@ -20,4 +21,5 @@ thiserror.workspace = true
 swarm-protocol = { path = "../swarm-protocol" }
 
 [dev-dependencies]
+swarm-consensus = { path = "../swarm-consensus" }
 tempfile.workspace = true

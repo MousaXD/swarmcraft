@@ -3,13 +3,14 @@
 use crate::transaction::durable_atomic_write;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 use swarm_protocol::{
     BlobDescriptor, BlobEncoding, Hash32, PeerId, SnapshotManifestV1, WorldGenesisV1, WorldId, BLOB_HASH_DOMAIN,
-    STORAGE_SCHEMA_VERSION,
 };
 use thiserror::Error;
 use walkdir::WalkDir;
@@ -24,6 +25,14 @@ pub enum StorageError {
         #[source]
         source: std::io::Error,
     },
+    #[error("storage payload paused: {detail}")]
+    StoragePressure { detail: String },
+    #[error("incompatible SwarmCraft profile: {detail}; do not downgrade live data; preserve the profile and consult docs/PROFILE_UPGRADE.md")]
+    IncompatibleProfile { detail: String },
+    #[error("unsupported storage schema {found}; this build supports {supported}; preserve this profile and use a compatible build or verified data-only export")]
+    UnsupportedStorageSchema { found: u16, supported: u16 },
+    #[error("invalid local replica policy: {0}")]
+    InvalidReplicaPolicy(&'static str),
     #[error("snapshot source is not a directory: {0}")]
     SourceNotDirectory(PathBuf),
     #[error("symlinks are not allowed in snapshots: {0}")]
@@ -54,6 +63,10 @@ pub enum StorageError {
     CanonicalHeadMismatch { world: WorldId, snapshot_number: u64 },
     #[error("snapshot commit for world {world} snapshot #{snapshot_number} was interrupted and requires recovery")]
     SnapshotCommitIncomplete { world: WorldId, snapshot_number: u64 },
+    #[error("stale replica publication for world {0} is incomplete; live control is fenced")]
+    StaleReplayPublicationIncomplete(WorldId),
+    #[error("crash-retired authority for world {0} is replaying certified history; live control is fenced")]
+    CrashRetirementReplayIncomplete(WorldId),
     #[error("uncommitted snapshot #{snapshot_number} exists above the canonical head for world {world}")]
     UncommittedSnapshotOrphan { world: WorldId, snapshot_number: u64 },
     #[error("snapshot #{snapshot_number} does not directly extend the canonical snapshot head")]
@@ -76,6 +89,12 @@ pub enum StorageError {
     WorldNotFound(WorldId),
     #[error("world metadata is inconsistent with its directory")]
     WorldMetadataMismatch,
+    #[error("invite revoked by its issuer")]
+    InviteRevoked,
+    #[error("invite expired or its lifetime is invalid")]
+    InviteExpired,
+    #[error("a membership transition is durably prepared; revocation cannot cancel a pending quorum decision")]
+    InviteRevocationPrepared,
     #[error("snapshot protocol version {0} is unsupported")]
     UnsupportedProtocol(u16),
     #[error("decode failed: {0}")]
@@ -84,6 +103,22 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Protocol(#[from] swarm_protocol::ProtocolError),
+}
+
+impl StorageError {
+    pub fn is_storage_pressure(&self) -> bool {
+        match self {
+            Self::StoragePressure { .. } => true,
+            Self::Io { source, .. } => {
+                source.kind() == std::io::ErrorKind::StorageFull
+                    || source
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<Self>())
+                        .is_some_and(Self::is_storage_pressure)
+            }
+            _ => false,
+        }
+    }
 }
 
 fn io_error(path: impl Into<PathBuf>, source: std::io::Error) -> StorageError {
@@ -112,18 +147,72 @@ pub struct SnapshotContext {
 #[derive(Debug, Clone)]
 pub struct Storage {
     root: PathBuf,
+    // Process-local, bounded memoization of successful canonical epoch
+    // durability barriers. This is not a signature or authority cache.
+    epoch_confirmations: Arc<Mutex<BTreeMap<WorldId, Hash32>>>,
+    // Successful exact head + required marker barriers, never a cache of
+    // manifest validity. Every read still checks both records and the target.
+    canonical_head_confirmations: Arc<Mutex<BTreeMap<WorldId, Hash32>>>,
 }
 
 impl Storage {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StorageError> {
-        let this = Self { root: root.into() };
-        fs::create_dir_all(this.worlds_dir()).map_err(|error| io_error(this.worlds_dir(), error))?;
+        let this = Self {
+            root: root.into(),
+            epoch_confirmations: Arc::default(),
+            canonical_head_confirmations: Arc::default(),
+        };
+        crate::profile::activate(&this.root)?;
+        // The data root can later contain authority permits and local
+        // identities. Do not create it group-writable under umask 0002.
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(this.worlds_dir()).map_err(|error| io_error(this.worlds_dir(), error))?;
         this.recover_abandoned_snapshot_publications()?;
         Ok(this)
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(crate) fn epoch_confirmed(&self, world: WorldId, digest: Hash32) -> bool {
+        self.epoch_confirmations.lock().is_ok_and(|cache| cache.get(&world) == Some(&digest))
+    }
+
+    pub(crate) fn remember_epoch_confirmation(&self, world: WorldId, digest: Hash32) {
+        if let Ok(mut cache) = self.epoch_confirmations.lock() {
+            const MAX_CONFIRMED_WORLDS: usize = 128;
+            if cache.len() >= MAX_CONFIRMED_WORLDS && !cache.contains_key(&world) {
+                cache.clear();
+            }
+            cache.insert(world, digest);
+        }
+    }
+
+    pub(crate) fn canonical_head_confirmed(&self, world: WorldId, digest: Hash32) -> bool {
+        self.canonical_head_confirmations.lock().is_ok_and(|cache| cache.get(&world) == Some(&digest))
+    }
+
+    pub(crate) fn forget_canonical_head_confirmation(&self, world: WorldId) {
+        if let Ok(mut cache) = self.canonical_head_confirmations.lock() {
+            cache.remove(&world);
+        }
+    }
+
+    pub(crate) fn remember_canonical_head_confirmation(&self, world: WorldId, digest: Hash32) {
+        if let Ok(mut cache) = self.canonical_head_confirmations.lock() {
+            const MAX_CONFIRMED_WORLDS: usize = 128;
+            if cache.len() >= MAX_CONFIRMED_WORLDS && !cache.contains_key(&world) {
+                cache.clear();
+            }
+            cache.insert(world, digest);
+        }
     }
 
     pub fn worlds_dir(&self) -> PathBuf {
@@ -147,9 +236,8 @@ impl Storage {
     }
 
     pub fn create_world(&self, metadata: &WorldMetadataV1) -> Result<(), StorageError> {
-        if metadata.storage_schema_version != STORAGE_SCHEMA_VERSION
-            || metadata.genesis.world_id()? != metadata.world_id
-        {
+        crate::profile::validate_world_schema(metadata.storage_schema_version, metadata.genesis.protocol_version)?;
+        if metadata.genesis.world_id()? != metadata.world_id {
             return Err(StorageError::WorldMetadataMismatch);
         }
         for dir in [
@@ -169,11 +257,12 @@ impl Storage {
 
     pub fn load_world(&self, world: WorldId) -> Result<WorldMetadataV1, StorageError> {
         let path = self.metadata_dir(world).join("world.json");
-        if !path.exists() {
+        if !crate::transaction::canonical_file_exists(&path)? {
             return Err(StorageError::WorldNotFound(world));
         }
-        let bytes = fs::read(&path).map_err(|error| io_error(&path, error))?;
+        let bytes = crate::transaction::read_canonical_file(&path)?;
         let metadata: WorldMetadataV1 = serde_json::from_slice(&bytes)?;
+        crate::profile::validate_world_schema(metadata.storage_schema_version, metadata.genesis.protocol_version)?;
         if metadata.world_id != world || metadata.genesis.world_id()? != world {
             return Err(StorageError::WorldMetadataMismatch);
         }
@@ -193,8 +282,13 @@ impl Storage {
             let Ok(world) = entry.file_name().to_string_lossy().parse::<WorldId>() else {
                 continue;
             };
-            if let Ok(metadata) = self.load_world(world) {
-                worlds.push(metadata);
+            match self.load_world(world) {
+                Ok(metadata) => worlds.push(metadata),
+                Err(error @ (StorageError::UnsupportedStorageSchema { .. } | StorageError::UnsupportedProtocol(_))) => {
+                    return Err(error)
+                }
+                // Unpublished/incomplete world directories are not selectable.
+                Err(_) => {}
             }
         }
         worlds
@@ -214,7 +308,10 @@ impl Storage {
             encoding: BlobEncoding::Zstd,
         };
         let path = self.blob_path(world, hash, BlobEncoding::Zstd);
+        let _gc = self.lock_blob_gc_for_snapshot_commit(world)?;
+        let budget = self.begin_blob_write(world)?;
         if !path.exists() {
+            budget.require(encoded.len() as u64)?;
             durable_atomic_write(&path, &encoded)?;
         }
         Ok(descriptor)
@@ -284,19 +381,24 @@ impl Storage {
     }
 
     pub fn load_snapshot(&self, world: WorldId, number: u64) -> Result<SnapshotManifestV1, StorageError> {
+        let _guard = self.lock_world_transaction(world)?;
         let manifest = self.load_snapshot_file_unchecked(world, number)?;
-        self.validate_canonical_snapshot_namespace(world)?;
+        let head = self.load_or_initialize_canonical_head_locked(world)?;
+        self.validate_no_orphan_manifests_locked(world, head.head)?;
         Ok(manifest)
     }
 
     pub fn list_snapshots(&self, world: WorldId) -> Result<Vec<SnapshotManifestV1>, StorageError> {
-        self.validate_canonical_snapshot_namespace(world)?;
+        let _guard = self.lock_world_transaction(world)?;
+        let head = self.load_or_initialize_canonical_head_locked(world)?;
+        self.validate_no_orphan_manifests_locked(world, head.head)?;
         self.raw_snapshot_manifests(world)
     }
 
     pub fn latest_snapshot(&self, world: WorldId) -> Result<Option<SnapshotManifestV1>, StorageError> {
-        self.validate_canonical_snapshot_namespace(world)?;
-        let head = self.canonical_snapshot_head(world)?;
+        let _guard = self.lock_world_transaction(world)?;
+        let head = self.load_or_initialize_canonical_head_locked(world)?;
+        self.validate_no_orphan_manifests_locked(world, head.head)?;
         head.head.map(|reference| self.load_snapshot_file_unchecked(world, reference.snapshot_number)).transpose()
     }
 

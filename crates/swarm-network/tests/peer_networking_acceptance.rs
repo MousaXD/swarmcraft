@@ -1,5 +1,5 @@
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::time::Duration;
 use swarm_network::{
     generate_transport_key, load_or_create_transport_key, ConnectivityIssueKindV1, NetworkEvent, SwarmNode,
@@ -80,8 +80,8 @@ async fn hard_reconnect_preserves_transport_identity_and_authenticated_requests(
     let transport_a_path = temp.path().join("a/transport.key");
     let transport_b_path = temp.path().join("b/transport.key");
 
-    let app_key_a = SigningKey::generate(&mut OsRng);
-    let app_key_b = SigningKey::generate(&mut OsRng);
+    let app_key_a = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let app_key_b = SigningKey::generate(&mut UnwrapErr(SysRng));
     let hello_a = signed_hello(&app_key_a, 1);
     let hello_b = signed_hello(&app_key_b, 2);
     let app_a = hello_a.peer_id;
@@ -106,8 +106,14 @@ async fn hard_reconnect_preserves_transport_identity_and_authenticated_requests(
     .await
     .expect("node A should listen");
 
+    let listen_address = format!("{listen_address}/p2p/{transport_a}").parse::<libp2p::Multiaddr>().unwrap();
+    // Repeated explicit hints must coalesce while a connection is pending
+    // and must not invalidate the established application proof.
+    node_b.dial(listen_address.clone()).unwrap();
     node_b.dial(listen_address.clone()).unwrap();
     wait_for_authentication(&mut node_a, &mut node_b, app_a, app_b).await;
+    node_b.dial(listen_address.clone()).unwrap();
+    assert_eq!(node_b.application_peer(&transport_a), Some(app_a));
     assert_ping_round_trip(&mut node_b, &mut node_a, transport_a).await;
 
     // Simulate a hard peer restart. Do not drain node A's disconnect event first: the
@@ -125,8 +131,55 @@ async fn hard_reconnect_preserves_transport_identity_and_authenticated_requests(
 }
 
 #[tokio::test]
+async fn simultaneous_direct_dials_settle_to_mutually_authenticated_transport() {
+    let app_key_a = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let app_key_b = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let hello_a = signed_hello(&app_key_a, 10);
+    let hello_b = signed_hello(&app_key_b, 11);
+    let app_a = hello_a.peer_id;
+    let app_b = hello_b.peer_id;
+    let mut a = SwarmNode::new(generate_transport_key(), hello_a, app_key_a).unwrap();
+    let mut b = SwarmNode::new(generate_transport_key(), hello_b, app_key_b).unwrap();
+    let transport_a = a.local_transport_peer_id();
+    let transport_b = b.local_transport_peer_id();
+    a.listen("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()).unwrap();
+    b.listen("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()).unwrap();
+    let (address_a, address_b) = timeout(Duration::from_secs(10), async {
+        let mut address_a = None;
+        let mut address_b = None;
+        while address_a.is_none() || address_b.is_none() {
+            tokio::select! {
+                event = a.next_event(), if address_a.is_none() => {
+                    if let NetworkEvent::Listening { address } = event.unwrap() {
+                        address_a = Some(address);
+                    }
+                }
+                event = b.next_event(), if address_b.is_none() => {
+                    if let NetworkEvent::Listening { address } = event.unwrap() {
+                        address_b = Some(address);
+                    }
+                }
+            }
+        }
+        (address_a.unwrap(), address_b.unwrap())
+    })
+    .await
+    .expect("both transport listeners should start");
+
+    // Initiate both physical dials before either SwarmNode event loop is
+    // polled. Neither dial is a recovery retry or a relayed path upgrade.
+    a.dial_known_peer(transport_b, address_b).unwrap();
+    b.dial_known_peer(transport_a, address_a).unwrap();
+    wait_for_authentication(&mut a, &mut b, app_a, app_b).await;
+    assert_eq!(a.application_peer(&transport_b), Some(app_b));
+    assert_eq!(b.application_peer(&transport_a), Some(app_a));
+    assert_ping_round_trip(&mut a, &mut b, transport_b).await;
+    assert_ping_round_trip(&mut b, &mut a, transport_a).await;
+}
+
+#[tokio::test]
 async fn invalid_bootstrap_address_is_rejected_and_diagnosed() {
-    let app_key = SigningKey::generate(&mut OsRng);
+    let app_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let hello = signed_hello(&app_key, 9);
     let mut node = SwarmNode::new(generate_transport_key(), hello, app_key.clone()).unwrap();
     let invalid_bootstrap = "/ip4/127.0.0.1/udp/4001/quic-v1".parse().unwrap();

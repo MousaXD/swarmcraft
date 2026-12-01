@@ -1,12 +1,12 @@
 use crate::{
     portable::{validate_manifest_paths, validate_portable_path},
     retention::SnapshotPublicationLease,
-    transaction::{create_unique_temp, durable_atomic_write, durable_remove, sync_parent},
+    transaction::{canonical_file_exists, create_unique_temp, durable_atomic_write, durable_remove, sync_parent},
     SnapshotCommitFence, SnapshotContext, Storage, StorageError,
 };
 use std::{
     any::Any,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
     ops::{Deref, DerefMut},
@@ -155,9 +155,13 @@ impl Storage {
         let world = lease.world();
         let blob_dir = self.world_dir(world).join("blobs");
         fs::create_dir_all(&blob_dir).map_err(|error| io_error(&blob_dir, error))?;
+        let budget = self.begin_blob_write(world)?;
         let (temporary_path, temporary_file) = create_unique_temp(&blob_dir, "blob", "zst")?;
-        let mut encoder =
-            zstd::stream::write::Encoder::new(temporary_file, 3).map_err(|error| io_error(&temporary_path, error))?;
+        // A denied or failed compression owns only this unique temp file.
+        // Never leave an ENOSPC/quota failure accumulating abandoned scratch.
+        let _temporary_cleanup = RemoveOwnedTemp(temporary_path.clone());
+        let mut encoder = zstd::stream::write::Encoder::new(budget.writer(temporary_file), 3)
+            .map_err(|error| io_error(&temporary_path, error))?;
         let mut input = File::open(source).map_err(|error| io_error(source, error))?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(BLOB_HASH_DOMAIN);
@@ -175,13 +179,20 @@ impl Storage {
                 uncompressed_size.checked_add(read as u64).ok_or(StorageError::SnapshotNumberExhausted)?;
         }
 
-        let encoded_file = encoder.finish().map_err(|error| io_error(&temporary_path, error))?;
+        let encoded_file = encoder.finish().map_err(|error| io_error(&temporary_path, error))?.into_file();
         encoded_file.sync_all().map_err(|error| io_error(&temporary_path, error))?;
         let encoded_size = encoded_file.metadata().map_err(|error| io_error(&temporary_path, error))?.len();
         drop(encoded_file);
+        // The temp file is included in future usage scans; release admission
+        // before pinning (GC -> world transaction remains the lock order).
+        drop(budget);
 
         let hash = Hash32(*hasher.finalize().as_bytes());
         lease.pin_hash(hash)?;
+        // The pin protects this hash from collection. Keep the namespace
+        // lock for complete-path selection and promotion as well, so a
+        // concurrent manifest cannot verify a file we are about to replace.
+        let gc_guard = self.lock_blob_gc_for_snapshot_commit(world)?;
         let mut descriptor = BlobDescriptor { hash, uncompressed_size, encoded_size, encoding: BlobEncoding::Zstd };
         let final_path = blob_path(self, world, &descriptor);
 
@@ -190,6 +201,7 @@ impl Storage {
             let existing = BlobDescriptor { encoded_size: existing_size, ..descriptor.clone() };
             if verify_encoded_blob_streaming(&final_path, &existing).is_ok() {
                 remove_if_present(&temporary_path)?;
+                drop(gc_guard);
                 test_after_complete_blob_published(world);
                 return Ok(existing);
             }
@@ -203,6 +215,7 @@ impl Storage {
                 let existing = BlobDescriptor { encoded_size: existing_size, ..descriptor.clone() };
                 if verify_encoded_blob_streaming(&final_path, &existing).is_ok() {
                     remove_if_present(&temporary_path)?;
+                    drop(gc_guard);
                     test_after_complete_blob_published(world);
                     return Ok(existing);
                 }
@@ -212,6 +225,7 @@ impl Storage {
         }
         sync_parent(&blob_dir)?;
         descriptor.encoded_size = fs::metadata(&final_path).map_err(|error| io_error(&final_path, error))?.len();
+        drop(gc_guard);
         test_after_complete_blob_published(world);
         Ok(descriptor)
     }
@@ -228,8 +242,56 @@ impl Storage {
         Ok(())
     }
 
+    /// Confirm the exact payloads before a canonical manifest or replica
+    /// receipt can be published. The caller holds the complete-blob GC
+    /// namespace lock, shared by cooperating final payload writers and
+    /// cleanup. No authority/world lock is held during this streaming scan.
+    /// A matching blob left visible by a failed rename sync is not enough.
+    fn confirm_snapshot_payloads_locked(&self, manifest: &SnapshotManifestV1) -> Result<(), StorageError> {
+        let world_dir = self.world_dir(manifest.world_id);
+        let blob_dir = world_dir.join("blobs");
+        if !manifest.entries.is_empty() {
+            let metadata = fs::symlink_metadata(&blob_dir).map_err(|error| io_error(&blob_dir, error))?;
+            if metadata.file_type().is_symlink() {
+                return Err(StorageError::SymlinkUnsupported(blob_dir));
+            }
+            if !metadata.is_dir() {
+                return Err(StorageError::WorldMetadataMismatch);
+            }
+        }
+        let mut confirmed = BTreeMap::<PathBuf, &BlobDescriptor>::new();
+        for entry in &manifest.entries {
+            let path = blob_path(self, manifest.world_id, &entry.blob);
+            if let Some(previous) = confirmed.get(&path) {
+                if *previous != &entry.blob {
+                    return Err(StorageError::BlobCorrupt(entry.blob.hash));
+                }
+                continue;
+            }
+            if !canonical_file_exists(&path)? {
+                return Err(StorageError::BlobCorrupt(entry.blob.hash));
+            }
+            // Verify and sync the same file handle, without allocating
+            // payload-sized buffers or replacing the accepted bytes.
+            #[cfg(windows)]
+            let file = fs::OpenOptions::new().read(true).write(true).open(&path);
+            #[cfg(not(windows))]
+            let file = File::open(&path);
+            let file = file.map_err(|error| io_error(&path, error))?;
+            verify_encoded_blob_file(&file, &path, &entry.blob)?;
+            file.sync_all().map_err(|error| io_error(&path, error))?;
+            confirmed.insert(path, &entry.blob);
+        }
+        if !confirmed.is_empty() {
+            sync_parent(&blob_dir)?;
+        }
+        // Also persist the containing namespace (including a newly
+        // created blobs or snapshots directory) before the commit intent.
+        sync_parent(&world_dir)
+    }
+
     pub fn commit_snapshot_streaming<T: SnapshotCommitInput>(&self, target: &T) -> Result<(), StorageError> {
-        self.commit_snapshot_streaming_inner(target, None)
+        self.commit_snapshot_streaming_inner(target, None, None)
     }
 
     pub fn commit_snapshot_fenced<T: SnapshotCommitInput>(
@@ -237,13 +299,28 @@ impl Storage {
         target: &T,
         fence: SnapshotCommitFence,
     ) -> Result<(), StorageError> {
-        self.commit_snapshot_streaming_inner(target, Some(fence))
+        self.commit_snapshot_streaming_inner(target, Some(fence), None)
+    }
+
+    /// Publish an ordinary, already authenticated replica only if the
+    /// exact previously verified membership and generation still hold
+    /// under the canonical transaction lock. Never installs control state.
+    pub fn commit_replica_snapshot_fenced(
+        &self,
+        manifest: &SnapshotManifestV1,
+        fence: SnapshotCommitFence,
+        epoch_hash: Hash32,
+        membership_hash: Hash32,
+        recipient: swarm_protocol::PeerId,
+    ) -> Result<(), StorageError> {
+        self.commit_snapshot_streaming_inner(manifest, Some(fence), Some((epoch_hash, membership_hash, recipient)))
     }
 
     fn commit_snapshot_streaming_inner<T: SnapshotCommitInput>(
         &self,
         target: &T,
         fence: Option<SnapshotCommitFence>,
+        replica_membership: Option<(Hash32, Hash32, swarm_protocol::PeerId)>,
     ) -> Result<(), StorageError> {
         let manifest = target.snapshot_manifest();
         let publication = (target as &dyn Any).downcast_ref::<SnapshotPublication>();
@@ -261,7 +338,7 @@ impl Storage {
             }
         }
 
-        self.verify_snapshot_streaming(manifest)?;
+        validate_manifest_shape(manifest)?;
         let snapshots = self.world_dir(manifest.world_id).join("snapshots");
         fs::create_dir_all(&snapshots).map_err(|error| io_error(&snapshots, error))?;
         let path = snapshots.join(format!("{:020}.postcard", manifest.snapshot_number));
@@ -274,12 +351,20 @@ impl Storage {
         // absent before commit, but after the first publishes the exact manifest
         // the second must become an idempotent success rather than a history conflict.
         let _gc_guard = self.lock_blob_gc_for_snapshot_commit(manifest.world_id)?;
+        self.confirm_snapshot_payloads_locked(manifest)?;
+        let world_guard = self.lock_world_transaction(manifest.world_id)?;
 
         // Exact historical duplicates are idempotent, but a numbered slot is
         // immutable forever once present. Validate the canonical namespace first
         // so an interrupted orphan above the head can never be blessed as a duplicate.
-        if path.exists() {
-            self.validate_canonical_snapshot_namespace(manifest.world_id)?;
+        if canonical_file_exists(&path)? {
+            // A pull publication is a fenced direct extension, not a generic
+            // historical duplicate. A racing commit must be renegotiated;
+            // never report success through the unfenced idempotent path.
+            if replica_membership.is_some() {
+                return Err(StorageError::SnapshotHistoryConflict { snapshot_number: manifest.snapshot_number });
+            }
+            self.validate_canonical_snapshot_namespace_locked(manifest.world_id)?;
             let existing = self.load_snapshot_file_unchecked(manifest.world_id, manifest.snapshot_number)?;
             let existing_hash = existing.manifest_hash()?;
             if existing_hash != attempted_hash {
@@ -297,7 +382,11 @@ impl Storage {
         }
 
         let bytes = postcard::to_allocvec(manifest)?;
-        let transaction = self.begin_snapshot_commit_transaction(manifest, fence)?;
+        // A rejected write must occur before creating the durable commit
+        // intent. Re-check physical space for the immutable manifest and
+        // control records; the quota never blocks emergency control writes.
+        self.require_restore_space(manifest.world_id, &snapshots, bytes.len() as u64)?;
+        let transaction = self.begin_snapshot_commit_transaction(world_guard, manifest, fence, replica_membership)?;
         let publish = publish_immutable_manifest(&path, &bytes);
         if let Err(error) = publish {
             // Keep the durable intent for ambiguous I/O failures. Only a known
@@ -327,6 +416,10 @@ impl Storage {
         if restore_marker(destination).exists() {
             return Err(StorageError::RestoreIncomplete(destination.to_path_buf()));
         }
+        let restore_bytes = manifest.entries.iter().try_fold(0u64, |sum, entry| {
+            sum.checked_add(entry.blob.uncompressed_size).ok_or(StorageError::CounterExhausted("restore bytes"))
+        })?;
+        self.require_restore_space(manifest.world_id, destination, restore_bytes)?;
         ensure_restore_root(destination)?;
         validate_existing_restore_tree(destination)?;
         let marker = restore_marker(destination);
@@ -359,6 +452,14 @@ impl Storage {
     }
 }
 
+struct RemoveOwnedTemp(PathBuf);
+
+impl Drop for RemoveOwnedTemp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn publish_immutable_manifest(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let parent = path.parent().ok_or_else(|| StorageError::UnsafeRelativePath(path.to_string_lossy().into_owned()))?;
     let (temporary_path, mut temporary_file) = create_unique_temp(parent, "manifest", "tmp")?;
@@ -376,7 +477,9 @@ fn publish_immutable_manifest(path: &Path, bytes: &[u8]) -> Result<(), StorageEr
     sync_parent(parent)
 }
 
-fn validate_manifest_shape(manifest: &SnapshotManifestV1) -> Result<(), StorageError> {
+/// Check metadata and portable paths without downloading blobs or
+/// committing a snapshot. This is not an authority check.
+pub fn validate_manifest_shape(manifest: &SnapshotManifestV1) -> Result<(), StorageError> {
     if manifest.protocol_version != PROTOCOL_VERSION {
         return Err(StorageError::UnsupportedProtocol(manifest.protocol_version));
     }
@@ -568,9 +671,15 @@ fn restore_blob_streaming(
 }
 
 fn verify_encoded_blob_streaming(path: &Path, descriptor: &BlobDescriptor) -> Result<(), StorageError> {
-    ensure_encoded_size(path, descriptor)?;
     let encoded = File::open(path).map_err(|error| io_error(path, error))?;
-    let mut reader: Box<dyn Read> = match descriptor.encoding {
+    verify_encoded_blob_file(&encoded, path, descriptor)
+}
+
+fn verify_encoded_blob_file(encoded: &File, path: &Path, descriptor: &BlobDescriptor) -> Result<(), StorageError> {
+    if encoded.metadata().map_err(|error| io_error(path, error))?.len() != descriptor.encoded_size {
+        return Err(StorageError::BlobCorrupt(descriptor.hash));
+    }
+    let mut reader: Box<dyn Read + '_> = match descriptor.encoding {
         BlobEncoding::Raw => Box::new(encoded),
         BlobEncoding::Zstd => {
             Box::new(zstd::stream::read::Decoder::new(encoded).map_err(|_| StorageError::BlobCorrupt(descriptor.hash))?)
@@ -725,6 +834,59 @@ mod tests {
             storage.verify_blob_streaming(world, descriptor),
             Err(StorageError::BlobCorrupt(hash)) if hash == descriptor.hash
         ));
+    }
+
+    #[test]
+    fn local_checkpoint_keeps_publication_pins_until_payload_namespace_is_confirmed() {
+        use crate::transaction::fail_next_directory_sync_for_test;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("level.dat"), b"same payload").unwrap();
+        fs::write(source.join("level-copy.dat"), b"same payload").unwrap();
+        let storage = Storage::open(temp.path().join("store")).unwrap();
+        let world = WorldId([0xb3; 32]);
+        let mut snapshot = storage.snapshot_directory_streaming(&source, context(world)).unwrap();
+        snapshot.signature = vec![1; 64];
+        assert_eq!(snapshot.entries[0].blob, snapshot.entries[1].blob);
+        let hash = snapshot.entries[0].blob.hash;
+        let publication_id = snapshot.publication_id().to_owned();
+        let directory = storage.world_dir(world);
+        fail_next_directory_sync_for_test(&directory.join("blobs"));
+        assert!(storage
+            .commit_snapshot_streaming(&snapshot)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        assert!(storage.canonical_snapshot_head(world).unwrap().head.is_none());
+        assert!(!directory.join("metadata/snapshot-commit.intent.postcard").exists());
+        assert!(storage.snapshot_publication_has_pin(world, &publication_id, hash));
+        storage.commit_snapshot_streaming(&snapshot).unwrap();
+        assert_eq!(storage.latest_snapshot(world).unwrap().as_ref(), Some(snapshot.manifest()));
+        assert!(!storage.snapshot_publication_has_pin(world, &publication_id, hash));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_commit_refuses_symlinked_complete_blob_namespace() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("level.dat"), b"outside payload").unwrap();
+        let storage = Storage::open(temp.path().join("store")).unwrap();
+        let world = WorldId([0xb4; 32]);
+        let snapshot = storage.snapshot_directory_streaming(&source, context(world)).unwrap();
+        let blob_dir = storage.world_dir(world).join("blobs");
+        let outside = temp.path().join("outside");
+        fs::rename(&blob_dir, &outside).unwrap();
+        symlink(&outside, &blob_dir).unwrap();
+        assert!(matches!(
+            storage.commit_snapshot_streaming(snapshot.manifest()),
+            Err(StorageError::SymlinkUnsupported(path)) if path == blob_dir
+        ));
+        assert!(storage.canonical_snapshot_head(world).unwrap().head.is_none());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
     }
 
     #[test]

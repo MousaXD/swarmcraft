@@ -1,0 +1,18 @@
+test_exhaustive_missing_voter_completions (test_model.ExclusionProofTests.test_exhaustive_missing_voter_completions) ... ok
+test_higher_rounds_do_not_erase_older_signatures (test_model.ExclusionProofTests.test_higher_rounds_do_not_erase_older_signatures) ... ok
+test_majority_freeze_is_not_enough (test_model.ExclusionProofTests.test_majority_freeze_is_not_enough) ... ok
+test_mismatched_context_duplicate_and_invalid_membership_refused (test_model.ExclusionProofTests.test_mismatched_context_duplicate_and_invalid_membership_refused) ... ok
+test_sufficient_partial_and_complete_reports (test_model.ExclusionProofTests.test_sufficient_partial_and_complete_reports) ... ok
+test_different_sufficient_proofs_share_one_reset_slot (test_model.JournalTests.test_different_sufficient_proofs_share_one_reset_slot) ... ok
+test_exhaustive_new_phase_majority_intersection (test_model.JournalTests.test_exhaustive_new_phase_majority_intersection) ... ok
+test_frozen_state_survives_restart_and_rejects_old_votes (test_model.JournalTests.test_frozen_state_survives_restart_and_rejects_old_votes) ... ok
+test_known_certificate_or_local_report_conflict_denies (test_model.JournalTests.test_known_certificate_or_local_report_conflict_denies) ... ok
+test_single_distinct_reset_and_delayed_old_vote (test_model.JournalTests.test_single_distinct_reset_and_delayed_old_vote) ... ok
+test_unreported_voter_can_join_only_after_local_freeze (test_model.JournalTests.test_unreported_voter_can_join_only_after_local_freeze) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 1.584s
+
+OK
+FROZEN_EXCLUSION_ORACLE patterns=18247 completions=259384 excluded=9813
+RESET_INTERSECTION assignments=7840

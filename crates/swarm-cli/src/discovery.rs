@@ -12,9 +12,9 @@ use swarm_consensus::{validate_discovery_freshness_quorum, validate_discovery_me
 use swarm_core::{
     random_nonce, sign_discovery_freshness_vote, sign_friend_presence, sign_world_announcement,
     verify_discovery_freshness_challenge, verify_discovery_freshness_vote, verify_discovery_membership_proof,
-    verify_friend_presence, verify_membership_signature, verify_world_announcement, verify_world_config_signature,
-    AnnouncementReplayGuard, DataPaths, DiscoveryFreshnessReplayGuard, DiscoveryRecordError, PeerIdentity,
-    DISCOVERY_FRESHNESS_MAX_LIFETIME_MS,
+    verify_friend_presence, verify_membership_signature, verify_signature, verify_world_announcement,
+    verify_world_config_signature, AnnouncementReplayGuard, DataPaths, DiscoveryFreshnessReplayGuard,
+    DiscoveryRecordError, PeerIdentity, DISCOVERY_FRESHNESS_MAX_LIFETIME_MS,
 };
 use swarm_network::{
     generate_transport_key, load_or_create_transport_key, DiscoveryNetworkEvent, DiscoveryNode, TransportPeerId,
@@ -22,26 +22,42 @@ use swarm_network::{
 };
 use swarm_protocol::{
     peer_id_from_public_key, DiscoveryCanonicalHeadV1, DiscoveryCompatibilityV1, DiscoveryFilterV1,
-    DiscoveryFreshnessChallengeV1, DiscoveryFreshnessVoteV1, DiscoveryMembershipProofV1, FriendPresenceV1,
-    MembershipPolicyV1, PeerId, WorldAnnouncementV1, WorldId, WorldVisibilityV1, PROTOCOL_VERSION,
+    DiscoveryFreshnessChallengeV1, DiscoveryFreshnessVoteV1, DiscoveryMembershipProofV1, EpochMode, EpochRecordV1,
+    FriendPresenceV1, MembershipPolicyV1, MembershipRecordV1, PeerId, WorldAnnouncementV1, WorldConfigV1, WorldId,
+    WorldVisibilityV1, PROTOCOL_VERSION,
 };
 use swarm_storage::{Storage, StorageError};
-use tokio::time::{timeout, Instant, MissedTickBehavior};
+use tokio::time::{timeout, timeout_at, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 pub const DISCOVERY_CAPABILITY: &str = "discovery-v1";
 pub const DISCOVERY_LISTEN_DEFAULT: &str = "/ip4/0.0.0.0/udp/0/quic-v1";
 pub const WORLD_ANNOUNCEMENT_TTL_MS: u64 = 5 * 60 * 1_000;
 pub const FRIEND_PRESENCE_TTL_MS: u64 = 30 * 1_000;
-const DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+// Reconcile visibility and roster changes promptly. Keep an unchanged
+// announcement stable so a client's in-flight nonce challenge can complete.
+const DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const ANNOUNCEMENT_RENEW_BEFORE_MS: u64 = 60_000;
 const DISCOVERY_QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 const DISCOVERY_FRESHNESS_TIMEOUT: Duration = Duration::from_secs(5);
+// Bound the whole verification pass, not just each candidate. Warmup and
+// collection are separately bounded at eight seconds apiece. An exhausted
+// budget produces a partial directory report, never an unverified listing.
+const DISCOVERY_VERIFICATION_BUDGET: Duration = Duration::from_secs(12);
+const MAX_DIRECTORY_PROVIDERS: usize = 64;
+const MAX_DIRECTORY_CANDIDATES: usize = MAX_DISCOVERY_RESULTS;
 // A transient QUIC stream loss must not permanently hide a signed canonical
 // provider. Limit retries to the caller's explicit locators and the existing
 // overall discovery deadline; retries never bypass authentication or quorum.
 const DISCOVERY_EXPLICIT_PROVIDER_RETRIES: u8 = 2;
 const DISCOVERY_RETRY_DELAY: Duration = Duration::from_millis(200);
-const FRIENDS_FILE_VERSION: u16 = 1;
+// DiscoveryNode can legitimately need its next two-second connection-proof
+// challenge before the other endpoint has authenticated us. Do not burn the
+// independent stream-loss retry budget on pre-authentication refusals.
+const DISCOVERY_HANDSHAKE_RETRY_DELAY: Duration = Duration::from_millis(2250);
+const FRIENDS_FILE_VERSION: u16 = 2;
+const MAX_FRIEND_CONTACTS: usize = 256;
+const MAX_PRESENCE_PROVIDERS: usize = 64;
 const MAX_FRIEND_LABEL_BYTES: usize = 96;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,17 +66,24 @@ pub struct FriendContactV1 {
     pub public_key_hex: String,
     pub label: String,
     pub accepted_unix_ms: u64,
+    /// Acceptance alone never grants presence access.
+    #[serde(default)]
+    pub share_presence: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct FriendStoreV1 {
     version: u16,
     friends: Vec<FriendContactV1>,
+    #[serde(default)]
+    presence_enabled: bool,
+    #[serde(default)]
+    revision: u64,
 }
 
 impl Default for FriendStoreV1 {
     fn default() -> Self {
-        Self { version: FRIENDS_FILE_VERSION, friends: Vec::new() }
+        Self { version: FRIENDS_FILE_VERSION, friends: Vec::new(), presence_enabled: false, revision: 0 }
     }
 }
 
@@ -78,13 +101,23 @@ pub struct FriendCardV1 {
     pub accepted_unix_ms: u64,
     /// `unknown` until a live presence probe is performed.
     pub presence: String,
+    pub share_presence: bool,
     pub shared_worlds: Vec<SharedWorldV1>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FriendSettingsV1 {
+    pub own_peer_id: String,
+    pub own_public_key_hex: String,
+    pub presence_enabled: bool,
+    pub contacts: Vec<FriendCardV1>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FriendPresenceReportV1 {
     pub peer_id: String,
-    /// online, offline, network_unavailable, stale, or invalid.
+    /// online, not_observed, network_unavailable, stale, or invalid.
+    /// Silence is never proof of offline status.
     pub state: String,
     pub observed_unix_ms: Option<u64>,
     pub expires_unix_ms: Option<u64>,
@@ -102,14 +135,19 @@ pub struct WorldDiscoveryCardV1 {
     pub loader_id: String,
     pub loader_version: String,
     pub compatibility_fingerprint: String,
+    /// The exact signed configuration which the listing projects.
+    pub config_hash: String,
     pub visibility: String,
     pub membership_policy: String,
-    /// request_join, request_approval, or invite_required. This is descriptive;
-    /// discovery itself never changes canonical membership.
+    /// invite_required for supported V1 worlds. Unsupported membership
+    /// policies are not presented as working admission actions.
     pub join_action: String,
     pub announcer_peer_id: String,
     pub issued_unix_ms: u64,
     pub expires_unix_ms: u64,
+    /// Local time at successful nonce/quorum verification. This is a
+    /// point-in-time directory observation, never a live hosting lease.
+    pub verified_unix_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,8 +156,14 @@ pub struct PublicWorldSearchReportV1 {
     pub state: String,
     pub results: Vec<WorldDiscoveryCardV1>,
     pub providers_seen: usize,
+    pub providers_responded: usize,
+    /// True if any provider, candidate, result or verification budget may
+    /// have limited this snapshot. V1 has no remote continuation cursor.
+    pub truncated: bool,
     pub rejected_invalid: usize,
     pub rejected_stale: usize,
+    /// Number of verified results omitted by this client's local hide list.
+    pub hidden_results: usize,
     pub detail: Option<String>,
 }
 
@@ -191,38 +235,97 @@ struct PublishedDiscoveryState {
     signed_freshness_challenges: HashMap<(PeerId, [u8; 32]), u64>,
 }
 
-pub async fn serve(paths: DataPaths, listen: String) -> Result<()> {
+pub async fn serve(paths: DataPaths, listen: String, presence_only: bool, bootstrap_addrs: &[String]) -> Result<()> {
+    if bootstrap_addrs.len() > MAX_DIRECTORY_PROVIDERS {
+        bail!("too many configured discovery locators");
+    }
+    if presence_only && consented_friend_peers(&paths)?.is_empty() {
+        bail!("presence-only service requires global sharing and at least one explicit contact grant");
+    }
     let storage = Storage::open(paths.root.clone())?;
     let identity = PeerIdentity::load_or_create(&paths)?;
     let hello = identity.signed_peer_hello(vec![DISCOVERY_CAPABILITY.into()])?;
+    let lock_path = paths.identity_dir().join("discovery-provider.lock");
+    let mut lock_options = fs::OpenOptions::new();
+    lock_options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options.mode(0o600);
+    }
+    let provider_lock = lock_options.open(lock_path)?;
+    fs2::FileExt::try_lock_exclusive(&provider_lock).context("another discovery publisher owns this data directory")?;
     let transport_path = paths.identity_dir().join("discovery-transport.key");
     let transport_key = load_or_create_transport_key(&transport_path)?;
     let mut node = DiscoveryNode::new(transport_key, hello, identity.network_signing_key())?;
     node.listen(listen.parse().context("invalid discovery listen multiaddress")?)?;
+    let locators = add_explicit_locator_addresses(&mut node, bootstrap_addrs)?;
+    if !locators.is_empty() {
+        node.bootstrap()?;
+    }
+
+    // Provider records need a real bound address before DHT publication.
+    let first_address = timeout(Duration::from_secs(10), async {
+        loop {
+            if let DiscoveryNetworkEvent::Listening { address } = node.next_event().await? {
+                return Ok::<_, anyhow::Error>(address);
+            }
+        }
+    })
+    .await
+    .context("discovery publisher listener did not start")??;
+    let first_address = node.advertise_local_listener(first_address)?;
+    println!("Discovery provider address: {first_address}");
 
     let mut published = PublishedDiscoveryState::default();
     let mut refresh = tokio::time::interval(DISCOVERY_REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    refresh_publications(&storage, &identity, &mut node, &mut published)?;
+    if !presence_only {
+        let started = std::time::Instant::now();
+        let result = refresh_publications(&storage, &identity, &mut node, &mut published);
+        crate::support_metrics::observe_result(crate::support_metrics::Metric::DiscoveryRefresh, started, &result);
+        result?;
+    }
     refresh_presence_publications(&paths, &identity, &mut node, &mut published)?;
 
     info!(peer = %identity.peer_id(), "discovery service starting");
     loop {
         tokio::select! {
             _ = refresh.tick() => {
-                if let Err(error) = refresh_publications(&storage, &identity, &mut node, &mut published) {
-                    warn!(%error, "discovery publication refresh failed");
+                if !presence_only {
+                    let started = std::time::Instant::now();
+                    let result = refresh_publications(&storage, &identity, &mut node, &mut published);
+                    crate::support_metrics::observe_result(crate::support_metrics::Metric::DiscoveryRefresh, started, &result);
+                    if let Err(error) = result {
+                        warn!(%error, "discovery publication refresh failed");
+                    }
                 }
                 if let Err(error) = refresh_presence_publications(&paths, &identity, &mut node, &mut published) {
                     warn!(%error, "friend presence publication refresh failed");
+                    if presence_only { return Err(error); }
+                }
+                if presence_only && published.presence_requesters.is_empty() {
+                    // Exit rather than leave an unnecessary listener alive
+                    // after the final grant or global visibility is withdrawn.
+                    return Ok(());
                 }
             }
             event = node.next_event() => {
                 match event? {
                     DiscoveryNetworkEvent::Listening { address } => {
-                        info!(%address, "discovery listening");
+                        if let Ok(address) = node.advertise_local_listener(address) {
+                            println!("Discovery provider address: {address}");
+                        }
                     }
                     DiscoveryNetworkEvent::InboundRequest { application_peer, request, channel, .. } => {
+                        if presence_only && !matches!(request, WireRequest::FriendPresence { .. }) {
+                            // No world announcements, membership proof or
+                            // freshness votes from a presence-only service.
+                            let _ = node.respond(channel, WireResponse::Error {
+                                code: "PRESENCE_ONLY".into(), message: "presence-only service".into(),
+                            });
+                            continue;
+                        }
                         if let Err(error) = handle_discovery_request(
                             &paths,
                             &storage,
@@ -263,19 +366,23 @@ fn refresh_publications(
     for metadata in storage.list_worlds()? {
         let world = metadata.world_id;
         let Ok(config) = storage.load_world_config(world) else { continue };
-        verify_world_config_signature(&config)?;
+        // Never create discovery records for private worlds, even while
+        // their membership or other control metadata is inconsistent.
+        if !supported_discovery_config(&config) {
+            continue;
+        }
         let Ok(membership) = storage.load_membership_record(world) else { continue };
-        verify_membership_signature(&membership)?;
+        let Ok(epoch) = storage.load_epoch_record(world) else { continue };
+        if !discovery_state_matches(storage, &config, &membership, &epoch).unwrap_or(false) {
+            continue;
+        }
         let local_is_current = membership.members.iter().any(|member| {
             member.peer_id == identity.peer_id() && member.public_key == identity.public_key() && !member.banned
         });
         let pending_membership = match storage.load_membership_promise(world) {
             Ok(promise) => Some(promise.proposal),
             Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                warn!(world = %world, %error, "refusing discovery publication with unreadable membership promise");
-                continue;
-            }
+            Err(_) => continue,
         };
         let local_is_pending = pending_membership.as_ref().is_some_and(|proposal| {
             proposal.proposed.members.iter().any(|member| {
@@ -285,21 +392,26 @@ fn refresh_publications(
         if !local_is_current && !local_is_pending {
             continue;
         }
-        match config.visibility {
-            WorldVisibilityV1::Private => continue,
-            WorldVisibilityV1::Unlisted | WorldVisibilityV1::Public => {}
+        if !discovery_state_matches(storage, &config, &membership, &epoch).unwrap_or(false) {
+            continue;
         }
-        // The DHT provider identity is only a locator. Publishing all current
-        // active members under the exact-world key makes a live quorum
-        // discoverable without granting any provider authority.
+        // DHT hints do not grant authority. Only eligible signed members
+        // advertise exact-world provider keys, never private worlds.
         next_worlds.insert(world);
-
-        let Ok(epoch) = storage.load_epoch_record(world) else { continue };
         if !local_is_current
             || epoch.authority_peer_id != identity.peer_id()
             || epoch.authority_public_key != identity.public_key()
         {
             continue;
+        }
+        if let Some(cached) = state.announcements.get(&world) {
+            if cached.expires_unix_ms > now.saturating_add(ANNOUNCEMENT_RENEW_BEFORE_MS)
+                && published_announcement_is_current(storage, cached)
+            {
+                next_announcements.insert(world, cached.clone());
+                any_public |= config.visibility == WorldVisibilityV1::Public;
+                continue;
+            }
         }
 
         let previous = state.sequences.get(&world).copied().unwrap_or(0);
@@ -309,13 +421,7 @@ fn refresh_publications(
             protocol_version: PROTOCOL_VERSION,
             world_id: world,
             presentation: config.presentation.clone(),
-            compatibility: DiscoveryCompatibilityV1 {
-                minecraft_version: config.compatibility.minecraft_version.clone(),
-                loader_id: config.compatibility.loader_id.clone(),
-                loader_version: config.compatibility.loader_version.clone(),
-                fabric_adapter_version: config.compatibility.fabric_adapter_version.clone(),
-                compatibility_fingerprint: config.compatibility.fingerprint()?,
-            },
+            compatibility: discovery_compatibility(&config)?,
             visibility: config.visibility,
             membership_policy: config.membership_policy,
             config_sequence: config.sequence,
@@ -324,12 +430,7 @@ fn refresh_publications(
             membership_hash: membership.record_hash()?,
             authority_epoch: epoch.epoch_number,
             fencing_token: epoch.fencing_token,
-            canonical_head: storage.canonical_snapshot_head(world)?.head.map(|head| DiscoveryCanonicalHeadV1 {
-                snapshot_number: head.snapshot_number,
-                manifest_hash: head.manifest_hash,
-                epoch: head.epoch,
-                sequence: head.sequence,
-            }),
+            canonical_head: discovery_head(storage, world)?,
             announcement_sequence: sequence,
             issued_unix_ms: now,
             expires_unix_ms: checked_discovery_expiry(now, WORLD_ANNOUNCEMENT_TTL_MS, "discovery")?,
@@ -339,6 +440,9 @@ fn refresh_publications(
         };
         sign_world_announcement(identity, &mut announcement)?;
         verify_world_announcement(&announcement, now).map_err(|error| anyhow!(error))?;
+        if !published_announcement_is_current(storage, &announcement) {
+            continue;
+        }
         next_announcements.insert(world, announcement);
         if matches!(config.visibility, WorldVisibilityV1::Public) {
             any_public = true;
@@ -363,6 +467,128 @@ fn refresh_publications(
     Ok(())
 }
 
+// V1 supports signed, invite-mediated admission only. Neither a public
+// listing nor an unsupported future membership policy grants access.
+fn supported_discovery_config(config: &WorldConfigV1) -> bool {
+    config.visibility != WorldVisibilityV1::Private && config.membership_policy == MembershipPolicyV1::InviteOnly
+}
+
+fn discovery_compatibility(config: &WorldConfigV1) -> Result<DiscoveryCompatibilityV1> {
+    Ok(DiscoveryCompatibilityV1 {
+        minecraft_version: config.compatibility.minecraft_version.clone(),
+        loader_id: config.compatibility.loader_id.clone(),
+        loader_version: config.compatibility.loader_version.clone(),
+        fabric_adapter_version: config.compatibility.fabric_adapter_version.clone(),
+        compatibility_fingerprint: config.compatibility.fingerprint()?,
+    })
+}
+
+fn discovery_head(storage: &Storage, world: WorldId) -> Result<Option<DiscoveryCanonicalHeadV1>> {
+    Ok(storage.canonical_snapshot_head(world)?.head.map(|head| DiscoveryCanonicalHeadV1 {
+        snapshot_number: head.snapshot_number,
+        manifest_hash: head.manifest_hash,
+        epoch: head.epoch,
+        sequence: head.sequence,
+    }))
+}
+
+fn discovery_state_matches(
+    storage: &Storage,
+    config: &WorldConfigV1,
+    membership: &MembershipRecordV1,
+    epoch: &EpochRecordV1,
+) -> Result<bool> {
+    let world = config.world_id;
+    if !supported_discovery_config(config)
+        || storage.discovery_listing_paused(world)?
+        || epoch.mode == EpochMode::Solo
+        || membership.world_id != world
+        || epoch.world_id != world
+        || verify_world_config_signature(config).is_err()
+        || verify_membership_signature(membership).is_err()
+        || verify_signature(
+            epoch.authority_peer_id,
+            epoch.authority_public_key,
+            &epoch.signing_bytes()?,
+            &epoch.signature,
+        )
+        .is_err()
+        || membership.epoch != epoch.epoch_number
+        || membership.authority_peer_id != epoch.authority_peer_id
+        || membership.authority_public_key != epoch.authority_public_key
+        || config.authority_peer_id != epoch.authority_peer_id
+        || config.authority_public_key != epoch.authority_public_key
+        || !membership.members.iter().any(|member| {
+            !member.banned
+                && member.authority_eligible
+                && member.peer_id == epoch.authority_peer_id
+                && member.public_key == epoch.authority_public_key
+        })
+        || !canonical_recovery_promise_allows_freshness(storage, world, epoch.epoch_number, epoch.fencing_token)
+    {
+        return Ok(false);
+    }
+    let metadata = storage.load_world(world)?;
+    let descriptor = storage.load_world_descriptor(world)?;
+    if descriptor.members != membership.members
+        || descriptor.compatibility_fingerprint != metadata.genesis.compatibility_fingerprint
+        || config.compatibility_fingerprint()? != metadata.genesis.compatibility_fingerprint
+        || crate::live_authority::verify_playable_epoch(storage, epoch).is_err()
+    {
+        return Ok(false);
+    }
+    // Refuse stale accepted state while a competing authority transition
+    // has been durably recorded. A completed predecessor transfer is fine.
+    match storage.load_transfer_record(world) {
+        Ok(transfer) => {
+            swarm_core::verify_transfer_signature(&transfer)?;
+            let target = (transfer.next_epoch, transfer.next_fencing_token);
+            let current = (epoch.epoch_number, epoch.fencing_token);
+            if transfer.phase != swarm_protocol::TransferPhase::Committed
+                || target > current
+                || (target == current && transfer.to_peer_id != epoch.authority_peer_id)
+            {
+                return Ok(false);
+            }
+        }
+        Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(!storage.discovery_listing_paused(world)?
+        && storage.load_world_config(world)? == *config
+        && storage.load_membership_record(world)? == *membership
+        && storage.load_epoch_record(world)? == *epoch
+        && storage.load_world_descriptor(world)? == descriptor)
+}
+
+// Cached announcements must not outlive signed config, roster, authority
+// or checkpoint changes, even before the next DHT refresh.
+fn published_announcement_is_current(storage: &Storage, value: &WorldAnnouncementV1) -> bool {
+    fn check(storage: &Storage, value: &WorldAnnouncementV1) -> Result<bool> {
+        let config = storage.load_world_config(value.world_id)?;
+        let membership = storage.load_membership_record(value.world_id)?;
+        let epoch = storage.load_epoch_record(value.world_id)?;
+        if !discovery_state_matches(storage, &config, &membership, &epoch)? {
+            return Ok(false);
+        }
+        Ok(config.visibility == value.visibility
+            && config.membership_policy == value.membership_policy
+            && config.presentation == value.presentation
+            && discovery_compatibility(&config)? == value.compatibility
+            && config.sequence == value.config_sequence
+            && config.config_hash()? == value.config_hash
+            && membership.sequence == value.membership_sequence
+            && membership.record_hash()? == value.membership_hash
+            && epoch.epoch_number == value.authority_epoch
+            && epoch.fencing_token == value.fencing_token
+            && epoch.authority_peer_id == value.announcer_peer_id
+            && epoch.authority_public_key == value.announcer_public_key
+            && discovery_head(storage, value.world_id)? == value.canonical_head
+            && discovery_state_matches(storage, &config, &membership, &epoch)?)
+    }
+    check(storage, value).unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_discovery_request(
     paths: &DataPaths,
@@ -376,14 +602,37 @@ fn handle_discovery_request(
 ) -> Result<()> {
     match request {
         WireRequest::DiscoveryPublic { filter } => {
+            // Optional directory moderation is a local browse decision only.
+            // Hold the policy lock through enqueue so completed suppression
+            // cannot be overtaken by a new response using stale policy.
+            let policy = crate::directory_moderation::lock(paths)
+                .and_then(|guard| crate::directory_moderation::read_locked(paths).map(|state| (guard, state)));
+            let Ok((_policy_guard, policy)) = policy else {
+                node.respond(
+                    channel,
+                    WireResponse::Error {
+                        code: "DIRECTORY_POLICY_UNAVAILABLE".into(),
+                        message: "local directory policy could not be verified".into(),
+                    },
+                )?;
+                return Ok(());
+            };
             let now = unix_millis()?;
             let limit = usize::from(filter.limit.clamp(1, MAX_DISCOVERY_RESULTS as u16));
-            let values = state
+            let mut matching: Vec<_> = state
                 .announcements
                 .values()
                 .filter(|value| matches!(value.visibility, WorldVisibilityV1::Public))
-                .filter(|value| value.expires_unix_ms >= now)
+                .filter(|value| !policy.suppressed(value.world_id))
+                .filter(|value| value.expires_unix_ms > now)
                 .filter(|value| announcement_matches(value, &filter))
+                .collect();
+            // A capped response must not select an arbitrary HashMap subset
+            // on each identical request.
+            matching.sort_by(|a, b| announcement_order(a, b));
+            let values = matching
+                .into_iter()
+                .filter(|value| published_announcement_is_current(storage, value))
                 .take(limit)
                 .cloned()
                 .collect();
@@ -396,6 +645,7 @@ fn handle_discovery_request(
                 .get(&world_id)
                 .filter(|value| value.expires_unix_ms >= now)
                 .filter(|value| !matches!(value.visibility, WorldVisibilityV1::Private))
+                .filter(|value| published_announcement_is_current(storage, value))
                 .cloned()
                 .map(Box::new);
             node.respond(channel, WireResponse::DiscoveryResolved(value))?;
@@ -421,13 +671,21 @@ fn handle_discovery_request(
                 node.respond(channel, WireResponse::DiscoveryFreshnessContext(None))?;
                 return Ok(());
             };
-            if announcement.announcement_hash()? != announcement_hash
+            if announcement.expires_unix_ms < now
+                || !published_announcement_is_current(storage, announcement)
+                || announcement.announcement_hash()? != announcement_hash
                 || announcement.announcer_peer_id != identity.peer_id()
             {
                 node.respond(channel, WireResponse::DiscoveryFreshnessContext(None))?;
                 return Ok(());
             }
             let proof = build_discovery_membership_proof(storage, world_id)?;
+            if verify_discovery_membership_proof(announcement, &proof).is_err()
+                || !published_announcement_is_current(storage, announcement)
+            {
+                node.respond(channel, WireResponse::DiscoveryFreshnessContext(None))?;
+                return Ok(());
+            }
             node.respond(channel, WireResponse::DiscoveryFreshnessContext(Some(Box::new(proof))))?;
         }
         WireRequest::DiscoveryFreshnessVote(challenge) => {
@@ -451,15 +709,33 @@ fn handle_discovery_request(
                 node.respond(channel, WireResponse::DiscoveryFreshnessVote(None))?;
                 return Ok(());
             }
-            state.signed_freshness_challenges.insert(replay_key, challenge.expires_unix_ms);
+            if identity.peer_id() == challenge.authority_peer_id
+                && !state.announcements.get(&challenge.world_id).is_some_and(|announcement| {
+                    announcement.expires_unix_ms >= now
+                        && announcement.announcement_hash().ok() == Some(challenge.announcement_hash)
+                        && published_announcement_is_current(storage, announcement)
+                })
+            {
+                node.respond(channel, WireResponse::DiscoveryFreshnessVote(None))?;
+                return Ok(());
+            }
             let vote = sign_discovery_freshness_vote(identity, &challenge)?;
+            if !local_state_matches_freshness_challenge(storage, identity, &challenge)? {
+                node.respond(channel, WireResponse::DiscoveryFreshnessVote(None))?;
+                return Ok(());
+            }
+            state.signed_freshness_challenges.insert(replay_key, challenge.expires_unix_ms);
             node.respond(channel, WireResponse::DiscoveryFreshnessVote(Some(Box::new(vote))))?;
         }
         WireRequest::FriendPresence { expected_peer_id, requester_peer_id, nonce } => {
             if application_peer != requester_peer_id {
                 bail!("presence requester does not match authenticated peer identity");
             }
-            if !accepted_friend_peers(paths)?.contains(&requester_peer_id) {
+            // Serialize a fresh presence response with contact removal.
+            // A completed removal must not authorize new signatures, even
+            // if the DHT still advertises a stale provider record.
+            let _contacts = lock_friend_store(paths)?;
+            if !consented_friend_peers(paths)?.contains(&requester_peer_id) {
                 node.respond(channel, WireResponse::FriendPresence(None))?;
                 return Ok(());
             }
@@ -475,7 +751,7 @@ fn handle_discovery_request(
                 requester_peer_id,
                 nonce,
                 issued_unix_ms: now,
-                expires_unix_ms: now.saturating_add(FRIEND_PRESENCE_TTL_MS),
+                expires_unix_ms: checked_discovery_expiry(now, FRIEND_PRESENCE_TTL_MS, "presence")?,
                 signature: Vec::new(),
             };
             sign_friend_presence(identity, &mut presence)?;
@@ -499,10 +775,7 @@ fn build_discovery_membership_proof(storage: &Storage, world: WorldId) -> Result
     let current = storage.load_membership_record(world)?;
     verify_membership_signature(&current)?;
     let certificates = storage.load_membership_certificate_chain(world)?;
-    let initial = certificates
-        .first()
-        .map(|certificate| certificate.proposal.previous.clone())
-        .unwrap_or_else(|| current.clone());
+    let initial = storage.load_genesis_membership(world)?;
     let pending = match storage.load_membership_promise(world) {
         Ok(promise) => Some(promise.proposal),
         Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => None,
@@ -529,13 +802,11 @@ fn canonical_recovery_promise_allows_freshness(
     authority_epoch: u64,
     fencing_token: u64,
 ) -> bool {
-    match storage.load_recovery_promise(world) {
-        Ok(promise) => {
-            (promise.ballot.target_epoch, promise.ballot.target_fencing_token) <= (authority_epoch, fencing_token)
-        }
-        Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    }
+    storage.load_epoch_record(world).is_ok_and(|epoch| {
+        epoch.epoch_number == authority_epoch
+            && epoch.fencing_token == fencing_token
+            && storage.require_recovery_transition_clear(&epoch).is_ok()
+    })
 }
 
 fn local_state_matches_freshness_challenge(
@@ -560,29 +831,20 @@ fn local_state_matches_freshness_challenge(
         Ok(value) => value,
         Err(_) => return Ok(false),
     };
-    if epoch.authority_peer_id != challenge.authority_peer_id
-        || epoch.epoch_number != challenge.authority_epoch
-        || epoch.fencing_token != challenge.fencing_token
-    {
-        return Ok(false);
-    }
     let config = match storage.load_world_config(world) {
         Ok(value) => value,
         Err(_) => return Ok(false),
     };
-    verify_world_config_signature(&config)?;
-    if config.authority_peer_id != challenge.authority_peer_id
+    if epoch.authority_peer_id != challenge.authority_peer_id
+        || epoch.epoch_number != challenge.authority_epoch
+        || epoch.fencing_token != challenge.fencing_token
+        || !discovery_state_matches(storage, &config, &membership, &epoch).unwrap_or(false)
         || config.sequence != challenge.config_sequence
         || config.config_hash()? != challenge.config_hash
     {
         return Ok(false);
     }
-    let head = storage.canonical_snapshot_head(world)?.head.map(|head| DiscoveryCanonicalHeadV1 {
-        snapshot_number: head.snapshot_number,
-        manifest_hash: head.manifest_hash,
-        epoch: head.epoch,
-        sequence: head.sequence,
-    });
+    let head = discovery_head(storage, world)?;
     if head != challenge.canonical_head {
         return Ok(false);
     }
@@ -625,6 +887,14 @@ pub fn validate_fresh_discovery_candidate(
         verify_discovery_freshness_vote(vote, challenge).map_err(|error| anyhow!(error))?;
     }
     validate_discovery_freshness_quorum(proof, votes).map_err(|error| anyhow!(error))?;
+    if announcement.membership_policy != MembershipPolicyV1::InviteOnly
+        || !votes.iter().any(|vote| {
+            vote.voter_peer_id == announcement.announcer_peer_id
+                && vote.voter_public_key == announcement.announcer_public_key
+        })
+    {
+        bail!("discovery requires a supported invite policy and a fresh vote from the listing authority");
+    }
     replay.accept(challenge).map_err(|error| anyhow!(error))?;
     Ok(())
 }
@@ -642,7 +912,13 @@ async fn prove_candidate_freshness(
     let expires_unix_ms =
         checked_discovery_expiry(issued_unix_ms, DISCOVERY_FRESHNESS_MAX_LIFETIME_MS, "freshness challenge")?;
     let announcement_hash = announcement.announcement_hash()?;
-    let mut providers = locator_peers.clone();
+    // Include previously discovered providers: their authentication event may
+    // already have been consumed by the browse/resolve collection phase.
+    // Prefer the announcer, then bound the number of untrusted locators.
+    let mut known: Vec<_> = locator_peers.iter().copied().collect();
+    known.sort_by_key(|peer| (node.application_peer(peer) != Some(announcement.announcer_peer_id), *peer));
+    known.truncate(swarm_core::MAX_DISCOVERY_FRESHNESS_VOTES);
+    let mut providers: HashSet<_> = known.into_iter().collect();
     let mut applications = HashMap::new();
     let mut context_requested = HashSet::new();
     let mut vote_requested = HashSet::new();
@@ -686,7 +962,33 @@ async fn prove_candidate_freshness(
                             break;
                         }
                         if providers.insert(peer) {
-                            let _ = node.dial_peer(peer);
+                            if let Some(application_peer) = node.application_peer(&peer) {
+                                applications.insert(peer, application_peer);
+                                if application_peer == announcement.announcer_peer_id && context_requested.insert(peer)
+                                {
+                                    node.send_request(
+                                        &peer,
+                                        WireRequest::DiscoveryFreshnessContext {
+                                            world_id: announcement.world_id,
+                                            announcement_hash,
+                                            verifier_peer_id: verifier.peer_id(),
+                                            nonce,
+                                            issued_unix_ms,
+                                            expires_unix_ms,
+                                        },
+                                    )?;
+                                }
+                                if let Some(active) = &challenge {
+                                    if vote_requested.insert(peer) {
+                                        node.send_request(
+                                            &peer,
+                                            WireRequest::DiscoveryFreshnessVote(Box::new(active.clone())),
+                                        )?;
+                                    }
+                                }
+                            } else {
+                                let _ = node.dial_peer(peer);
+                            }
                         }
                     }
                 }
@@ -790,7 +1092,11 @@ async fn prove_candidate_freshness(
                         votes.sort_by_key(|value| value.voter_peer_id);
                     }
                     if let Some(candidate) = &proof {
-                        if validate_discovery_freshness_quorum(candidate, &votes).is_ok() {
+                        if votes.iter().any(|vote| {
+                            vote.voter_peer_id == announcement.announcer_peer_id
+                                && vote.voter_public_key == announcement.announcer_public_key
+                        }) && validate_discovery_freshness_quorum(candidate, &votes).is_ok()
+                        {
                             validate_fresh_discovery_candidate(
                                 announcement,
                                 candidate,
@@ -824,9 +1130,14 @@ pub fn add_friend(paths: &DataPaths, peer: &str, public_key_hex: &str, label: &s
         bail!("friend peer ID does not match the supplied public key");
     }
     let label = label.trim();
-    if label.len() > MAX_FRIEND_LABEL_BYTES {
-        bail!("friend label is too long");
+    if label.is_empty() || label.len() > MAX_FRIEND_LABEL_BYTES || label.chars().any(char::is_control) {
+        bail!("friend label must contain 1 to 96 UTF-8 bytes without control characters");
     }
+    let identity = PeerIdentity::load_or_create(paths)?;
+    if peer_id == identity.peer_id() {
+        bail!("cannot add your own peer identity as a friend");
+    }
+    let _contacts = lock_friend_store(paths)?;
     let mut store = load_friend_store(paths)?;
     if let Some(existing) = store.friends.iter_mut().find(|friend| friend.peer_id == peer_id.to_string()) {
         if existing.public_key_hex != hex::encode(public_key) {
@@ -834,39 +1145,91 @@ pub fn add_friend(paths: &DataPaths, peer: &str, public_key_hex: &str, label: &s
         }
         existing.label = label.to_owned();
         let existing = existing.clone();
-        save_friend_store(paths, &store)?;
+        persist_friend_mutation(paths, &mut store)?;
         return Ok(existing);
+    }
+    if store.friends.len() >= MAX_FRIEND_CONTACTS {
+        bail!("local friend contact limit reached");
     }
     let contact = FriendContactV1 {
         peer_id: peer_id.to_string(),
         public_key_hex: hex::encode(public_key),
         label: label.to_owned(),
         accepted_unix_ms: unix_millis()?,
+        share_presence: false,
     };
     store.friends.push(contact.clone());
     store.friends.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
-    save_friend_store(paths, &store)?;
+    persist_friend_mutation(paths, &mut store)?;
     Ok(contact)
 }
 
 pub fn remove_friend(paths: &DataPaths, peer: &str) -> Result<bool> {
     let peer_id = PeerId::from_str(peer).context("invalid friend peer ID")?;
+    let _contacts = lock_friend_store(paths)?;
     let mut store = load_friend_store(paths)?;
     let before = store.friends.len();
     store.friends.retain(|friend| friend.peer_id != peer_id.to_string());
     let changed = store.friends.len() != before;
     if changed {
-        save_friend_store(paths, &store)?;
+        persist_friend_mutation(paths, &mut store)?;
     }
     Ok(changed)
 }
 
-pub fn list_friends(paths: &DataPaths) -> Result<Vec<FriendCardV1>> {
-    let store = load_friend_store(paths)?;
-    let storage = Storage::open(paths.root.clone())?;
-    let identity = PeerIdentity::load_or_create(paths)?;
-    store
+/// Explicit global hide/show switch. Hidden retains per-contact preferences
+/// but authorizes no fresh proof or provider publication.
+pub fn set_friend_presence_enabled(paths: &DataPaths, enabled: bool) -> Result<()> {
+    let _contacts = lock_friend_store(paths)?;
+    let mut store = load_friend_store(paths)?;
+    store.presence_enabled = enabled;
+    persist_friend_mutation(paths, &mut store)
+}
+
+/// A separate deliberate grant for an already verified local contact.
+pub fn set_friend_presence_sharing(paths: &DataPaths, peer: &str, enabled: bool) -> Result<()> {
+    let peer_id = PeerId::from_str(peer).context("invalid friend peer ID")?;
+    let _contacts = lock_friend_store(paths)?;
+    let mut store = load_friend_store(paths)?;
+    let contact = store
         .friends
+        .iter_mut()
+        .find(|friend| friend.peer_id == peer_id.to_string())
+        .context("peer is not an accepted local friend")?;
+    contact.share_presence = enabled;
+    persist_friend_mutation(paths, &mut store)
+}
+
+pub fn friend_settings(paths: &DataPaths) -> Result<FriendSettingsV1> {
+    let _contacts = lock_friend_store(paths)?;
+    let (mut store, legacy) = load_friend_store_with_migration(paths)?;
+    if legacy {
+        // Persist the safe migration while holding the same lock as old
+        // publishers. They reject the unsupported new store version rather
+        // than continuing the old implicit-sharing policy.
+        persist_friend_mutation(paths, &mut store)?;
+    }
+    let identity = PeerIdentity::load_or_create(paths)?;
+    let storage = Storage::open(paths.root.clone())?;
+    let contacts = friend_cards(&storage, &identity, store.friends)?;
+    Ok(FriendSettingsV1 {
+        own_peer_id: identity.peer_id().to_string(),
+        own_public_key_hex: hex::encode(identity.public_key()),
+        presence_enabled: store.presence_enabled,
+        contacts,
+    })
+}
+
+pub fn list_friends(paths: &DataPaths) -> Result<Vec<FriendCardV1>> {
+    Ok(friend_settings(paths)?.contacts)
+}
+
+fn friend_cards(
+    storage: &Storage,
+    identity: &PeerIdentity,
+    friends: Vec<FriendContactV1>,
+) -> Result<Vec<FriendCardV1>> {
+    friends
         .into_iter()
         .map(|friend| {
             let peer_id = PeerId::from_str(&friend.peer_id).context("stored friend peer ID is invalid")?;
@@ -875,12 +1238,13 @@ pub fn list_friends(paths: &DataPaths) -> Result<Vec<FriendCardV1>> {
                 bail!("stored friend identity is inconsistent");
             }
             Ok(FriendCardV1 {
-                shared_worlds: shared_worlds(&storage, identity.peer_id(), peer_id, public_key)?,
+                shared_worlds: shared_worlds(storage, identity.peer_id(), peer_id, public_key)?,
                 peer_id: friend.peer_id,
                 public_key_hex: friend.public_key_hex,
-                label: friend.label,
+                label: if friend.label.trim().is_empty() { "Unnamed contact".into() } else { friend.label },
                 accepted_unix_ms: friend.accepted_unix_ms,
                 presence: "unknown".into(),
+                share_presence: friend.share_presence,
             })
         })
         .collect()
@@ -920,13 +1284,20 @@ fn retry_due_providers(
     let now = Instant::now();
     let due: Vec<_> = queued.iter().filter_map(|(peer, at)| (*at <= now).then_some(*peer)).collect();
     for peer in due {
-        queued.remove(&peer);
         if node.is_authenticated(&peer) {
+            queued.remove(&peer);
             let id = node.send_request(&peer, request.clone())?;
             pending.insert(format!("{id:?}"), peer);
             requested.insert(peer);
-        } else if let Err(error) = node.dial_peer(peer) {
-            debug!(transport_peer = %peer, %error, "explicit discovery retry dial failed");
+        } else {
+            // A dial may fail before it produces an application event. Keep
+            // driving the same reserved attempt within the overall deadline.
+            // DiscoveryNode suppresses duplicate pending connections; no
+            // application request budget is consumed until one is sent.
+            queued.insert(peer, now + DISCOVERY_RETRY_DELAY);
+            if let Err(error) = node.dial_peer(peer) {
+                debug!(transport_peer = %peer, %error, "explicit discovery retry dial failed");
+            }
         }
     }
     Ok(())
@@ -938,6 +1309,11 @@ pub async fn search_public_worlds(
     bootstrap_addrs: &[String],
 ) -> Result<PublicWorldSearchReportV1> {
     let filter: DiscoveryFilterV1 = input.into();
+    let request = WireRequest::DiscoveryPublic { filter: filter.clone() };
+    request.validate_limits()?;
+    if bootstrap_addrs.len() > MAX_DIRECTORY_PROVIDERS {
+        bail!("too many configured discovery locators");
+    }
     let identity = PeerIdentity::load_or_create(paths)?;
     let hello = identity.signed_peer_hello(vec![DISCOVERY_CAPABILITY.into()])?;
     let mut node = DiscoveryNode::new(generate_transport_key(), hello, identity.network_signing_key())?;
@@ -956,13 +1332,15 @@ pub async fn search_public_worlds(
     let mut requested = HashSet::new();
     let mut pending = HashMap::<String, TransportPeerId>::new();
     let mut retry_attempts = HashMap::<TransportPeerId, u8>::new();
+    let mut handshake_retry_attempts = HashMap::<TransportPeerId, u8>::new();
     let mut queued_retries = HashMap::new();
-    let request = WireRequest::DiscoveryPublic { filter: filter.clone() };
     for transport_peer in bootstrap_order.iter().copied() {
         if node.application_peer(&transport_peer).is_some() && requested.insert(transport_peer) {
             let request_id =
                 node.send_request(&transport_peer, WireRequest::DiscoveryPublic { filter: filter.clone() })?;
             pending.insert(format!("{request_id:?}"), transport_peer);
+        } else if !requested.contains(&transport_peer) {
+            queued_retries.insert(transport_peer, Instant::now() + DISCOVERY_RETRY_DELAY);
         }
     }
     if !bootstrap_order.is_empty() {
@@ -970,7 +1348,10 @@ pub async fn search_public_worlds(
     }
     let query = node.find_public_providers();
     let mut candidates = Vec::<WorldAnnouncementV1>::new();
-    let mut results = HashMap::<WorldId, WorldAnnouncementV1>::new();
+    let mut results = HashMap::<WorldId, (WorldAnnouncementV1, u64)>::new();
+    let mut candidate_hashes = HashSet::new();
+    let mut responded = HashSet::new();
+    let mut truncated = false;
     let mut replay = AnnouncementReplayGuard::default();
     let mut rejected_invalid = 0usize;
     let mut rejected_stale = 0usize;
@@ -991,6 +1372,13 @@ pub async fn search_public_worlds(
             match event {
                 DiscoveryNetworkEvent::ProvidersFound { query_id, providers: found } if query_id == query => {
                     for peer in found {
+                        if providers.contains(&peer) {
+                            continue;
+                        }
+                        if providers.len() >= MAX_DIRECTORY_PROVIDERS {
+                            truncated = true;
+                            break;
+                        }
                         if providers.insert(peer) {
                             if let Err(error) = node.dial_peer(peer) {
                                 debug!(transport_peer = %peer, %error, "could not dial public discovery provider");
@@ -1023,10 +1411,38 @@ pub async fn search_public_worlds(
                     if pending.get(&key) != Some(&transport_peer) {
                         continue;
                     }
+                    if let WireResponse::Error { code, message } = &response {
+                        network_error.get_or_insert_with(|| format!("{code}: {message}"));
+                        // Our receiver can finish verifying the provider's
+                        // proof just before the provider finishes verifying
+                        // ours. Never interpret that refusal as an empty
+                        // directory or skip the existing bounded retry path.
+                        if matches!(code.as_str(), "HANDSHAKE_REQUIRED" | "AUTH_CONNECTION_RETRY")
+                            && reserve_matching_explicit_provider_retry(
+                                &mut pending,
+                                &mut handshake_retry_attempts,
+                                transport_peer,
+                                request_id,
+                                &bootstrap_peers,
+                            )
+                        {
+                            requested.remove(&transport_peer);
+                            queued_retries.insert(transport_peer, Instant::now() + DISCOVERY_HANDSHAKE_RETRY_DELAY);
+                        }
+                    }
                     pending.remove(&key);
                     if let WireResponse::DiscoveryWorlds(values) = response {
+                        responded.insert(transport_peer);
+                        if values.len() >= usize::from(filter.limit) {
+                            truncated = true;
+                        }
                         for value in values {
+                            if candidates.len() >= MAX_DIRECTORY_CANDIDATES {
+                                truncated = true;
+                                break;
+                            }
                             if !matches!(value.visibility, WorldVisibilityV1::Public)
+                                || value.membership_policy != MembershipPolicyV1::InviteOnly
                                 || !announcement_matches(&value, &filter)
                             {
                                 rejected_invalid += 1;
@@ -1035,8 +1451,7 @@ pub async fn search_public_worlds(
                             match verify_world_announcement(&value, unix_millis()?) {
                                 Ok(()) => {
                                     let hash = value.announcement_hash()?;
-                                    if candidates.iter().all(|existing| existing.announcement_hash().ok() != Some(hash))
-                                    {
+                                    if candidate_hashes.insert(hash) {
                                         candidates.push(value);
                                     }
                                 }
@@ -1044,6 +1459,8 @@ pub async fn search_public_worlds(
                                 Err(_) => rejected_invalid += 1,
                             }
                         }
+                    } else if !matches!(response, WireResponse::Error { .. }) {
+                        rejected_invalid += 1;
                     }
                 }
                 DiscoveryNetworkEvent::OutboundFailure { transport_peer, request_id, error } => {
@@ -1086,45 +1503,75 @@ pub async fn search_public_worlds(
         }
     }
 
+    let deadline = Instant::now() + DISCOVERY_VERIFICATION_BUDGET;
     for candidate in candidates {
-        match prove_candidate_freshness(&mut node, &identity, &candidate, &bootstrap_peers).await {
-            Ok(true) => match replay.accept(&candidate) {
+        if Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        match timeout_at(deadline, prove_candidate_freshness(&mut node, &identity, &candidate, &providers)).await {
+            Ok(Ok(true)) => match replay.accept(&candidate) {
                 Ok(()) => {
-                    results.insert(candidate.world_id, candidate);
+                    results.insert(candidate.world_id, (candidate, unix_millis()?));
                 }
                 Err(DiscoveryRecordError::Replay) => rejected_stale += 1,
                 Err(_) => rejected_invalid += 1,
             },
-            Ok(false) => rejected_stale += 1,
-            Err(_) => rejected_invalid += 1,
+            Ok(Ok(false)) => rejected_stale += 1,
+            Ok(Err(_)) => rejected_invalid += 1,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
         }
     }
 
-    let mut values: Vec<_> = results.into_values().collect();
-    values.sort_by(|a, b| {
-        a.presentation
-            .name
-            .to_lowercase()
-            .cmp(&b.presentation.name.to_lowercase())
-            .then_with(|| a.world_id.cmp(&b.world_id))
-    });
-    values.truncate(usize::from(filter.limit.clamp(1, MAX_DISCOVERY_RESULTS as u16)));
-    let cards = values.into_iter().map(WorldDiscoveryCardV1::from).collect::<Vec<_>>();
+    let now = unix_millis()?;
+    let mut values: Vec<_> = results
+        .into_values()
+        .filter(|(value, _)| {
+            if value.expires_unix_ms <= now {
+                rejected_stale += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    values.sort_by(|(a, _), (b, _)| announcement_order(a, b));
+    if values.len() > usize::from(filter.limit) {
+        truncated = true;
+    }
+    values.truncate(usize::from(filter.limit));
+    let _policy_guard = crate::directory_moderation::lock(paths)?;
+    let policy = crate::directory_moderation::read_locked(paths)?;
+    let before_filter = values.len();
+    values.retain(|(value, _)| !policy.hidden(value.world_id));
+    let hidden_results = before_filter - values.len();
+    let cards = values
+        .into_iter()
+        .map(|(value, verified)| WorldDiscoveryCardV1::from_verified(value, verified))
+        .collect::<Vec<_>>();
+    let incomplete = truncated
+        || responded.len() < providers.len()
+        || rejected_invalid > 0
+        || rejected_stale > 0
+        || network_error.is_some();
     let state = if providers.is_empty() {
         if network_error.is_some() {
             "network_unavailable"
         } else {
             "provider_unavailable"
         }
-    } else if cards.is_empty() {
+    } else if cards.is_empty() && hidden_results == 0 {
         // Failed explicit providers are not proof that no public worlds
         // exist. Report incomplete discovery rather than a false empty set.
-        if rejected_invalid > 0 || rejected_stale > 0 || network_error.is_some() {
+        if incomplete {
             "partial"
         } else {
             "empty"
         }
-    } else if rejected_invalid > 0 || rejected_stale > 0 || network_error.is_some() {
+    } else if incomplete {
         "partial"
     } else {
         "ok"
@@ -1133,8 +1580,11 @@ pub async fn search_public_worlds(
         state: state.into(),
         results: cards,
         providers_seen: providers.len(),
+        providers_responded: responded.len(),
+        truncated,
         rejected_invalid,
         rejected_stale,
+        hidden_results,
         detail: network_error,
     })
 }
@@ -1144,6 +1594,9 @@ pub async fn resolve_world(
     world: WorldId,
     bootstrap_addrs: &[String],
 ) -> Result<ResolveWorldReportV1> {
+    if bootstrap_addrs.len() > MAX_DIRECTORY_PROVIDERS {
+        bail!("too many configured discovery locators");
+    }
     let identity = PeerIdentity::load_or_create(paths)?;
     let hello = identity.signed_peer_hello(vec![DISCOVERY_CAPABILITY.into()])?;
     let mut node = DiscoveryNode::new(generate_transport_key(), hello, identity.network_signing_key())?;
@@ -1162,12 +1615,15 @@ pub async fn resolve_world(
     // response cannot consume a legitimate retry slot.
     let mut pending = HashMap::<String, TransportPeerId>::new();
     let mut retry_attempts = HashMap::<TransportPeerId, u8>::new();
+    let mut handshake_retry_attempts = HashMap::<TransportPeerId, u8>::new();
     let mut queued_retries = HashMap::new();
     let request = WireRequest::DiscoveryResolve { world_id: world };
     for transport_peer in bootstrap_order.iter().copied() {
         if node.application_peer(&transport_peer).is_some() && requested.insert(transport_peer) {
             let request_id = node.send_request(&transport_peer, WireRequest::DiscoveryResolve { world_id: world })?;
             pending.insert(format!("{request_id:?}"), transport_peer);
+        } else if !requested.contains(&transport_peer) {
+            queued_retries.insert(transport_peer, Instant::now() + DISCOVERY_RETRY_DELAY);
         }
     }
     if !bootstrap_order.is_empty() {
@@ -1176,6 +1632,8 @@ pub async fn resolve_world(
     let query = node.find_world_providers(world);
     let mut candidates = Vec::<WorldAnnouncementV1>::new();
     let mut result = None;
+    let mut candidate_hashes = HashSet::new();
+    let mut responded = HashSet::new();
     let mut invalid = false;
     let mut stale = false;
     let mut detail = None;
@@ -1226,9 +1684,34 @@ pub async fn resolve_world(
                     if pending.get(&key) != Some(&transport_peer) {
                         continue;
                     }
+                    if let WireResponse::Error { code, message } = &response {
+                        detail.get_or_insert_with(|| format!("{code}: {message}"));
+                        if matches!(code.as_str(), "HANDSHAKE_REQUIRED" | "AUTH_CONNECTION_RETRY")
+                            && reserve_matching_explicit_provider_retry(
+                                &mut pending,
+                                &mut handshake_retry_attempts,
+                                transport_peer,
+                                request_id,
+                                &bootstrap_peers,
+                            )
+                        {
+                            requested.remove(&transport_peer);
+                            queued_retries.insert(transport_peer, Instant::now() + DISCOVERY_HANDSHAKE_RETRY_DELAY);
+                        }
+                    }
                     pending.remove(&key);
+                    if matches!(&response, WireResponse::DiscoveryResolved(_)) {
+                        responded.insert(transport_peer);
+                    }
                     if let WireResponse::DiscoveryResolved(Some(value)) = response {
-                        if value.world_id != world || matches!(value.visibility, WorldVisibilityV1::Private) {
+                        if candidates.len() >= MAX_DIRECTORY_CANDIDATES {
+                            detail.get_or_insert_with(|| "exact discovery candidate limit reached".into());
+                            continue;
+                        }
+                        if value.world_id != world
+                            || matches!(value.visibility, WorldVisibilityV1::Private)
+                            || value.membership_policy != MembershipPolicyV1::InviteOnly
+                        {
                             invalid = true;
                             continue;
                         }
@@ -1236,13 +1719,15 @@ pub async fn resolve_world(
                             Ok(()) => {
                                 let value = *value;
                                 let hash = value.announcement_hash()?;
-                                if candidates.iter().all(|existing| existing.announcement_hash().ok() != Some(hash)) {
+                                if candidate_hashes.insert(hash) {
                                     candidates.push(value);
                                 }
                             }
                             Err(DiscoveryRecordError::Expired) => stale = true,
                             Err(_) => invalid = true,
                         }
+                    } else if !matches!(response, WireResponse::DiscoveryResolved(None) | WireResponse::Error { .. }) {
+                        invalid = true;
                     }
                 }
                 DiscoveryNetworkEvent::OutboundFailure { transport_peer, request_id, error } => {
@@ -1276,14 +1761,27 @@ pub async fn resolve_world(
             detail.get_or_insert_with(|| "exact discovery query deadline exceeded".into());
         }
     }
+    let deadline = Instant::now() + DISCOVERY_VERIFICATION_BUDGET;
     for candidate in candidates {
-        match prove_candidate_freshness(&mut node, &identity, &candidate, &bootstrap_peers).await {
-            Ok(true) => {
-                result = Some(candidate);
+        if Instant::now() >= deadline {
+            detail.get_or_insert_with(|| "exact discovery verification budget exhausted".into());
+            break;
+        }
+        match timeout_at(deadline, prove_candidate_freshness(&mut node, &identity, &candidate, &providers)).await {
+            Ok(Ok(true)) => {
+                let verified = unix_millis()?;
+                if candidate.expires_unix_ms > verified {
+                    result = Some(WorldDiscoveryCardV1::from_verified(candidate, verified));
+                    break;
+                }
+                stale = true;
+            }
+            Ok(Ok(false)) => stale = true,
+            Ok(Err(_)) => invalid = true,
+            Err(_) => {
+                detail.get_or_insert_with(|| "exact discovery verification budget exhausted".into());
                 break;
             }
-            Ok(false) => stale = true,
-            Err(_) => invalid = true,
         }
     }
 
@@ -1293,7 +1791,7 @@ pub async fn resolve_world(
         "stale"
     } else if invalid {
         "invalid"
-    } else if detail.is_some() {
+    } else if detail.is_some() || responded.len() < providers.len() {
         // A failed explicit request or provider lookup is not evidence that
         // this world does not exist, even when DHT peers were discovered.
         "network_unavailable"
@@ -1302,7 +1800,7 @@ pub async fn resolve_world(
     } else {
         "not_found"
     };
-    Ok(ResolveWorldReportV1 { state: state.into(), world: result.map(WorldDiscoveryCardV1::from), detail })
+    Ok(ResolveWorldReportV1 { state: state.into(), world: result, detail })
 }
 
 pub async fn friend_presence(
@@ -1310,6 +1808,9 @@ pub async fn friend_presence(
     peer: PeerId,
     bootstrap_addrs: &[String],
 ) -> Result<FriendPresenceReportV1> {
+    if bootstrap_addrs.len() > MAX_PRESENCE_PROVIDERS {
+        bail!("too many configured presence locators");
+    }
     let contacts = load_friend_store(paths)?;
     let contact = contacts
         .friends
@@ -1320,94 +1821,188 @@ pub async fn friend_presence(
     if peer_id_from_public_key(&public_key) != peer {
         bail!("stored friend identity is inconsistent");
     }
-
     let identity = PeerIdentity::load_or_create(paths)?;
     let requester = identity.peer_id();
     let nonce = random_nonce();
     let hello = identity.signed_peer_hello(vec![DISCOVERY_CAPABILITY.into()])?;
     let mut node = DiscoveryNode::new(generate_transport_key(), hello, identity.network_signing_key())?;
     node.listen("/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap())?;
-    add_explicit_bootstraps(&mut node, bootstrap_addrs)?;
+    let locators = add_explicit_locator_addresses(&mut node, bootstrap_addrs)?;
+    warm_explicit_locators(&mut node, &locators).await?;
+    let mut providers: HashSet<_> = locators.iter().copied().collect();
+    if !locators.is_empty() {
+        node.bootstrap()?;
+    }
     let query = node.find_friend_providers(peer, requester);
-    let mut providers = HashSet::new();
+    let request = WireRequest::FriendPresence { expected_peer_id: peer, requester_peer_id: requester, nonce };
     let mut requested = HashSet::new();
-    let mut detail = None;
+    let mut pending = HashMap::new();
+    let mut network_error = false;
     let mut report = None;
-
+    let mut query_finished = false;
+    let mut retry_attempts = HashMap::<TransportPeerId, u8>::new();
+    let mut queued_retries = HashMap::new();
+    let mut tick = tokio::time::interval(DISCOVERY_RETRY_DELAY);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Only the exact authenticated application peer may be asked for its
+    // presence. Locator peers, even when reachable, cannot answer for it.
+    for transport in locators.iter().copied() {
+        if node.application_peer(&transport) == Some(peer) {
+            requested.insert(transport);
+            let id = node.send_request(&transport, request.clone())?;
+            pending.insert(format!("{id:?}"), transport);
+        }
+    }
     let run = timeout(DISCOVERY_QUERY_TIMEOUT, async {
         loop {
-            match node.next_event().await? {
+            let event = tokio::select! {
+                event = node.next_event() => event?,
+                _ = tick.tick(), if !queued_retries.is_empty() => {
+                    let now = Instant::now();
+                    let due: Vec<_> = queued_retries.iter().filter(|(_, time)| **time <= now).map(|(peer, _)| *peer).collect();
+                    for transport in due {
+                        if node.application_peer(&transport) == Some(peer) {
+                            queued_retries.remove(&transport);
+                            let id = node.send_request(&transport, request.clone())?;
+                            pending.insert(format!("{id:?}"), transport);
+                        } else {
+                            let _ = node.dial_peer(transport);
+                        }
+                    }
+                    continue;
+                }
+            };
+            match event {
                 DiscoveryNetworkEvent::ProvidersFound { query_id, providers: found } if query_id == query => {
                     for provider in found {
+                        if !providers.contains(&provider) && providers.len() >= MAX_PRESENCE_PROVIDERS {
+                            network_error = true;
+                            break;
+                        }
                         providers.insert(provider);
-                        let _ = node.dial_peer(provider);
+                        if node.application_peer(&provider) == Some(peer) {
+                            if requested.insert(provider) {
+                                let id = node.send_request(&provider, request.clone())?;
+                                pending.insert(format!("{id:?}"), provider);
+                            }
+                        } else { let _ = node.dial_peer(provider); }
                     }
                 }
-                DiscoveryNetworkEvent::ProvidersFinished { query_id } if query_id == query && providers.is_empty() => {
-                    break
+                DiscoveryNetworkEvent::ProvidersFinished { query_id } if query_id == query => {
+                    query_finished = true;
                 }
-                DiscoveryNetworkEvent::ProvidersFailed { query_id, error } if query_id == query => {
-                    detail = Some(error);
-                    if providers.is_empty() {
-                        break;
+                DiscoveryNetworkEvent::ProvidersFailed { query_id, .. } if query_id == query => {
+                    query_finished = true;
+                    network_error = true;
+                }
+                DiscoveryNetworkEvent::Authenticated { transport_peer, application_peer } if providers.contains(&transport_peer) => {
+                    if application_peer == peer && requested.insert(transport_peer) {
+                        let id = node.send_request(&transport_peer, request.clone())?;
+                        pending.insert(format!("{id:?}"), transport_peer);
                     }
                 }
-                DiscoveryNetworkEvent::Authenticated { transport_peer, application_peer }
-                    if providers.contains(&transport_peer) =>
-                {
-                    if application_peer != peer {
+                DiscoveryNetworkEvent::Response { transport_peer, request_id, response } => {
+                    let key = format!("{request_id:?}");
+                    if pending.get(&key) != Some(&transport_peer)
+                        || node.application_peer(&transport_peer) != Some(peer) {
                         continue;
                     }
-                    if requested.insert(transport_peer) {
-                        node.send_request(
-                            &transport_peer,
-                            WireRequest::FriendPresence { expected_peer_id: peer, requester_peer_id: requester, nonce },
-                        )?;
+                    pending.remove(&key);
+                    match response {
+                        WireResponse::FriendPresence(Some(presence)) => {
+                            let now = unix_millis()?;
+                            let state = match verify_friend_presence(&presence, peer, requester, nonce, now) {
+                                Ok(()) if presence.public_key == public_key && presence.expires_unix_ms > now => "online",
+                                Ok(()) if presence.expires_unix_ms <= now => "stale",
+                                Ok(()) => "invalid",
+                                Err(DiscoveryRecordError::Expired) => "stale",
+                                Err(_) => "invalid",
+                            };
+                            let online = state == "online";
+                            report = Some(FriendPresenceReportV1 {
+                                peer_id: peer.to_string(), state: state.into(),
+                                observed_unix_ms: online.then_some(now),
+                                expires_unix_ms: online.then_some(presence.expires_unix_ms.min(now.saturating_add(FRIEND_PRESENCE_TTL_MS))),
+                                detail: None,
+                            });
+                            if online { break; }
+                        }
+                        WireResponse::FriendPresence(None) => {
+                            // A refusal cannot distinguish hidden from not
+                            // sharing with this requester. No signed offline.
+                            report = Some(FriendPresenceReportV1 {
+                                peer_id: peer.to_string(), state: "not_observed".into(),
+                                observed_unix_ms: None, expires_unix_ms: None, detail: None,
+                            });
+                            break;
+                        }
+                        WireResponse::Error { code, .. }
+                            if matches!(code.as_str(), "HANDSHAKE_REQUIRED" | "AUTH_CONNECTION_RETRY")
+                                && reserve_explicit_provider_retry(retry_attempts.entry(transport_peer).or_default()) =>
+                        {
+                            queued_retries.insert(transport_peer, Instant::now() + DISCOVERY_HANDSHAKE_RETRY_DELAY);
+                        }
+                        _ => { network_error = true; }
                     }
                 }
-                DiscoveryNetworkEvent::Response { response: WireResponse::FriendPresence(Some(presence)), .. } => {
-                    let now = unix_millis()?;
-                    let state = match verify_friend_presence(&presence, peer, requester, nonce, now) {
-                        Ok(()) if presence.public_key == public_key => "online",
-                        Ok(()) => "invalid",
-                        Err(DiscoveryRecordError::Expired) => "stale",
-                        Err(_) => "invalid",
-                    };
-                    report = Some(FriendPresenceReportV1 {
-                        peer_id: peer.to_string(),
-                        state: state.into(),
-                        observed_unix_ms: Some(now),
-                        expires_unix_ms: Some(presence.expires_unix_ms),
-                        detail: None,
-                    });
-                    break;
-                }
-                DiscoveryNetworkEvent::OutboundFailure { error, .. } => {
-                    detail.get_or_insert(error);
+                DiscoveryNetworkEvent::OutboundFailure { transport_peer, request_id, .. } => {
+                    let key = format!("{request_id:?}");
+                    if pending.get(&key) == Some(&transport_peer) {
+                        pending.remove(&key);
+                        network_error = true;
+                        if reserve_explicit_provider_retry(retry_attempts.entry(transport_peer).or_default()) {
+                            queued_retries.insert(transport_peer, Instant::now() + DISCOVERY_RETRY_DELAY);
+                        }
+                    }
                 }
                 _ => {}
             }
+            if query_finished && pending.is_empty() && queued_retries.is_empty()
+                && providers.iter().all(|p| node.application_peer(p).is_some() || providers.is_empty()) {
+                break;
+            }
         }
         Ok::<(), anyhow::Error>(())
-    })
-    .await;
-    if let Ok(value) = run {
-        value?;
+    }).await;
+    match run {
+        Ok(result) => result?,
+        Err(_) => network_error = true,
     }
 
+    let _contacts = lock_friend_store(paths)?;
+    let current = load_friend_store(paths)?;
+    // A remove/re-add (even with the same timestamp/label), consent change,
+    // or other contact mutation retires every outstanding observation.
+    if current.revision != contacts.revision || !current.friends.iter().any(|current| current == contact) {
+        bail!("friend contact changed while checking presence");
+    }
     Ok(report.unwrap_or_else(|| FriendPresenceReportV1 {
         peer_id: peer.to_string(),
-        state: if providers.is_empty() && detail.is_some() { "network_unavailable".into() } else { "offline".into() },
+        state: if network_error { "network_unavailable".into() } else { "not_observed".into() },
         observed_unix_ms: None,
         expires_unix_ms: None,
-        detail,
+        detail: None,
     }))
 }
 
+#[cfg(test)]
 fn accepted_friend_peers(paths: &DataPaths) -> Result<HashSet<PeerId>> {
     load_friend_store(paths)?
         .friends
         .into_iter()
+        .map(|friend| PeerId::from_str(&friend.peer_id).context("stored friend peer ID is invalid"))
+        .collect()
+}
+
+fn consented_friend_peers(paths: &DataPaths) -> Result<HashSet<PeerId>> {
+    let store = load_friend_store(paths)?;
+    if !store.presence_enabled {
+        return Ok(HashSet::new());
+    }
+    store
+        .friends
+        .into_iter()
+        .filter(|friend| friend.share_presence)
         .map(|friend| PeerId::from_str(&friend.peer_id).context("stored friend peer ID is invalid"))
         .collect()
 }
@@ -1418,14 +2013,20 @@ fn refresh_presence_publications(
     node: &mut DiscoveryNode,
     state: &mut PublishedDiscoveryState,
 ) -> Result<()> {
-    let next = accepted_friend_peers(paths)?;
+    let _contacts = lock_friend_store(paths)?;
+    let consent = consented_friend_peers(paths);
+    // On invalid/unreadable local state withdraw every hint we previously
+    // published. A stale remote DHT record can never authorize a proof.
+    let next = consent.as_ref().cloned().unwrap_or_default();
     for requester in state.presence_requesters.difference(&next).copied().collect::<Vec<_>>() {
         node.stop_providing_friend_presence(identity.peer_id(), requester);
+        state.presence_requesters.remove(&requester);
     }
+    consent?;
     for requester in next.difference(&state.presence_requesters).copied().collect::<Vec<_>>() {
         let _ = node.start_providing_friend_presence(identity.peer_id(), requester)?;
+        state.presence_requesters.insert(requester);
     }
-    state.presence_requesters = next;
     Ok(())
 }
 
@@ -1488,11 +2089,19 @@ fn announcement_matches(value: &WorldAnnouncementV1, filter: &DiscoveryFilterV1)
     true
 }
 
-impl From<WorldAnnouncementV1> for WorldDiscoveryCardV1 {
-    fn from(value: WorldAnnouncementV1) -> Self {
+fn announcement_order(a: &WorldAnnouncementV1, b: &WorldAnnouncementV1) -> std::cmp::Ordering {
+    a.presentation
+        .name
+        .to_lowercase()
+        .cmp(&b.presentation.name.to_lowercase())
+        .then_with(|| a.world_id.cmp(&b.world_id))
+}
+
+impl WorldDiscoveryCardV1 {
+    fn from_verified(value: WorldAnnouncementV1, verified_unix_ms: u64) -> Self {
         let (membership_policy, join_action) = match value.membership_policy {
-            MembershipPolicyV1::Open => ("open", "request_join"),
-            MembershipPolicyV1::ApprovalRequired => ("approval_required", "request_approval"),
+            MembershipPolicyV1::Open => ("open", "unsupported"),
+            MembershipPolicyV1::ApprovalRequired => ("approval_required", "unsupported"),
             MembershipPolicyV1::InviteOnly => ("invite_only", "invite_required"),
         };
         Self {
@@ -1505,6 +2114,7 @@ impl From<WorldAnnouncementV1> for WorldDiscoveryCardV1 {
             loader_id: value.compatibility.loader_id,
             loader_version: value.compatibility.loader_version,
             compatibility_fingerprint: value.compatibility.compatibility_fingerprint.to_string(),
+            config_hash: value.config_hash.to_string(),
             visibility: match value.visibility {
                 WorldVisibilityV1::Private => "private",
                 WorldVisibilityV1::Unlisted => "unlisted",
@@ -1516,6 +2126,7 @@ impl From<WorldAnnouncementV1> for WorldDiscoveryCardV1 {
             announcer_peer_id: value.announcer_peer_id.to_string(),
             issued_unix_ms: value.issued_unix_ms,
             expires_unix_ms: value.expires_unix_ms,
+            verified_unix_ms,
         }
     }
 }
@@ -1572,34 +2183,68 @@ async fn warm_explicit_locators(node: &mut DiscoveryNode, peers: &[TransportPeer
     Ok(())
 }
 
-fn add_explicit_bootstraps(node: &mut DiscoveryNode, values: &[String]) -> Result<HashSet<TransportPeerId>> {
-    let peers = add_explicit_locator_addresses(node, values)?;
-    if !peers.is_empty() {
-        node.bootstrap()?;
-    }
-    Ok(peers.into_iter().collect())
+fn load_friend_store(paths: &DataPaths) -> Result<FriendStoreV1> {
+    load_friend_store_with_migration(paths).map(|(store, _)| store)
 }
 
-fn load_friend_store(paths: &DataPaths) -> Result<FriendStoreV1> {
+fn load_friend_store_with_migration(paths: &DataPaths) -> Result<(FriendStoreV1, bool)> {
     let path = friends_path(paths);
-    if !path.exists() {
-        return Ok(FriendStoreV1::default());
-    }
-    let bytes = fs::read(&path).with_context(|| format!("could not read {}", path.display()))?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((FriendStoreV1::default(), false)),
+        Err(error) => return Err(error).with_context(|| format!("could not read {}", path.display())),
+    };
     let mut store: FriendStoreV1 = serde_json::from_slice(&bytes).context("friend store is malformed")?;
-    if store.version != FRIENDS_FILE_VERSION {
+    // V1 acceptance previously implied sharing. Migrate conservatively:
+    // never infer the new explicit grant from old contact membership.
+    let legacy = store.version == 1;
+    if legacy {
+        store.version = FRIENDS_FILE_VERSION;
+        store.presence_enabled = false;
+        store.revision = 0;
+        for friend in &mut store.friends {
+            friend.share_presence = false;
+        }
+    } else if store.version != FRIENDS_FILE_VERSION {
         bail!("unsupported friend store version {}", store.version);
     }
     store.friends.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
-    store.friends.dedup_by(|a, b| a.peer_id == b.peer_id && a.public_key_hex == b.public_key_hex);
+    if store.friends.windows(2).any(|pair| pair[0].peer_id == pair[1].peer_id) {
+        bail!("duplicate peer in friend store");
+    }
     for friend in &store.friends {
         let peer = PeerId::from_str(&friend.peer_id).context("stored friend peer ID is invalid")?;
         let public_key = parse_public_key(&friend.public_key_hex)?;
-        if peer_id_from_public_key(&public_key) != peer {
+        if peer_id_from_public_key(&public_key) != peer
+            || friend.peer_id != peer.to_string()
+            || friend.public_key_hex != hex::encode(public_key)
+        {
             bail!("stored friend peer ID does not match its public key");
         }
     }
-    Ok(store)
+    Ok((store, legacy))
+}
+
+// All writers hold the same advisory lock across their read-modify-write.
+// A concurrent label update cannot restore a removed contact from a stale
+// copy. The discovery provider also holds it for a fresh presence response.
+fn lock_friend_store(paths: &DataPaths) -> Result<fs::File> {
+    paths.ensure()?;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(paths.root.join("friends.lock"))?;
+    fs2::FileExt::lock_exclusive(&file).context("cannot serialize contact store access")?;
+    Ok(file)
+}
+
+fn persist_friend_mutation(paths: &DataPaths, store: &mut FriendStoreV1) -> Result<()> {
+    store.revision = store.revision.checked_add(1).context("friend store revision exhausted")?;
+    save_friend_store(paths, store)
 }
 
 fn save_friend_store(paths: &DataPaths, store: &FriendStoreV1) -> Result<()> {
@@ -1767,6 +2412,128 @@ mod tests {
     }
 
     #[test]
+    fn legacy_contacts_migrate_hidden_and_require_two_explicit_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_root(tmp.path());
+        let peer = PeerIdentity::from_secret_bytes([71; 32]);
+        fs::write(
+            friends_path(&paths),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "friends": [{
+                    "peer_id": peer.peer_id().to_string(),
+                    "public_key_hex": hex::encode(peer.public_key()),
+                    "label": "Existing contact",
+                    "accepted_unix_ms": 1,
+                }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let id = peer.peer_id().to_string();
+        let initial = friend_settings(&paths).unwrap();
+        assert!(!initial.presence_enabled);
+        assert!(!initial.contacts[0].share_presence);
+        let persisted: serde_json::Value = serde_json::from_slice(&fs::read(friends_path(&paths)).unwrap()).unwrap();
+        assert_eq!(persisted["version"], 2);
+        assert_eq!(persisted["presence_enabled"], false);
+        assert_eq!(persisted["friends"][0]["share_presence"], false);
+        assert!(consented_friend_peers(&paths).unwrap().is_empty());
+        set_friend_presence_sharing(&paths, &id, true).unwrap();
+        assert!(consented_friend_peers(&paths).unwrap().is_empty());
+        set_friend_presence_enabled(&paths, true).unwrap();
+        assert_eq!(consented_friend_peers(&paths).unwrap(), HashSet::from([peer.peer_id()]));
+        assert_eq!(load_friend_store(&paths).unwrap().version, 2);
+        set_friend_presence_enabled(&paths, false).unwrap();
+        assert!(consented_friend_peers(&paths).unwrap().is_empty());
+        assert!(friend_settings(&paths).unwrap().contacts[0].share_presence);
+        set_friend_presence_enabled(&paths, true).unwrap();
+        set_friend_presence_sharing(&paths, &id, false).unwrap();
+        assert!(consented_friend_peers(&paths).unwrap().is_empty());
+    }
+
+    #[test]
+    fn contact_removal_and_readdition_never_restore_old_consent_or_revision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_root(tmp.path());
+        let peer = PeerIdentity::from_secret_bytes([72; 32]);
+        let id = peer.peer_id().to_string();
+        let key = hex::encode(peer.public_key());
+        add_friend(&paths, &id, &key, "Friend").unwrap();
+        set_friend_presence_enabled(&paths, true).unwrap();
+        set_friend_presence_sharing(&paths, &id, true).unwrap();
+        let old = load_friend_store(&paths).unwrap();
+        remove_friend(&paths, &id).unwrap();
+        add_friend(&paths, &id, &key, "Friend").unwrap();
+        let new = load_friend_store(&paths).unwrap();
+        assert!(new.revision > old.revision);
+        assert!(!new.friends[0].share_presence);
+        assert!(consented_friend_peers(&paths).unwrap().is_empty());
+        assert!(set_friend_presence_sharing(
+            &paths,
+            &PeerIdentity::from_secret_bytes([73; 32]).peer_id().to_string(),
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn duplicate_consent_and_invalid_friend_store_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_root(tmp.path());
+        let peer = PeerIdentity::from_secret_bytes([74; 32]);
+        add_friend(&paths, &peer.peer_id().to_string(), &hex::encode(peer.public_key()), "Friend").unwrap();
+        set_friend_presence_enabled(&paths, true).unwrap();
+        set_friend_presence_sharing(&paths, &peer.peer_id().to_string(), true).unwrap();
+        let mut store = load_friend_store(&paths).unwrap();
+        let mut duplicate = store.friends[0].clone();
+        duplicate.share_presence = false;
+        store.friends.push(duplicate);
+        save_friend_store(&paths, &store).unwrap();
+        assert!(consented_friend_peers(&paths).is_err());
+    }
+
+    #[tokio::test]
+    async fn removed_contact_cannot_be_probed_and_does_not_remove_same_label_contact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_root(tmp.path());
+        let a = PeerIdentity::from_secret_bytes([1; 32]);
+        let b = PeerIdentity::from_secret_bytes([2; 32]);
+        for peer in [&a, &b] {
+            add_friend(&paths, &peer.peer_id().to_string(), &hex::encode(peer.public_key()), "Alex").unwrap();
+        }
+        assert!(remove_friend(&paths, &a.peer_id().to_string()).unwrap());
+        assert!(!remove_friend(&paths, &a.peer_id().to_string()).unwrap());
+        let reopened = DataPaths::from_root(tmp.path());
+        assert_eq!(accepted_friend_peers(&reopened).unwrap(), HashSet::from([b.peer_id()]));
+        let error = friend_presence(&reopened, a.peer_id(), &[]).await.unwrap_err();
+        assert!(error.to_string().contains("not an accepted local friend"));
+        assert_eq!(list_friends(&reopened).unwrap()[0].peer_id, b.peer_id().to_string());
+    }
+
+    #[test]
+    fn concurrent_contact_mutations_preserve_other_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_root(tmp.path());
+        let old = PeerIdentity::from_secret_bytes([50; 32]);
+        add_friend(&paths, &old.peer_id().to_string(), &hex::encode(old.public_key()), "Old").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(remove_friend(&paths, &old.peer_id().to_string()).unwrap()));
+            for seed in 1..=16 {
+                let paths = &paths;
+                scope.spawn(move || {
+                    let peer = PeerIdentity::from_secret_bytes([seed; 32]);
+                    add_friend(paths, &peer.peer_id().to_string(), &hex::encode(peer.public_key()), "Same label")
+                        .unwrap();
+                });
+            }
+        });
+        let contacts = accepted_friend_peers(&paths).unwrap();
+        assert_eq!(contacts.len(), 16);
+        assert!(!contacts.contains(&old.peer_id()));
+    }
+
+    #[test]
     fn private_and_unlisted_worlds_never_match_public_browse() {
         let identity = PeerIdentity::from_secret_bytes([3; 32]);
         let public = sample_announcement(&identity, WorldVisibilityV1::Public);
@@ -1851,7 +2618,7 @@ mod tests {
         removed.members.retain(|member| member.peer_id != friend.peer_id());
         removed.signature.clear();
         local.sign_membership(&mut removed).unwrap();
-        storage.save_membership_record(&removed).unwrap();
+        assert!(storage.save_membership_record(&removed).is_err(), "a committed ban cannot be erased in V1");
         assert!(shared_worlds(&storage, local.peer_id(), friend.peer_id(), friend.public_key()).unwrap().is_empty());
     }
 
@@ -1874,7 +2641,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             minecraft_version: "1.21.8".into(),
             fabric_loader_version: "0.17.2".into(),
-            compatibility_fingerprint: Hash32([34; 32]),
+            compatibility_fingerprint: canonical_fixture(&a, WorldId::default()).0.compatibility_fingerprint().unwrap(),
             creation_nonce: [35; 32],
             creator_public_key: a.public_key(),
             initial_membership: members.iter().map(|member| member.peer_id).collect(),
@@ -1912,13 +2679,43 @@ mod tests {
         membership1.signature.clear();
         a.sign_membership(&mut membership1).unwrap();
 
+        let checkpoint_source = tempfile::tempdir().unwrap();
+        fs::write(checkpoint_source.path().join("level.dat"), b"signed discovery recovery checkpoint").unwrap();
         for store in &stores {
             store.create_world(&metadata).unwrap();
+            store
+                .save_world_descriptor(&swarm_protocol::WorldDescriptorV1 {
+                    protocol_version: PROTOCOL_VERSION,
+                    world_id: world,
+                    compatibility_fingerprint: metadata.genesis.compatibility_fingerprint,
+                    members: members.clone(),
+                    preferred_replication_factor: 2,
+                })
+                .unwrap();
             store.save_membership_record(&initial).unwrap();
             store.save_world_config(&config1).unwrap();
-            store.save_epoch_record(&epoch1).unwrap();
+            let mut snapshot = store
+                .snapshot_directory(
+                    checkpoint_source.path(),
+                    swarm_storage::SnapshotContext {
+                        world,
+                        snapshot_number: 1,
+                        epoch: epoch1.epoch_number,
+                        sequence: 1,
+                        previous_snapshot_hash: None,
+                        authority_peer_id: a.peer_id(),
+                        authority_public_key: a.public_key(),
+                    },
+                )
+                .unwrap();
+            a.sign_snapshot(&mut snapshot).unwrap();
+            epoch1.base_state_hash = snapshot.state_root;
+            epoch1.signature = a.sign(&epoch1.signing_bytes().unwrap());
+            store.publish_non_recovery_epoch_at(None, &epoch1).unwrap();
+            store.commit_snapshot(&snapshot).unwrap();
             store.save_membership_record(&membership1).unwrap();
         }
+        let base = stores[0].latest_snapshot(world).unwrap().unwrap();
 
         let stale = DiscoveryFreshnessChallengeV1 {
             protocol_version: PROTOCOL_VERSION,
@@ -1934,7 +2731,7 @@ mod tests {
             fencing_token: epoch1.fencing_token,
             config_sequence: config1.sequence,
             config_hash: config1.config_hash().unwrap(),
-            canonical_head: None,
+            canonical_head: discovery_head(&stores[0], world).unwrap(),
             issued_unix_ms: 1,
             expires_unix_ms: 2,
         };
@@ -1950,12 +2747,13 @@ mod tests {
             round: 1,
             candidate_peer_id: b.peer_id(),
             candidate_public_key: b.public_key(),
-            base_snapshot_hash: Hash32([39; 32]),
+            base_snapshot_hash: base.manifest_hash().unwrap(),
             base_state_hash: epoch1.base_state_hash,
             membership_hash: membership1.record_hash().unwrap(),
             signature: Vec::new(),
         };
         sign_recovery_ballot(&b, &mut ballot).unwrap();
+        let mut votes = Vec::new();
         for (store, voter) in [(&stores[1], &b), (&stores[2], &c)] {
             let mut vote = RecoveryVoteV1 {
                 protocol_version: PROTOCOL_VERSION,
@@ -1971,10 +2769,12 @@ mod tests {
             };
             sign_recovery_vote(voter, &mut vote).unwrap();
             assert_eq!(
-                store.promise_recovery_ballot(&ballot, &vote).unwrap(),
+                store.promise_recovery_ballot_at(&epoch1, &ballot, &vote).unwrap(),
                 swarm_storage::RecoveryPromiseResult::Accepted
             );
+            votes.push(vote);
         }
+        let certificate = swarm_protocol::RecoveryCertificateV1 { ballot: ballot.clone(), votes };
         assert!(!local_state_matches_freshness_challenge(&stores[1], &b, &stale).unwrap());
         assert!(!local_state_matches_freshness_challenge(&stores[2], &c, &stale).unwrap());
 
@@ -1982,11 +2782,11 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             world_id: world,
             epoch_number: ballot.target_epoch,
-            previous_epoch_hash: None,
+            previous_epoch_hash: Some(epoch1.record_hash().unwrap()),
             base_state_hash: epoch1.base_state_hash,
             authority_peer_id: b.peer_id(),
             authority_public_key: b.public_key(),
-            mode: EpochMode::Quorum,
+            mode: EpochMode::Recovery,
             fencing_token: ballot.target_fencing_token,
             reason: "durable freshness recovery".into(),
             signature: Vec::new(),
@@ -2003,11 +2803,16 @@ mod tests {
         config2.previous_config_hash = Some(config1.config_hash().unwrap());
         config2.signature.clear();
         sign_world_config(&b, &mut config2).unwrap();
-        for store in [&stores[1], &stores[2]] {
-            store.save_epoch_record(&epoch2).unwrap();
+        for (store, local, candidate) in [(&stores[1], &b, true), (&stores[2], &c, false)] {
+            let mut ordinary = epoch2.clone();
+            ordinary.mode = EpochMode::Quorum;
+            ordinary.signature = b.sign(&ordinary.signing_bytes().unwrap());
+            assert!(store.save_epoch_record(&ordinary).is_err());
+            store.publish_recovery_epoch_at(&epoch1, &epoch2, &certificate, local, candidate).unwrap();
             store.save_membership_record(&membership2).unwrap();
             store.save_world_config(&config2).unwrap();
             assert!(store.clear_recovery_promise_after_epoch_advance(world, epoch2.epoch_number).unwrap());
+            crate::migration::ensure_authority_artifacts(store, &b, &epoch2).unwrap();
         }
         let current = DiscoveryFreshnessChallengeV1 {
             protocol_version: PROTOCOL_VERSION,
@@ -2023,7 +2828,7 @@ mod tests {
             fencing_token: epoch2.fencing_token,
             config_sequence: config2.sequence,
             config_hash: config2.config_hash().unwrap(),
-            canonical_head: None,
+            canonical_head: discovery_head(&stores[1], world).unwrap(),
             issued_unix_ms: 3,
             expires_unix_ms: 4,
         };
@@ -2031,6 +2836,69 @@ mod tests {
         assert!(local_state_matches_freshness_challenge(&stores[2], &c, &current).unwrap());
         assert!(!local_state_matches_freshness_challenge(&stores[0], &a, &current).unwrap());
         assert!(!local_state_matches_freshness_challenge(&stores[1], &b, &stale).unwrap());
+
+        let mut cached_public = sample_announcement(&b, WorldVisibilityV1::Public);
+        cached_public.world_id = world;
+        cached_public.presentation = config2.presentation.clone();
+        cached_public.compatibility = discovery_compatibility(&config2).unwrap();
+        cached_public.config_sequence = config2.sequence;
+        cached_public.config_hash = config2.config_hash().unwrap();
+        cached_public.membership_sequence = membership2.sequence;
+        cached_public.membership_hash = membership2.record_hash().unwrap();
+        cached_public.authority_epoch = epoch2.epoch_number;
+        cached_public.fencing_token = epoch2.fencing_token;
+        cached_public.canonical_head = current.canonical_head;
+        sign_world_announcement(&b, &mut cached_public).unwrap();
+        assert!(published_announcement_is_current(&stores[1], &cached_public));
+        for field in 0..5 {
+            let mut stale_cache = cached_public.clone();
+            match field {
+                0 => stale_cache.membership_hash = Hash32([89; 32]),
+                1 => stale_cache.authority_epoch -= 1,
+                2 => stale_cache.fencing_token -= 1,
+                3 => stale_cache.presentation.description = "not signed in config".into(),
+                _ => {
+                    stale_cache.canonical_head = Some(DiscoveryCanonicalHeadV1 {
+                        snapshot_number: 1,
+                        manifest_hash: Hash32([90; 32]),
+                        epoch: 1,
+                        sequence: 1,
+                    })
+                }
+            }
+            sign_world_announcement(&b, &mut stale_cache).unwrap();
+            assert!(!published_announcement_is_current(&stores[1], &stale_cache));
+        }
+
+        // Local unlisting takes effect before a publisher refreshes its
+        // DHT hints or replaces the cached announcement.
+        stores[1].set_discovery_listing_paused(world, true).unwrap();
+        assert!(stores[1].discovery_listing_paused(world).unwrap());
+        assert!(!published_announcement_is_current(&stores[1], &cached_public));
+        assert!(!local_state_matches_freshness_challenge(&stores[1], &b, &current).unwrap());
+        assert_eq!(stores[1].load_world_config(world).unwrap(), config2);
+        stores[1].set_discovery_listing_paused(world, false).unwrap();
+        assert!(published_announcement_is_current(&stores[1], &cached_public));
+
+        let pause_path = stores[1].world_dir(world).join("metadata/discovery-listing.paused");
+        fs::write(&pause_path, b"invalid marker").unwrap();
+        assert!(!published_announcement_is_current(&stores[1], &cached_public));
+        assert!(!local_state_matches_freshness_challenge(&stores[1], &b, &current).unwrap());
+        assert!(stores[1].set_discovery_listing_paused(world, false).is_err());
+        stores[1].set_discovery_listing_paused(world, true).unwrap();
+        stores[1].set_discovery_listing_paused(world, false).unwrap();
+
+        let mut private = config2.clone();
+        private.sequence += 1;
+        private.previous_config_hash = Some(config2.config_hash().unwrap());
+        private.visibility = WorldVisibilityV1::Private;
+        sign_world_config(&b, &mut private).unwrap();
+        stores[1].save_world_config(&private).unwrap();
+        assert!(!published_announcement_is_current(&stores[1], &cached_public));
+        let mut private_challenge = current;
+        private_challenge.config_sequence = private.sequence;
+        private_challenge.config_hash = private.config_hash().unwrap();
+        assert!(!local_state_matches_freshness_challenge(&stores[1], &b, &private_challenge).unwrap());
     }
 
     #[test]
@@ -2135,6 +3003,23 @@ mod recovery_freshness_fail_closed_tests {
         let temp = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp.path()).unwrap();
         let world = WorldId([0xb1; 32]);
+        assert!(!canonical_recovery_promise_allows_freshness(&storage, world, 1, 1));
+        let identity = PeerIdentity::from_secret_bytes([51; 32]);
+        let mut epoch = EpochRecordV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            epoch_number: 1,
+            previous_epoch_hash: None,
+            base_state_hash: swarm_protocol::Hash32([12; 32]),
+            authority_peer_id: identity.peer_id(),
+            authority_public_key: identity.public_key(),
+            mode: EpochMode::Quorum,
+            fencing_token: 1,
+            reason: "freshness fixture".into(),
+            signature: Vec::new(),
+        };
+        epoch.signature = identity.sign(&epoch.signing_bytes().unwrap());
+        storage.save_epoch_record(&epoch).unwrap();
         assert!(canonical_recovery_promise_allows_freshness(&storage, world, 1, 1));
 
         let metadata = storage.world_dir(world).join("metadata");

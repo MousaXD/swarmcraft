@@ -29,8 +29,9 @@ pub enum RecoveryBallotError {
 ///
 /// A peer may move its durable promise to a strictly higher round only when the
 /// canonical base is unchanged. It never forgets a promise because time passed.
-/// This lets a later successor supersede an abandoned candidate without allowing
-/// the abandoned candidate to complete after a quorum has moved forward.
+/// Higher rounds retain the same candidate value. Previously signed votes
+/// may still exist at collectors; raising the round does not revoke them or
+/// permit a different candidate to supersede an abandoned one.
 pub fn evaluate_recovery_ballot(
     durable: Option<&RecoveryBallotV1>,
     proposed: &RecoveryBallotV1,

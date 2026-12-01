@@ -760,9 +760,21 @@ async fn authenticated_quic_stream_drop_is_observable_for_browse_and_exact_resol
             }
         });
         let provider_peer = client.add_bootstrap_address(address.parse().unwrap()).unwrap();
-        timeout(Duration::from_secs(10), async {
+        timeout(Duration::from_secs(30), async {
+            let mut redrive = tokio::time::interval(Duration::from_millis(250));
+            redrive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             while !client.is_authenticated(&provider_peer) {
-                client.next_event().await.expect("client should authenticate provider");
+                tokio::select! {
+                    _ = redrive.tick() => {
+                        // The test injects a request failure, not an initial
+                        // dial failure. Re-drive the actual single-flight
+                        // connection just as the discovery resolver does.
+                        client.dial_peer(provider_peer).expect("redrive provider dial");
+                    }
+                    event = client.next_event() => {
+                        event.expect("client should authenticate provider");
+                    }
+                }
             }
         })
         .await
@@ -816,12 +828,11 @@ async fn authenticated_quic_stream_drop_is_observable_for_browse_and_exact_resol
 /// create a false successful browse or a false "world not found" conclusion.
 /// Even persistent adversarial transport failure receives at most two
 /// additional explicit-provider requests per query.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn permanently_disconnecting_explicit_provider_is_bounded_and_fails_closed() {
-    let (_, mut provider, address, _) = make_node([103; 32]).await;
-    let received = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-    let received_for_task = received.clone();
-    let provider_task = tokio::spawn(async move {
+fn drop_every_discovery_request(
+    mut provider: DiscoveryNode,
+    received_for_task: Arc<Mutex<Vec<&'static str>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
         loop {
             if let DiscoveryNetworkEvent::InboundRequest { transport_peer, request, channel, .. } =
                 provider.next_event().await.expect("blackhole discovery provider event")
@@ -839,7 +850,14 @@ async fn permanently_disconnecting_explicit_provider_is_bounded_and_fails_closed
                 drop(channel);
             }
         }
-    });
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permanently_disconnecting_explicit_provider_is_bounded_and_fails_closed() {
+    let (_, browse_provider, address, _) = make_node([103; 32]).await;
+    let received = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let provider_task = drop_every_discovery_request(browse_provider, received.clone());
 
     let temp = tempfile::tempdir().unwrap();
     let paths = DataPaths::from_root(temp.path());
@@ -856,8 +874,19 @@ async fn permanently_disconnecting_explicit_provider_is_bounded_and_fails_closed
     );
     assert!(browse.results.is_empty(), "failed network discovery must not invent a canonical world");
 
+    // Use a fresh blackhole provider for the independent exact-resolve query.
+    // The first provider has already exhausted its authenticated QUIC
+    // connection churn by repeatedly closing the stream for browse. Reusing
+    // that *same connection fixture* can make exact resolve fail before ANY
+    // request reaches it, which does not exercise exact-resolve retries.
+    provider_task.abort();
+    assert!(provider_task.await.is_err_and(|error| error.is_cancelled()));
+    let (_, exact_provider, exact_address, _) = make_node([104; 32]).await;
+    let exact_task = drop_every_discovery_request(exact_provider, received.clone());
+    let exact_bootstraps = [exact_address];
+
     let exact =
-        timeout(Duration::from_secs(25), resolve_world(&paths, swarm_protocol::WorldId([105; 32]), &bootstraps))
+        timeout(Duration::from_secs(25), resolve_world(&paths, swarm_protocol::WorldId([105; 32]), &exact_bootstraps))
             .await
             .expect("bounded exact resolve should terminate")
             .expect("exact resolve should produce a structured failure report");
@@ -875,6 +904,127 @@ async fn permanently_disconnecting_explicit_provider_is_bounded_and_fails_closed
         assert!((1..=3).contains(&resolve_attempts), "exact resolve exceeded its bounded retry budget: {attempts:?}");
     }
 
+    exact_task.abort();
+    assert!(exact_task.await.is_err_and(|error| error.is_cancelled()));
+}
+
+/// A real authenticated provider may send many correctly signed, unproven
+/// announcements. Per-candidate deadlines alone could stall the lobby for
+/// minutes. The aggregate deadline must return an incomplete result instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_but_unproven_browse_candidates_exhaust_only_bounded_budget() {
+    let (authority, mut provider, address, _) = make_node([106; 32]).await;
+    let mut values = Vec::new();
+    for index in 1..=12 {
+        let world = swarm_protocol::WorldId([index; 32]);
+        let membership = signed_membership(&authority, world, 1, 0, None, &[member(&authority)]);
+        values.push(announcement(AnnouncementFixture {
+            authority: &authority,
+            world,
+            membership: &membership,
+            epoch: 1,
+            fence: 1,
+            config_sequence: 1,
+            config_hash: Hash32([10; 32]),
+            canonical_head: DiscoveryCanonicalHeadV1 {
+                snapshot_number: 1,
+                manifest_hash: Hash32([11; 32]),
+                epoch: 1,
+                sequence: 1,
+            },
+            sequence: 1,
+            name: "Signed but unproven listing",
+        }));
+    }
+    let provider_task = tokio::spawn(async move {
+        loop {
+            if let DiscoveryNetworkEvent::InboundRequest { request, channel, .. } = provider.next_event().await.unwrap()
+            {
+                let response = match request {
+                    WireRequest::DiscoveryPublic { .. } => WireResponse::DiscoveryWorlds(values.clone()),
+                    WireRequest::DiscoveryFreshnessContext { .. } => WireResponse::DiscoveryFreshnessContext(None),
+                    _ => WireResponse::Error { code: "NO_PROOF".into(), message: "no proof".into() },
+                };
+                provider.respond(channel, response).unwrap();
+            }
+        }
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let paths = DataPaths::from_root(temp.path());
+    let start = tokio::time::Instant::now();
+    let report = timeout(
+        Duration::from_secs(30),
+        search_public_worlds(&paths, DiscoverySearchInputV1 { limit: 4, ..Default::default() }, &[address]),
+    )
+    .await
+    .expect("aggregate browse deadline should bound all unproven candidates")
+    .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(30));
+    assert_eq!(report.state, "partial", "{report:?}");
+    assert!(report.truncated, "directory must disclose its bounded scope");
+    assert_eq!(report.providers_responded, 1);
+    assert!(report.results.is_empty(), "signatures alone must not admit listings");
     provider_task.abort();
     assert!(provider_task.await.is_err_and(|error| error.is_cancelled()));
+}
+
+/// An already in-flight proof cannot revive a contact removed and re-added
+/// with the same identity/label while the remote signer was responding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removed_and_readded_contact_retires_inflight_signed_presence() {
+    use swarm_cli::discovery::{add_friend, friend_presence, remove_friend};
+    use swarm_core::sign_friend_presence;
+    use swarm_protocol::FriendPresenceV1;
+    use tokio::sync::Notify;
+
+    let (friend, mut provider, address, _) = make_node([107; 32]).await;
+    let peer = friend.peer_id();
+    let peer_string = peer.to_string();
+    let key = hex::encode(friend.public_key());
+    let temp = tempfile::tempdir().unwrap();
+    let paths = DataPaths::from_root(temp.path());
+    add_friend(&paths, &peer_string, &key, "Friend").unwrap();
+    let received = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let service_received = received.clone();
+    let service_release = release.clone();
+    let service = tokio::spawn(async move {
+        loop {
+            if let DiscoveryNetworkEvent::InboundRequest {
+                request: WireRequest::FriendPresence { expected_peer_id, requester_peer_id, nonce },
+                channel,
+                application_peer,
+                ..
+            } = provider.next_event().await.unwrap()
+            {
+                assert_eq!(expected_peer_id, friend.peer_id());
+                assert_eq!(requester_peer_id, application_peer);
+                service_received.notify_one();
+                service_release.notified().await;
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+                let mut presence = FriendPresenceV1 {
+                    protocol_version: PROTOCOL_VERSION,
+                    peer_id: friend.peer_id(),
+                    public_key: friend.public_key(),
+                    requester_peer_id,
+                    nonce,
+                    issued_unix_ms: now,
+                    expires_unix_ms: now + 30_000,
+                    signature: Vec::new(),
+                };
+                sign_friend_presence(&friend, &mut presence).unwrap();
+                provider.respond(channel, WireResponse::FriendPresence(Some(presence))).unwrap();
+            }
+        }
+    });
+    let probe_paths = paths.clone();
+    let probe = tokio::spawn(async move { friend_presence(&probe_paths, peer, &[address]).await });
+    timeout(Duration::from_secs(18), received.notified()).await.expect("actual signed probe did not arrive");
+    assert!(remove_friend(&paths, &peer_string).unwrap());
+    assert!(!add_friend(&paths, &peer_string, &key, "Friend").unwrap().share_presence);
+    release.notify_one();
+    let result = timeout(Duration::from_secs(18), probe).await.unwrap().unwrap();
+    assert!(result.unwrap_err().to_string().contains("contact changed"));
+    service.abort();
+    assert!(service.await.is_err_and(|error| error.is_cancelled()));
 }

@@ -8,12 +8,13 @@ import hmac
 import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.request
 
@@ -46,7 +47,12 @@ def field(output, key):
 
 def integer(value):
     try:
-        n = int(value)
+        if type(value) is int:
+            n = value
+        elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+            n = int(value)
+        else:
+            return None
         return n if 0 <= n <= 2**63 - 1 else None
     except (ValueError, TypeError):
         return None
@@ -72,15 +78,64 @@ def canonical_peer_id(value):
     return "scpeer:" + raw.lower()
 
 
-def packaged_sidecars_present(file_paths):
-    """All four actual Tauri-packaged sidecars must remain executable."""
-    required = ("swarmcraft-host", "swarmcraft-runtime", "swarmcraft-import")
-    for name in required:
-        if not any(Path(path).name.startswith(name) and
-                   Path(path).is_file() and os.access(path, os.X_OK)
-                   for path in file_paths):
-            return False
-    return True
+def installed_executables(binary, cli):
+    """Identify the actual Desktop and its four sibling sidecars, not prefixes."""
+    binary, cli = Path(binary).resolve(strict=True), Path(cli).resolve(strict=True)
+    if cli.name != "swarmcraft" or cli.parent != binary.parent:
+        fail("installed_sidecar_location_invalid")
+    paths = {"desktop": binary, "swarmcraft": cli}
+    for name in ("swarmcraft-host", "swarmcraft-runtime", "swarmcraft-import"):
+        paths[name] = binary.parent / name
+    if len(set(paths.values())) != 5 or not all(
+            path.is_file() and not path.is_symlink() and os.access(path, os.X_OK)
+            for path in paths.values()):
+        fail("required_installed_tauri_sidecars_missing")
+    return paths
+
+
+def executable_digests(paths):
+    return {name: digest(path) for name, path in paths.items()}
+
+
+def deb_executable_digests(package, paths):
+    """Hash exact regular executable members without extracting or executing them.
+
+    Bound the decompressor lifetime; refuse duplicates, aliases and incomplete
+    archives. Only the five expected paths are read into the digest map.
+    """
+    expected = {path.as_posix().lstrip("/"): name for name, path in paths.items()}
+    observed = {}
+    with subprocess.Popen(
+            ["timeout", "--kill-after=2s", "45s", "dpkg-deb", "--fsys-tarfile", str(package)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
+                for member in archive:
+                    relative = PurePosixPath(member.name)
+                    if relative.is_absolute() or ".." in relative.parts:
+                        fail("invalid_deb_payload_path")
+                    name = expected.get(relative.as_posix())
+                    if name is None:
+                        continue
+                    if name in observed or not member.isreg() or not member.mode & 0o111:
+                        fail("invalid_deb_executable_member")
+                    stream = archive.extractfile(member)
+                    if stream is None:
+                        fail("invalid_deb_executable_member")
+                    h = hashlib.sha256()
+                    for chunk in iter(lambda: stream.read(1048576), b""):
+                        h.update(chunk)
+                    observed[name] = h.hexdigest()
+            # Drain any tar padding before requiring a successful exit.
+            while process.stdout.read(1048576):
+                pass
+            if process.wait() != 0 or set(observed) != set(paths):
+                fail("deb_executable_payload_incomplete")
+        except BaseException:
+            if process.poll() is None:
+                process.terminate()
+            raise
+    return observed
 
 
 def deb_package_metadata(package):
@@ -102,8 +157,8 @@ def installed_package_integrity(package_name):
     """Reject locally modified dpkg-owned package files.
 
     dpkg --verify checks installed files against the installed package
-    database. This does NOT cryptographically bind the installation to the
-    separate pinned candidate .deb; independent artifact review is required.
+    database. Exact executable SHA-256 comparison against the separate pinned
+    archive is also required by preflight.
     """
     verified = run(["dpkg", "--verify", package_name], timeout=60)
     return (verified.returncode == 0 and not verified.stdout.strip() and
@@ -130,8 +185,13 @@ def preflight(a):
     if not installed_package_integrity(pkg):
         fail("installed_package_integrity_failed")
     files = run(["dpkg-query", "-L", pkg])
-    if files.returncode or not packaged_sidecars_present(files.stdout.splitlines()):
+    paths = installed_executables(binary, cli)
+    if files.returncode or not all(str(path) in files.stdout.splitlines() for path in paths.values()):
         fail("required_installed_tauri_sidecars_missing")
+    package_sha = digest(package)
+    payload = deb_executable_digests(package, paths)
+    if executable_digests(paths) != payload or digest(package) != package_sha:
+        fail("installed_executables_do_not_match_pinned_deb")
     profile = Path(a.data_dir)
     if profile.exists() and any(profile.iterdir()):
         fail("preflight_requires_fresh_profile")
@@ -145,7 +205,8 @@ def preflight(a):
     except (OSError, TimeoutError, ValueError, UnicodeError):
         fail("public_egress_unavailable")
     return {
-        "package_sha256": digest(package), "package_version": version,
+        "package_sha256": package_sha, "package_version": version,
+        "package_payload_verified": True, "installed_executable_sha256": payload,
         "machine_fingerprint": fp(a.salt, machine_id),
         "egress_fingerprint": fp(a.salt, public_ip),
         "app_installed": True, "cli_installed": True,
@@ -433,6 +494,59 @@ def stable_world_server_inventory(before, after):
             set(before) == set(after))
 
 
+def verified_game_route(cli, data_dir, world, salt, now_ms=None):
+    """Read an independently proven route, never migration.game_endpoint.
+
+    The CLI must establish live signed quorum and Fabric readiness. This
+    allowlisted observation cannot itself certify real Minecraft gameplay.
+    Missing native functionality intentionally returns an unverified state.
+    """
+    blocked = {"verified": False}
+    try:
+        output = run([str(cli), "--data-dir", str(data_dir), "world",
+                      "game-route-status", "scworld:" + world, "--json"], timeout=8)
+    except (OSError, subprocess.TimeoutExpired):
+        return blocked
+    if output.returncode != 0 or len(output.stdout) > 8192:
+        return blocked
+    try:
+        value = json.loads(output.stdout)
+    except (ValueError, TypeError):
+        return blocked
+    if not isinstance(value, dict) or canonical_world_id(value.get("world_id")) != world:
+        return blocked
+    if (value.get("state") != "verified" or
+            not all(value.get(field) is True for field in (
+                "quorum_verified", "hosting_consent_verified", "server_ready", "route_verified"))):
+        return blocked
+    gateway = value.get("local_gateway")
+    match = re.fullmatch(r"127\.0\.0\.1:([1-9][0-9]{0,4})", gateway) if isinstance(gateway, str) else None
+    if match is None or int(match.group(1)) > 65535:
+        return blocked
+    authority = canonical_peer_id(value.get("authority_peer_id"))
+    epoch, fence = integer(value.get("epoch")), integer(value.get("fencing_token"))
+    snapshot = value.get("snapshot_hash")
+    at = integer(value.get("verified_at_unix_ms"))
+    until = integer(value.get("valid_until_unix_ms"))
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    if (authority is None or epoch is None or fence is None or
+            not isinstance(snapshot, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", snapshot) or
+            at is None or until is None or now < 0 or
+            at > now + 2000 or now - at > 5000 or
+            until <= now or until <= at or until - at > 15000):
+        return blocked
+    return {
+        "verified": True,
+        "world_fingerprint": fp(salt, world),
+        "authority_fingerprint": fp(salt, authority),
+        "local_gateway": gateway,
+        "epoch": epoch,
+        "fencing_token": fence,
+        "snapshot_hash": snapshot.lower(),
+        "proof_observed_unix_ms": now,
+    }
+
+
 def capture(a):
     if not isinstance(a.world, str) or not re.fullmatch("[a-fA-F0-9]{64}", a.world):
         fail("world_id_invalid")
@@ -448,7 +562,9 @@ def capture(a):
     server_inventory = world_server_inventory(root, a.world)
     if server_inventory is None:
         fail("world_server_inventory_unavailable")
-    cli = str(Path(a.cli).resolve(strict=True))
+    paths = installed_executables(a.binary, a.cli)
+    installed_digests = executable_digests(paths)
+    cli = str(paths["swarmcraft"])
     cmd = [cli, "--data-dir", root]
     status = run(cmd + ["world", "status", a.world])
     observed_world = canonical_world_id(field(status.stdout, "World ID"))
@@ -476,6 +592,7 @@ def capture(a):
     snapshot = m.get("snapshot_hash")
     report = {
         "machine_fingerprint": fp(a.salt, machine_id),
+        "installed_executable_sha256": installed_digests,
         "world_fingerprint": fp(a.salt, a.world),
         "identity_fingerprint": fp(a.salt, peer),
         "authority_fingerprint": fp(a.salt, authority),
@@ -519,10 +636,13 @@ def capture(a):
             Path(a.binary).resolve(strict=True), Path(a.cli).resolve(strict=True)),
         "test_profile_log_digests": log_digests(root),
         "connectivity_diagnostics": connectivity_summary(root),
+        "game_route_status": verified_game_route(cli, root, a.world, a.salt),
     }
     after_inventory = world_server_inventory(root, a.world)
     if not stable_world_server_inventory(server_inventory, after_inventory):
         fail("world_server_inventory_changed_during_capture")
+    if executable_digests(installed_executables(a.binary, a.cli)) != installed_digests:
+        fail("installed_executables_changed_during_capture")
     return report
 
 
@@ -684,7 +804,7 @@ def main():
         data = {"ok": True, "operation": a.operation}
         data.update({"preflight": preflight, "capture": capture, "crash": crash}[a.operation](a))
         print(json.dumps(data, sort_keys=True))
-    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+    except (OSError, subprocess.TimeoutExpired, tarfile.TarError, ValueError, TypeError):
         fail("remote_probe_failed")
 
 

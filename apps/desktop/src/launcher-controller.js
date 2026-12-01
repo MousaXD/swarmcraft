@@ -1,4 +1,7 @@
+import { installDiscoveryLobby } from './discovery-lobby.js';
+import { discoveryUnavailable, formatDiscoveryResult, normalizeWorldId, withDiscoveryDeadline } from './discovery-diagnostics.js';
 import { providerContractInvoke } from './provider-contract-bridge.js';
+import { baselineNotice, catalogChoiceLabel, catalogSelectionState, fabricCatalogChoiceLabel } from './runtime-catalog-policy.js';
 const invoke = () => providerContractInvoke(window.__TAURI__?.core);
 const byId = (id) => document.getElementById(id);
 const clean = (value) => String(value ?? '').trim();
@@ -68,7 +71,7 @@ function dependencyTargets(dependencies, selectedByProject) {
   return result;
 }
 
-export function canonicalPackageFromDownloaded({ provider, version, file, downloaded, inspection, selectedByProject }) {
+export function canonicalPackageFromDownloaded({ provider, version, file, downloaded, inspection, selectedByProject, manual = false }) {
   const projectId = clean(version.project_id ?? version.projectId ?? file.project_id ?? file.projectId);
   const versionId = clean(
     version.version_id ?? version.versionId ?? file.version_id ?? file.versionId ?? file.file_id ?? file.fileId,
@@ -95,9 +98,40 @@ export function canonicalPackageFromDownloaded({ provider, version, file, downlo
     fileName: clean(downloaded.filename ?? file.filename ?? file.file_name ?? file.fileName),
     fileSize: Number(downloaded.size ?? downloaded.bytes ?? file.file_size ?? file.fileSize) || undefined,
     providerHashes: hashes,
-    retrieval: hasStrongProviderHash ? 'provider_download' : 'manual_required',
+    retrieval: !manual && hasStrongProviderHash ? 'provider_download' : 'manual_required',
     dependencies: dependencyTargets(version.dependencies ?? file.dependencies, selectedByProject),
   };
+}
+
+// A restricted provider file can only be supplied by the user against
+// its exact metadata. Never turn a manual receipt into a download locator.
+export function manualArtifactSelection(provider, version, file, localPath) {
+  const projectId = clean(version.project_id ?? version.projectId);
+  const versionId = clean(version.version_id ?? version.versionId ?? version.file_id ?? version.fileId);
+  const fileProject = clean(file.project_id ?? file.projectId ?? file.locator?.project_id ?? projectId);
+  const fileVersion = clean(file.version_id ?? file.versionId ?? file.file_id ?? file.fileId ?? file.locator?.version_id ?? versionId);
+  const filename = clean(file.filename ?? file.file_name ?? file.fileName);
+  const size = Number(file.size ?? file.file_size ?? file.fileSize);
+  const hashes = providerHashes(file.hashes);
+  const path = clean(localPath);
+  if (!projectId || !versionId || fileProject !== projectId || fileVersion !== versionId
+      || !/^[^/\\:\x00-\x1f]+\.jar$/i.test(filename)
+      || !Number.isSafeInteger(size) || size <= 0
+      || !hashes.length || !hashes.every(h => {
+        const length = {sha512:128, sha256:64, sha1:40, md5:32}[h.algorithm.toLowerCase()];
+        return h.digest.length === length && /^[a-f0-9]+$/i.test(h.digest);
+      })
+      || (provider === 'modrinth' && file.file_type && file.file_type !== 'unknown')) {
+    throw new Error('The provider did not supply an exact installable JAR identity and verification metadata. Manual selection is unavailable.');
+  }
+  // Include all immutable metadata in the input key. A changed provider
+  // response cannot accidentally reuse a previously selected local path.
+  const key = JSON.stringify([provider, projectId, versionId, filename, size,
+    hashes.map(h => h.algorithm.toLowerCase() + ':' + h.digest.toLowerCase()).sort()]);
+  if (path && !/^(?:\/|[a-z]:[\\/]|\\\\)/i.test(path)) {
+    throw new Error('Enter an absolute path to the exact manually obtained JAR.');
+  }
+  return { key, projectId, versionId, filename, size, hashes, path };
 }
 
 function setNotice(target, message, kind = 'info') {
@@ -165,31 +199,9 @@ function installModsUi() {
     <p id="modSearchStatus" class="field-help" role="status" aria-live="polite"></p>
     <div id="modSearchResults" class="details-grid launcher-results"></div>
     <div class="section-heading launcher-subheading"><div><h3>Selected mods</h3></div></div>
-    <div id="selectedMods" class="details-grid launcher-results"><p class="field-help">No third-party mods selected.</p></div>`;
+    <div id="selectedMods" class="details-grid launcher-results"><p class="field-help">No third-party mods selected.</p></div>
+    <div id="manualProviderArtifacts" class="details-grid launcher-results" aria-live="polite"></div>`;
   actions.before(section);
-}
-
-function installDiscoveryUi() {
-  const form = byId('joinForm');
-  if (!form || byId('publicWorldDiscovery')) return;
-  const section = document.createElement('section');
-  section.id = 'publicWorldDiscovery';
-  section.className = 'player-section launcher-section';
-  section.innerHTML = `
-    <div class="section-heading">
-      <div>
-        <h3>Public worlds</h3>
-        <p>Browse authenticated public announcements. Discovery never grants membership; invite-only worlds still require a signed invite.</p>
-      </div>
-    </div>
-    <div class="field field-wide launcher-fields">
-      <label for="publicWorldQuery">Search public worlds</label>
-      <input id="publicWorldQuery" type="search" placeholder="World name or tag" />
-    </div>
-    <div class="compact-actions"><button id="publicWorldSearch" type="button" class="button button-secondary button-small">Search</button></div>
-    <div id="publicWorldStatus" class="inline-notice" role="status" aria-live="polite" hidden></div>
-    <div id="publicWorldResults" class="details-grid launcher-results"></div>`;
-  form.parentNode.insertBefore(section, form.nextSibling);
 }
 
 function hideInternalInputs() {
@@ -204,34 +216,46 @@ function hideInternalInputs() {
   if (details) details.hidden = true;
 }
 
-function importCatalogValues(response, field, { compatibleOnly = false } = {}) {
-  const values = response?.[field] || response?.versions || response?.items || response;
-  if (!Array.isArray(values)) throw new Error('Official version catalog returned an invalid response.');
-  return values
-    .filter((item) => !compatibleOnly
-      || typeof item !== 'object'
-      || (item?.supported !== false && item?.adapter_supported !== false))
-    .map((item) => clean(item?.id ?? item?.version ?? item))
-    .filter(Boolean);
+function importCatalogEntries(response, minecraftVersion = null) {
+  if (!Array.isArray(response?.versions)) throw new Error('Official version catalog returned an invalid response.');
+  return response.versions.map(item => {
+    const minecraft = minecraftVersion === null;
+    const value = clean(minecraft ? item?.id : item?.version);
+    if (!value || (minecraft
+      ? typeof item.supported !== 'boolean' || typeof item.type !== 'string'
+      : typeof item.stable !== 'boolean' || item.minecraft_version !== minecraftVersion)) {
+      throw new Error('Official version catalog contained an invalid or mismatched entry.');
+    }
+    const state = catalogSelectionState(item);
+    const available = minecraft ? item.supported && item.type === 'release' : true;
+    const label = minecraft ? catalogChoiceLabel(value, state, available)
+      : fabricCatalogChoiceLabel(value, state, item.stable);
+    return { value, label, selectable: available && state === 'pinned_baseline' };
+  });
 }
 
-function buildImportSelect(source, values, preferred = '', allowed = new Set(values)) {
+function buildImportSelect(source, entries, preferred = '') {
   const select = document.createElement('select');
   select.id = source.id;
   select.name = source.name;
   select.required = source.required;
   select.className = source.className;
-  for (const value of values) {
+  // An import declares the original save's runtime, not a new world's
+  // default. Never silently substitute the baseline for a different version.
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = 'Select the actual save version';
+  placeholder.disabled = true;
+  select.append(placeholder);
+  for (const entry of entries) {
     const option = document.createElement('option');
-    const compatible = allowed.has(value);
-    option.value = value;
-    option.textContent = compatible ? value : `${value} (requires newer SwarmCraft adapter)`;
-    option.disabled = !compatible;
+    option.value = entry.value;
+    option.textContent = entry.label;
+    option.disabled = !entry.selectable;
     select.append(option);
   }
-  select.value = values.includes(preferred) && allowed.has(preferred)
-    ? preferred
-    : values.find((value) => allowed.has(value)) || '';
+  select.value = entries.some(entry => entry.selectable && entry.value === preferred) ? preferred : '';
+  select.disabled = !entries.some(entry => entry.selectable);
   return select;
 }
 
@@ -275,70 +299,66 @@ function setImportCatalogError(ui, message = '') {
   ui.retry.hidden = !message;
 }
 
-async function loadImportFabric(call, minecraftSelect, loaderSelect, ui, { refresh = false, preferred = '' } = {}) {
-  const minecraftVersion = clean(minecraftSelect.value);
-  ui.status.textContent = `Fetching compatible Fabric Loader versions for Minecraft ${minecraftVersion}…`;
-  setImportCatalogError(ui, '');
-  const result = await call('fabric_loader_versions', { minecraftVersion, refresh });
-  const values = importCatalogValues(result, 'loaders');
-  const allowed = new Set(importCatalogValues(result, 'loaders', { compatibleOnly: true }));
-  if (!allowed.size) throw new Error(`No Fabric Loader for Minecraft ${minecraftVersion} is compatible with the shipped SwarmCraft adapter.`);
-  const replacement = buildImportSelect(loaderSelect, values, preferred, allowed);
-  loaderSelect.replaceWith(replacement);
-  ui.loader = replacement;
-  ui.status.textContent = 'Import version catalogs are ready.';
-  return replacement;
-}
-
+let importCatalogGeneration = 0;
 export async function hydrateImportCatalogs(call, { refresh = false } = {}) {
   const ui = ensureImportCatalogUi();
   if (!ui) return null;
+  const generation = ++importCatalogGeneration;
   const preferredMinecraft = clean(ui.minecraft.value);
   const preferredLoader = clean(ui.loader.value);
+  const current = () => generation === importCatalogGeneration
+    && byId('importMinecraft') === ui.minecraft && byId('importLoader') === ui.loader;
+  const declarationsUnchanged = () => clean(ui.minecraft.value) === preferredMinecraft
+    && clean(ui.loader.value) === preferredLoader;
   ui.status.textContent = 'Fetching official Minecraft and Fabric Loader versions for import…';
   setImportCatalogError(ui, '');
   ui.retry.onclick = () => hydrateImportCatalogs(call, { refresh: true });
 
   try {
     const catalog = await call('minecraft_versions', { includeSnapshots: false, refresh });
-    const versions = importCatalogValues(catalog, 'versions');
-    const allowedMinecraft = new Set(importCatalogValues(catalog, 'versions', { compatibleOnly: true }));
-    if (!allowedMinecraft.size) throw new Error('No official Minecraft release is compatible with this shipped SwarmCraft adapter.');
-    const minecraftSelect = buildImportSelect(ui.minecraft, versions, preferredMinecraft, allowedMinecraft);
+    if (!current()) return ui;
+    if (!declarationsUnchanged()) {
+      setImportCatalogError(ui, 'Your save version declaration changed while loading. Retry version catalogs to review the new declaration.');
+      ui.status.textContent = 'Your version declaration was kept.';
+      return ui;
+    }
+    const versions = importCatalogEntries(catalog);
+    const minecraftSelect = buildImportSelect(ui.minecraft, versions, preferredMinecraft);
     const minecraftVersion = clean(minecraftSelect.value);
-    const fabric = await call('fabric_loader_versions', { minecraftVersion, refresh });
-    const loaders = importCatalogValues(fabric, 'loaders');
-    const allowedLoaders = new Set(importCatalogValues(fabric, 'loaders', { compatibleOnly: true }));
-    if (!allowedLoaders.size) throw new Error(`No Fabric Loader for Minecraft ${minecraftVersion} is compatible with the shipped SwarmCraft adapter.`);
-    const loaderSelect = buildImportSelect(ui.loader, loaders, preferredLoader, allowedLoaders);
+    const loaders = minecraftVersion
+      ? importCatalogEntries(await call('fabric_loader_versions', { minecraftVersion, refresh }), minecraftVersion)
+      : [];
+    if (!current()) return ui;
+    if (!declarationsUnchanged()) {
+      setImportCatalogError(ui, 'Your save version declaration changed while loading. Retry version catalogs to review the new declaration.');
+      ui.status.textContent = 'Your version declaration was kept.';
+      return ui;
+    }
+    const loaderSelect = buildImportSelect(ui.loader, loaders, preferredLoader);
 
     ui.minecraft.replaceWith(minecraftSelect);
     ui.loader.replaceWith(loaderSelect);
     ui.minecraft = minecraftSelect;
     ui.loader = loaderSelect;
-    ui.status.textContent = 'Import version catalogs are ready.';
+    if (minecraftSelect.value !== preferredMinecraft || loaderSelect.value !== preferredLoader) {
+      // The advisory import review must be invalidated when a previously
+      // declared value becomes unavailable.
+      minecraftSelect.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    ui.status.textContent = baselineNotice + ' Confirm the actual versions used by your save.';
+    if (!minecraftSelect.value || !loaderSelect.value) {
+      setImportCatalogError(ui, 'The declared save version is unavailable or not offered. Select the pinned baseline only if it matches your actual save.');
+    }
 
-    let lastMinecraft = minecraftSelect.value;
-    minecraftSelect.addEventListener('change', async () => {
-      const requestedMinecraft = minecraftSelect.value;
-      const previousLoader = loaderSelect.value;
-      loaderSelect.disabled = true;
-      try {
-        const replacement = await loadImportFabric(call, minecraftSelect, ui.loader, ui, {
-          refresh: false,
-          preferred: previousLoader,
-        });
-        replacement.disabled = false;
-        lastMinecraft = requestedMinecraft;
-      } catch (error) {
-        minecraftSelect.value = lastMinecraft;
-        ui.loader.disabled = false;
-        ui.status.textContent = `Could not load Fabric Loader versions for Minecraft ${requestedMinecraft}. The previous compatible selection was kept.`;
-        setImportCatalogError(ui, errorText(error));
-      }
+    minecraftSelect.addEventListener('change', () => {
+      if (!current()) return;
+      ui.loader.value = '';
+      ui.loader.disabled = true;
+      void hydrateImportCatalogs(call);
     });
     return ui;
   } catch (error) {
+    if (!current()) return ui;
     ui.status.textContent = 'Official Import version catalogs are unavailable. Exact version fields remain usable; retry when the providers are reachable.';
     setImportCatalogError(ui, errorText(error));
     return ui;
@@ -384,7 +404,7 @@ export function install() {
   if (!call) return null;
   hideInternalInputs();
   installModsUi();
-  installDiscoveryUi();
+  installDiscoveryLobby(call);
   hydrateImportCatalogs(call).catch((error) => {
     const ui = ensureImportCatalogUi();
     if (ui) {
@@ -394,6 +414,34 @@ export function install() {
   });
 
   const roots = [];
+  const manualInputs = new Map();
+  function requestManualArtifact(provider, version, file) {
+    const requirement = manualArtifactSelection(provider, version, file, '');
+    let input = manualInputs.get(requirement.key);
+    if (!input) {
+      const field = document.createElement('div');
+      field.className = 'field field-wide';
+      const label = document.createElement('label');
+      input = document.createElement('input');
+      input.id = 'manualProviderArtifact' + manualInputs.size;
+      input.autocomplete = 'off';
+      input.placeholder = '/absolute/path/to/' + requirement.filename;
+      label.htmlFor = input.id;
+      label.textContent = 'Supply exact ' + provider + ' file ' + requirement.projectId + '/' + requirement.versionId + ' · ' + requirement.filename;
+      const hint = document.createElement('p');
+      hint.className = 'field-help';
+      hint.textContent = 'Obtain this file yourself from its authorized provider. SwarmCraft will verify the selected bytes before creating the signed world. No automatic redistribution.';
+      field.append(label, input, hint);
+      byId('manualProviderArtifacts').append(field);
+      manualInputs.set(requirement.key, input);
+    }
+    if (!clean(input.value)) {
+      input.focus();
+      throw new Error('Manual artifact required: ' + requirement.filename + ' (' + provider + ' ' + requirement.projectId + '/' + requirement.versionId + '). Supply its local path, then retry Create.');
+    }
+    const selected = manualArtifactSelection(provider, version, file, input.value);
+    return { path: selected.path, destination: selected.path, filename: selected.filename, size: selected.size, hashes: selected.hashes };
+  }
   const renderSelected = () => {
     const target = byId('selectedMods');
     if (!target) return;
@@ -497,19 +545,28 @@ export function install() {
     const selectedByProject = new Map(versions.map((version) => [clean(version.project_id), clean(version.version_id)]));
     const packages = [];
     for (const version of versions) {
-      const file =
+      let file =
         (version.files || []).find((candidate) => candidate.primary && candidate.retrieval?.state === 'provider_download') ||
         (version.files || []).find((candidate) => candidate.retrieval?.state === 'provider_download');
+      let downloaded;
+      let manual = false;
       if (!file) {
-        throw new Error(`${version.display_name || version.project_id} cannot be downloaded automatically from Modrinth.`);
+        const candidates = (version.files || []).filter(candidate =>
+          candidate.retrieval?.state === 'manual_required' && /\.jar$/i.test(candidate.filename)
+          && (!candidate.file_type || candidate.file_type === 'unknown'));
+        file = candidates.find(candidate => candidate.primary) || (candidates.length === 1 ? candidates[0] : null);
+        if (!file) throw new Error(`${version.display_name || version.project_id} has no unambiguous installable Modrinth JAR.`);
+        downloaded = requestManualArtifact('modrinth', version, file);
+        manual = true;
+      } else {
+        downloaded = await call('modrinth_download', {
+          locator: file.locator,
+          stagingSession,
+          maxBytes: null,
+        });
       }
-      const downloaded = await call('modrinth_download', {
-        locator: file.locator,
-        stagingSession,
-        maxBytes: null,
-      });
       const inspection = await inspectPackage(downloaded.path);
-      packages.push(canonicalPackageFromDownloaded({ provider: 'modrinth', version, file, downloaded, inspection, selectedByProject }));
+      packages.push(canonicalPackageFromDownloaded({ provider: 'modrinth', version, file, downloaded, inspection, selectedByProject, manual }));
     }
     return packages;
   }
@@ -532,10 +589,14 @@ export function install() {
         fileId: Number(version.file_id),
         stagingSession,
       });
-      const downloaded = requireOkEnvelope(downloadedEnvelope, 'CurseForge');
+      const manual = downloadedEnvelope?.status === 'manual_artifact_required';
+      const file = manual ? downloadedEnvelope.data : version;
+      const downloaded = manual
+        ? requestManualArtifact('curseforge', version, file)
+        : requireOkEnvelope(downloadedEnvelope, 'CurseForge');
       const inspection = await inspectPackage(downloaded.destination);
       packages.push(
-        canonicalPackageFromDownloaded({ provider: 'curseforge', version, file: version, downloaded, inspection, selectedByProject }),
+        canonicalPackageFromDownloaded({ provider: 'curseforge', version, file, downloaded, inspection, selectedByProject, manual }),
       );
     }
     return packages;
@@ -560,6 +621,8 @@ export function install() {
     async (event) => {
       event.preventDefault();
       event.stopImmediatePropagation();
+      const form = event.currentTarget;
+      if (form.dataset.busy === 'true' || form.dataset.canonicalCreated === 'true') return;
       const name = clean(byId('createName').value);
       const minecraftVersion = clean(byId('createMinecraft').value);
       const loaderVersion = clean(byId('createLoader').value);
@@ -568,7 +631,9 @@ export function install() {
         setCreateMessage('Choose a name, Minecraft version, Fabric Loader, and visibility.', 'error');
         return;
       }
-      const submit = event.currentTarget.querySelector('button[type="submit"]');
+      const submit = form.querySelector('button[type="submit"]');
+      form.dataset.busy = 'true';
+      form.setAttribute('aria-busy', 'true');
       if (submit) submit.disabled = true;
       setCreateMessage('Resolving exact mods and dependencies…');
       try {
@@ -583,6 +648,8 @@ export function install() {
           request: {
             name,
             visibility,
+            ...(visibility !== 'private' && byId('createListingRegion').value ? { region: byId('createListingRegion').value } : {}),
+            ...(visibility !== 'private' && byId('createListingLanguage').value ? { language: byId('createListingLanguage').value } : {}),
             modpack: {
               minecraftVersion,
               loaderId: 'fabric',
@@ -592,94 +659,112 @@ export function install() {
             },
           },
         });
+        form.dataset.canonicalCreated = 'true';
         const pendingPackages = [...unique.values()];
         try {
           await finishLocalModSetup(created, pendingPackages, submit);
         } catch (setupError) {
           const retry = async (retryEvent) => {
             const button = retryEvent.currentTarget;
+            if (form.dataset.busy === 'true') return;
+            form.dataset.busy = 'true';
+            form.setAttribute('aria-busy', 'true');
             button.disabled = true;
             button.textContent = 'Retrying local setup…';
             try {
               await finishLocalModSetup(created, pendingPackages, submit);
             } catch (retryError) {
               renderCreateRepairState({ created, pendingPackages, error: retryError, retry });
+            } finally {
+              form.dataset.busy = 'false';
+              form.removeAttribute('aria-busy');
             }
           };
           renderCreateRepairState({ created, pendingPackages, error: setupError, retry });
         }
       } catch (error) {
         setCreateMessage(errorText(error), 'error');
-        if (submit) submit.disabled = false;
+      } finally {
+        form.dataset.busy = 'false';
+        form.removeAttribute('aria-busy');
+        if (submit && form.dataset.canonicalCreated !== 'true') {
+          submit.disabled = !byId('createMinecraft')?.value || !byId('createLoader')?.value;
+        }
       }
     },
     true,
   );
 
-  byId('publicWorldSearch')?.addEventListener('click', async () => {
-    const status = byId('publicWorldStatus');
-    const results = byId('publicWorldResults');
-    setLocalStatus(status, 'Searching authenticated public announcements…');
-    results.replaceChildren();
+  const discoveryInput = byId('joinWorldId');
+  const discoveryButton = byId('joinWorldIdButton');
+  const discoveryCopy = byId('copyDiscoveryDiagnosis');
+  let discoveryRevision = 0;
+  let discoveryDiagnosis = '';
+  let discoveryExpiry;
+  function clearDiscoveryDiagnosis() {
+    discoveryRevision += 1;
+    clearTimeout(discoveryExpiry);
+    discoveryDiagnosis = '';
+    if (discoveryCopy) discoveryCopy.disabled = true;
+    setLocalStatus(byId('joinWorldIdNotice'), '');
+  }
+  document.addEventListener('swarmcraftcontextchanged', () => {
+    if (window.__swarmcraftSvelteDiscoveryOwned !== true && byId('discoverPanel')?.hidden) clearDiscoveryDiagnosis();
+  });
+  discoveryInput?.addEventListener('input', () => {
+    if (window.__swarmcraftSvelteDiscoveryOwned === true) return;
+    clearDiscoveryDiagnosis();
+  });
+  discoveryCopy?.addEventListener('click', async () => {
+    if (window.__swarmcraftSvelteDiscoveryOwned === true) return;
+    if (!discoveryDiagnosis) return;
     try {
-      const report = await call('discovery_search', { query: clean(byId('publicWorldQuery').value) || null });
-      setLocalStatus(
-        status,
-        report.detail ||
-          (report.results?.length
-            ? `${report.results.length} public world${report.results.length === 1 ? '' : 's'} found.`
-            : 'No public worlds found.'),
-      );
-      for (const world of report.results || []) {
-        const action = makeButton(
-          world.join_action === 'invite_required' ? 'Invite required' : 'View',
-          () => {
-            byId('joinWorldId').value = world.world_id;
-            setLocalStatus(
-              status,
-              world.join_action === 'invite_required'
-                ? `${world.name} is public to discover, but its authority still requires a signed invite for membership.`
-                : `${world.name} was discovered. Membership is still decided by the world authority.`,
-            );
-          },
-          true,
-        );
-        results.append(
-          makeResultRow(`${world.name} · Minecraft ${world.minecraft_version} · Fabric ${world.loader_version}`, action),
-        );
-      }
-    } catch (error) {
-      setLocalStatus(status, errorText(error), 'danger');
+      await navigator.clipboard.writeText(discoveryDiagnosis);
+    } catch {
+      setLocalStatus(byId('joinWorldIdNotice'), 'Could not copy directory diagnosis. Check clipboard access.', 'warning');
     }
   });
-
-  byId('joinWorldIdButton')?.addEventListener(
-    'click',
-    async (event) => {
-      // Preserve real legacy discovery in the shipping UI; the Svelte
-      // candidate resolves the same announcement through typed native IPC.
-      if (window.__swarmcraftSvelteDiscoveryOwned === true) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      const world = clean(byId('joinWorldId').value);
-      if (!world) return;
-      const status = byId('joinWorldIdNotice');
-      setLocalStatus(status, 'Checking the signed discovery announcement…');
-      try {
-        const report = await call('discovery_resolve', { world });
-        setLocalStatus(
-          status,
-          report.state === 'found'
-            ? `${report.world.name} is ${report.world.visibility}. Discovery verified its signed announcement; a signed invite is still required when membership policy is invite-only.`
-            : report.detail || `World resolution: ${report.state}`,
-          report.state === 'found' ? 'safe' : 'warning',
-        );
-      } catch (error) {
-        setLocalStatus(status, errorText(error), 'danger');
+  discoveryButton?.addEventListener('click', async (event) => {
+    // The shipped view owns this path only when Svelte is not active.
+    if (window.__swarmcraftSvelteDiscoveryOwned === true) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (discoveryButton.disabled) return;
+    const world = normalizeWorldId(discoveryInput.value);
+    if (!world) {
+      clearDiscoveryDiagnosis();
+      setLocalStatus(byId('joinWorldIdNotice'), 'Enter a full World ID (scworld: followed by 64 hexadecimal characters). Discovery does not grant membership.', 'warning');
+      discoveryInput.focus();
+      return;
+    }
+    clearDiscoveryDiagnosis();
+    const revision = discoveryRevision;
+    const status = byId('joinWorldIdNotice');
+    discoveryButton.disabled = true;
+    discoveryButton.setAttribute('aria-busy', 'true');
+    setLocalStatus(status, 'Checking the signed discovery announcement…');
+    let display;
+    try {
+      const report = await withDiscoveryDeadline(call('discovery_resolve', { world }));
+      display = formatDiscoveryResult(report, world);
+    } catch {
+      display = discoveryUnavailable();
+    }
+    discoveryButton.disabled = false;
+    discoveryButton.removeAttribute('aria-busy');
+    if (revision !== discoveryRevision) return;
+    if (normalizeWorldId(discoveryInput.value) !== world) { clearDiscoveryDiagnosis(); return; }
+    setLocalStatus(status, display.message, display.tone);
+    discoveryDiagnosis = display.copy;
+    if (discoveryCopy) discoveryCopy.disabled = false;
+    const lifetime = Math.min(30_000, (display.validUntil ?? Date.now() + 30_000) - Date.now());
+    discoveryExpiry = setTimeout(() => {
+      if (revision === discoveryRevision) {
+        clearDiscoveryDiagnosis();
+        setLocalStatus(status, 'Lookup observation expired. Check the listing again for current signed evidence.', 'warning');
       }
-    },
-    true,
-  );
+    }, Math.max(0, lifetime));
+  }, true);
 
   return { roots };
 }

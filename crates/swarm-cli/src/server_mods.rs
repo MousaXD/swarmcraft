@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -540,25 +540,21 @@ fn canonical_file_name(mod_id: &str, version: &str, hash: Hash32) -> String {
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("mod destination has no parent directory")?;
-    fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
-    if path.exists() {
-        let existing = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-        if existing == bytes {
-            return Ok(());
+    swarm_core::create_private_dir_all(parent)?;
+    // Concurrent UI/CLI preparations may target the same immutable JAR.
+    // Never share a temporary filename or overwrite an existing destination.
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    match temporary.persist_noclobber(path) {
+        Ok(_) => (),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(path)?.is_file() || fs::read(path)? != bytes {
+                bail!("refusing to replace a different artifact at {}", path.display());
+            }
         }
-        bail!("refusing to replace a different artifact at {}", path.display());
+        Err(error) => return Err(error.error).context("cannot publish verified mod artifact"),
     }
-    let tmp = path.with_extension("jar.tmp");
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp)
-        .with_context(|| format!("cannot create {}", tmp.display()))?;
-    file.write_all(bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
-    file.sync_all().with_context(|| format!("cannot sync {}", tmp.display()))?;
-    drop(file);
-    fs::rename(&tmp, path).with_context(|| format!("cannot publish {}", path.display()))?;
     sync_parent(parent)
 }
 
@@ -576,7 +572,22 @@ fn sync_parent(parent: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_zip_entry(bytes: &[u8], wanted: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_zip_entry(bytes: &[u8], wanted: &str) -> Result<Vec<u8>> {
+    read_zip_entry_bounded(bytes, wanted, MAX_METADATA_BYTES)
+}
+
+pub(crate) fn read_zip_entry_bounded(bytes: &[u8], wanted: &str, max_output: usize) -> Result<Vec<u8>> {
+    read_optional_zip_entry_bounded(bytes, wanted, max_output)?
+        .ok_or_else(|| anyhow!("JAR does not contain root {wanted}"))
+}
+
+/// Absence is distinct from malformed ZIP metadata, duplicate entries, or
+/// invalid compressed content. A caller must not treat those as absence.
+pub(crate) fn read_optional_zip_entry_bounded(
+    bytes: &[u8],
+    wanted: &str,
+    max_output: usize,
+) -> Result<Option<Vec<u8>>> {
     let eocd = find_eocd(bytes)?;
     if read_u16(bytes, eocd + 4)? != 0 || read_u16(bytes, eocd + 6)? != 0 {
         bail!("multi-disk ZIP/JAR files are unsupported");
@@ -622,6 +633,14 @@ fn read_zip_entry(bytes: &[u8], wanted: &str) -> Result<Vec<u8>> {
         let name_start = cursor + 46;
         let name_end = name_start.checked_add(name_len).context("ZIP file name overflows")?;
         let name_bytes = bytes.get(name_start..name_end).context("truncated ZIP file name")?;
+        // Java's JAR metadata lookup can accept case aliases. Never treat
+        // a noncanonical spelling as proof that launch metadata is absent.
+        if matches!(wanted, "META-INF/MANIFEST.MF" | "META-INF/INDEX.LIST")
+            && name_bytes.eq_ignore_ascii_case(wanted.as_bytes())
+            && name_bytes != wanted.as_bytes()
+        {
+            bail!("JAR contains noncanonical case alias for {wanted}");
+        }
         if name_bytes == wanted.as_bytes() {
             if found.is_some() {
                 bail!("JAR contains duplicate {wanted} entries");
@@ -642,11 +661,19 @@ fn read_zip_entry(bytes: &[u8], wanted: &str) -> Result<Vec<u8>> {
             bail!("ZIP central directory entry exceeds declared size");
         }
     }
-    let entry = found.ok_or_else(|| anyhow!("JAR does not contain root {wanted}"))?;
-    if entry.compressed_size > MAX_METADATA_COMPRESSED_BYTES || entry.uncompressed_size > MAX_METADATA_BYTES {
-        bail!("fabric.mod.json exceeds safety limits");
+    ensure_zip(cursor == central_end, "ZIP central directory length differs")?;
+    let Some(entry) = found else { return Ok(None) };
+    if entry.compressed_size > MAX_METADATA_COMPRESSED_BYTES.max(max_output) || entry.uncompressed_size > max_output {
+        bail!("JAR entry exceeds safety limits");
     }
-    extract_zip_entry(bytes, &entry)
+    extract_zip_entry(bytes, &entry, wanted, max_output).map(Some)
+}
+
+fn ensure_zip(valid: bool, message: &str) -> Result<()> {
+    if !valid {
+        bail!("{message}");
+    }
+    Ok(())
 }
 
 fn find_eocd(bytes: &[u8]) -> Result<usize> {
@@ -665,7 +692,7 @@ fn find_eocd(bytes: &[u8]) -> Result<usize> {
     bail!("ZIP end-of-central-directory record not found")
 }
 
-fn extract_zip_entry(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
+fn extract_zip_entry(bytes: &[u8], entry: &ZipEntry, wanted: &str, max_output: usize) -> Result<Vec<u8>> {
     let local = entry.local_header_offset;
     if read_u32(bytes, local)? != 0x0403_4b50 {
         bail!("invalid ZIP local header");
@@ -677,6 +704,12 @@ fn extract_zip_entry(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
     }
     let name_len = read_u16(bytes, local + 26)? as usize;
     let extra_len = read_u16(bytes, local + 28)? as usize;
+    let name_start = local.checked_add(30).context("ZIP local header overflows")?;
+    let name_end = name_start.checked_add(name_len).context("ZIP local name overflows")?;
+    ensure_zip(
+        bytes.get(name_start..name_end) == Some(wanted.as_bytes()),
+        "ZIP local name conflicts with central directory",
+    )?;
     let data_start = local
         .checked_add(30)
         .and_then(|value| value.checked_add(name_len))
@@ -686,7 +719,7 @@ fn extract_zip_entry(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
     let compressed = bytes.get(data_start..data_end).context("truncated ZIP entry")?;
     let output = match entry.compression {
         0 => compressed.to_vec(),
-        8 => inflate_raw(compressed, entry.uncompressed_size, MAX_METADATA_BYTES)?,
+        8 => inflate_raw(compressed, entry.uncompressed_size, max_output)?,
         other => bail!("unsupported ZIP compression method {other}"),
     };
     if output.len() != entry.uncompressed_size {
@@ -821,6 +854,10 @@ fn reverse_low_bits(mut value: u32, count: usize) -> u32 {
 }
 
 fn inflate_raw(input: &[u8], expected_size: usize, max_output: usize) -> Result<Vec<u8>> {
+    inflate_raw_with_consumption(input, expected_size, max_output).map(|(output, _)| output)
+}
+
+fn inflate_raw_with_consumption(input: &[u8], expected_size: usize, max_output: usize) -> Result<(Vec<u8>, usize)> {
     if expected_size > max_output {
         bail!("DEFLATE output exceeds safety limit");
     }
@@ -846,6 +883,23 @@ fn inflate_raw(input: &[u8], expected_size: usize, max_output: usize) -> Result<
     }
     if output.len() != expected_size {
         bail!("DEFLATE output length mismatch");
+    }
+    Ok((output, reader.bit.div_ceil(8)))
+}
+
+/// Single bounded Java GZIPOutputStream member, as used for level.dat.
+/// Reject optional headers, concatenation, trailing bytes and bad CRC/ISIZE.
+pub(crate) fn inflate_java_gzip(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    if input.len() < 18 || input[..4] != [0x1f, 0x8b, 8, 0] {
+        bail!("level.dat requires a single Java gzip member without optional headers");
+    }
+    let trailer = input.len() - 8;
+    let expected_crc = read_u32(input, trailer)?;
+    let expected_size = read_u32(input, trailer + 4)? as usize;
+    let compressed = &input[10..trailer];
+    let (output, consumed) = inflate_raw_with_consumption(compressed, expected_size, max_output)?;
+    if consumed != compressed.len() || crc32(&output) != expected_crc {
+        bail!("level.dat gzip CRC or member length differs");
     }
     Ok(output)
 }
@@ -988,7 +1042,7 @@ fn decode_distance(reader: &mut BitReader<'_>, symbol: usize) -> Result<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use swarm_protocol::PROTOCOL_VERSION;
 
@@ -1028,6 +1082,20 @@ mod tests {
     }
 
     #[test]
+    fn optional_launch_metadata_rejects_case_aliases_and_malformed_archives() {
+        for canonical in ["META-INF/MANIFEST.MF", "META-INF/INDEX.LIST"] {
+            let content = b"metadata";
+            let canonical_jar = stored_jar(canonical, content);
+            assert_eq!(read_optional_zip_entry_bounded(&canonical_jar, canonical, 64).unwrap(), Some(content.to_vec()));
+            let alias_jar = stored_jar(&canonical.to_ascii_lowercase(), content);
+            assert!(read_optional_zip_entry_bounded(&alias_jar, canonical, 64).is_err());
+            let absent_jar = stored_jar("unrelated.txt", content);
+            assert!(read_optional_zip_entry_bounded(&absent_jar, canonical, 64).unwrap().is_none());
+            assert!(read_optional_zip_entry_bounded(b"not a jar", canonical, 64).is_err());
+        }
+    }
+
+    #[test]
     fn parses_deflated_fabric_metadata() {
         let compressed = hex_bytes("ab562a4ece48cd4d0c4b2d2acecccf53b232d451ca4c51b252cac92cc9c82ccd55d2512a83492919e8199aea190085f2127353817c1fb89ad4bcb2cca2fcbcdcd4bc12a078716a115093522d00");
         let bytes = inflate_raw(&compressed, 93, 1024).unwrap();
@@ -1054,6 +1122,21 @@ mod tests {
     #[test]
     fn rejects_invalid_jar() {
         assert!(read_zip_entry(b"not a jar", FABRIC_METADATA_PATH).is_err());
+    }
+
+    #[test]
+    fn concurrent_publication_is_idempotent_and_never_replaces_other_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("verified.jar");
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| atomic_write(&path, b"exact bytes"));
+            let b = scope.spawn(|| atomic_write(&path, b"exact bytes"));
+            a.join().unwrap().unwrap();
+            b.join().unwrap().unwrap();
+        });
+        assert!(atomic_write(&path, b"different bytes").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"exact bytes");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -1117,7 +1200,7 @@ mod tests {
         assert!(compare_runtime_profile(&profile, &[]).is_empty());
     }
 
-    fn stored_jar(name: &str, contents: &[u8]) -> Vec<u8> {
+    pub(crate) fn stored_jar(name: &str, contents: &[u8]) -> Vec<u8> {
         let name = name.as_bytes();
         let crc = crc32(contents);
         let mut out = Vec::new();

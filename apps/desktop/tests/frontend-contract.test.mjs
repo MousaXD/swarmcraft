@@ -20,7 +20,7 @@ async function desktopText(name) {
   return readFile(new URL(name, desktopRoot), 'utf8');
 }
 
-test('runtime configuration is persisted before direct host launch', async () => {
+test('runtime configuration is persisted before legacy Play dispatch', async () => {
   const calls = [];
   const backend = createBackendAdapter(async (command, payload) => {
     calls.push({ command, payload });
@@ -64,6 +64,19 @@ test('failed runtime persistence never silently proceeds as failover-ready', asy
   assert.deepEqual(calls, ['configure_world_runtime']);
 });
 
+test('legacy Play dispatch uses the same safe native runtime launcher and never advertises a fake multiplayer PID', async () => {
+  const native = await desktopText('src-tauri/src/main.rs');
+  const legacy = native.match(/async fn host_world\(([\s\S]*?)\n\}/)?.[1] || '';
+  assert.match(legacy, /runtime_launch\(app, processes, world\)\.await/);
+  assert.doesNotMatch(legacy, /start_host\(|swarmcraft-host/);
+  const app = await text('app.js');
+  assert.match(app, /pid == null\s*\? 'Fresh signed Minecraft route verified/);
+  assert.match(app, /pid == null\s*\? 'Authenticated Minecraft route verified/);
+  assert.match(app, /if \(selectedWorldId !== requestedWorld\) return;/);
+  const typedBridge = await desktopText('frontend/src/lib/native-bridge.ts');
+  assert.match(typedBridge, /host_world: \{[^\n]+result: number \| null/);
+});
+
 test('startup automatically initializes the node and ensures the daemon before loading worlds', async () => {
   const app = await text('app.js');
   const startup = app.match(/async function startup\(\) \{([\s\S]*?)\n\}/)?.[1] || '';
@@ -77,7 +90,8 @@ test('startup automatically initializes the node and ensures the daemon before l
 
 test('daemon ownership is idempotent and stale termination cannot clear a newer child', async () => {
   const runtime = await desktopText('src-tauri/src/runtime.rs');
-  assert.match(runtime, /if let Some\(pid\) = guard\.existing_pid\(CommandChild::pid\) \{\s*return Ok\(pid\);/);
+  assert.match(runtime, /if let Some\(pid\) = guard\.existing_pid_for_world\(world\.as_deref\(\), CommandChild::pid\)\? \{\s*return Ok\(pid\);/);
+  assert.match(runtime, /a_direct_solo_host_pid_cannot_be_reused_for_another_world/);
   assert.match(runtime, /clear_if_generation\(generation\)/);
   assert.match(runtime, /stale_termination_cannot_clear_newer_owned_process/);
   assert.match(runtime, /existing_owned_process_is_idempotent/);
@@ -172,9 +186,9 @@ test('manual transfer remains unavailable without one safe backend orchestration
     }
     return 'ok';
   });
-  assert.deepEqual(backend.migration.capabilities, { status: false, transfer: false, wake: false });
+  assert.deepEqual(backend.migration.capabilities, { status: false, transfer: false, automaticTransfer: false, wake: false });
   await backend.listWorlds();
-  assert.deepEqual(backend.migration.capabilities, { status: true, transfer: false, wake: true });
+  assert.deepEqual(backend.migration.capabilities, { status: true, transfer: false, automaticTransfer: false, wake: true });
   const state = await backend.migration.readState('scworld:test');
   assert.equal(state.phase, 'waiting_for_authority');
   await backend.migration.wakeWorld('scworld:test');
@@ -224,7 +238,12 @@ test('Tauri bridge exposes runtime persistence, daemon ensure, and structured co
   assert.match(main, /"runtime-configure"\.into\(\)/);
   assert.match(main, /"--accept-eula"\.into\(\)/);
   assert.match(main, /async fn connectivity_diagnostics/);
-  assert.match(main, /"diagnostics"\.into\(\)[\s\S]*"connectivity"\.into\(\)[\s\S]*"--json"\.into\(\)/);
+  const diagnostics = main.slice(main.indexOf('async fn connectivity_diagnostics'), main.indexOf('/// Compatibility entrypoint'));
+  assert.match(diagnostics, /processes\.connectivity_diagnostics_json\(\)/);
+  assert.doesNotMatch(diagnostics, /run_cli/, 'Do not bypass the owned daemon generation with a CLI fallback');
+  const invite = main.slice(main.indexOf('async fn create_invite('), main.indexOf('fn validate_invite_token'));
+  assert.match(invite, /processes\.current_connectivity_snapshot\(\)/);
+  assert.match(invite, /processes\.require_current_connectivity_snapshot\(&snapshot\)/);
   assert.match(runtimeCommands, /pub fn ensure_daemon_running/);
 });
 

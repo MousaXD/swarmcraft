@@ -2,6 +2,8 @@
 """Diagnostic redaction regression tests; no live network or simulated certification."""
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -24,6 +26,67 @@ class TestCanonicalCliIdentifiers(unittest.TestCase):
         self.assertEqual(node.canonical_peer_id(self.PEER.upper()), "scpeer:" + self.PEER)
         for bad in ("scworld:" + self.PEER, "secret", "", None):
             self.assertIsNone(node.canonical_peer_id(bad))
+
+
+class TestVerifiedGameRouteProbe(unittest.TestCase):
+    WORLD = "ab" * 32
+    PEER = "cd" * 32
+    SALT = "ef" * 32
+    NOW = 2_000_000
+
+    def report(self):
+        return {
+            "world_id": "scworld:" + self.WORLD,
+            "state": "verified",
+            "quorum_verified": True, "hosting_consent_verified": True,
+            "server_ready": True, "route_verified": True,
+            "authority_peer_id": "scpeer:" + self.PEER,
+            "local_gateway": "127.0.0.1:25570",
+            "epoch": 3, "fencing_token": 4,
+            "snapshot_hash": "1" * 64,
+            "verified_at_unix_ms": self.NOW - 100,
+            "valid_until_unix_ms": self.NOW + 4000,
+        }
+
+    def probe(self, report, code=0):
+        from types import SimpleNamespace
+        response = SimpleNamespace(returncode=code, stdout=json.dumps(report), stderr="private error")
+        with patch.object(node, "run", return_value=response) as runner:
+            result = node.verified_game_route("/usr/bin/swarmcraft", "/tmp/profile", self.WORLD,
+                                              self.SALT, now_ms=self.NOW)
+            runner.assert_called_once_with([
+                "/usr/bin/swarmcraft", "--data-dir", "/tmp/profile", "world", "game-route-status",
+                "scworld:" + self.WORLD, "--json"
+            ], timeout=8)
+            return result
+
+    def test_fresh_native_proof_redacts_identity_and_requires_loopback(self):
+        result = self.probe(self.report())
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["local_gateway"], "127.0.0.1:25570")
+        self.assertEqual(result["authority_fingerprint"], node.fp(self.SALT, "scpeer:" + self.PEER))
+        self.assertNotIn(self.PEER, json.dumps(result))
+
+    def test_wrong_world_stale_private_or_incomplete_proof_fails_closed(self):
+        replacements = (
+            ("world_id", "scworld:" + "aa" * 32),
+            ("state", "ready"),
+            ("quorum_verified", False),
+            ("hosting_consent_verified", False),
+            ("server_ready", False),
+            ("route_verified", False),
+            ("authority_peer_id", "not-a-peer-id"),
+            ("local_gateway", "192.168.1.2:25565"),
+            ("local_gateway", "127.0.0.1:65536"),
+            ("epoch", True),
+            ("snapshot_hash", "bad"),
+            ("verified_at_unix_ms", self.NOW - 6000),
+            ("valid_until_unix_ms", self.NOW - 1),
+        )
+        for field, value in replacements:
+            with self.subTest(field=field, value=value):
+                self.assertEqual(self.probe({**self.report(), field: value}), {"verified": False})
+        self.assertEqual(self.probe(self.report(), code=1), {"verified": False})
 
 
 class TestSanitizedDiagnostics(unittest.TestCase):
@@ -96,7 +159,10 @@ class TestRealCliCaptureContract(unittest.TestCase):
         })()
         outputs = list(map(completed, (status, identity, "OK snapshot #8\n",
                                        migration, readiness)))
-        with patch.object(node, "run", side_effect=outputs), patch.object(
+        outputs.append(SimpleNamespace(returncode=1, stdout="", stderr="route unavailable"))
+        with patch.object(node, "installed_executables", return_value={"swarmcraft": Path("/bin/true")}), patch.object(
+                node, "executable_digests", return_value={"swarmcraft": "55" * 32}), patch.object(
+                node, "run", side_effect=outputs), patch.object(
                 node, "world_server_inventory", return_value=[124]):
             with patch.object(node, "canonical_head_digest", return_value="44" * 32):
                 with patch.object(node, "hosting_consent", return_value={"available": True}):
@@ -116,6 +182,8 @@ class TestRealCliCaptureContract(unittest.TestCase):
         self.assertEqual(report["identity_fingerprint"], node.fp(args.salt, "scpeer:" + self.PEER))
         self.assertEqual(report["world_fingerprint"], node.fp(args.salt, self.WORLD))
         self.assertTrue(report["minecraft_client_process_observed"])
+        self.assertEqual(report["game_route_status"], {"verified": False})
+        self.assertEqual(report["installed_executable_sha256"], {"swarmcraft": "55" * 32})
 
 
 class TestWorldBoundJvmInventory(unittest.TestCase):
@@ -256,6 +324,108 @@ class TestInstalledPackageIntegrity(unittest.TestCase):
                 with patch.object(node, "run", return_value=SimpleNamespace(
                         returncode=returncode, stdout=stdout, stderr=stderr)):
                     self.assertFalse(node.installed_package_integrity("swarmcraft-desktop"))
+
+
+@unittest.skipUnless(shutil.which("dpkg-deb") and shutil.which("timeout"), "Debian archive tools required")
+class TestPinnedExecutablePayload(unittest.TestCase):
+    """Build inert, uninstalled packages; no real package database changes."""
+    def fixture(self, root, changed=None, missing=None, alias=None):
+        installed = root / "installed"
+        installed.mkdir(exist_ok=True)
+        binary, cli = installed / "swarmcraft-desktop", installed / "swarmcraft"
+        names = ("swarmcraft-desktop", "swarmcraft", "swarmcraft-host", "swarmcraft-runtime", "swarmcraft-import")
+        staging = root / "archive"
+        staging.mkdir(exist_ok=True)
+        control = staging / "DEBIAN"
+        control.mkdir(exist_ok=True)
+        # The fixture remains inside a private temporary root, but dpkg-deb
+        # requires conventional control-directory permissions.
+        control.chmod(0o755)
+        (control / "control").write_text(
+            "Package: swarm-craft\nVersion: 0.5.1\nArchitecture: amd64\n"
+            "Maintainer: QA Fixture <qa@example.invalid>\nDescription: inert archive fixture\n")
+        member_dir = staging / installed.as_posix().lstrip("/")
+        member_dir.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            path = installed / name
+            path.write_bytes(("inert " + name).encode())
+            path.chmod(0o755)
+            member = member_dir / name
+            if name == missing:
+                continue
+            if name == alias:
+                member.symlink_to("swarmcraft")
+            else:
+                member.write_bytes(path.read_bytes() + (b" different build" if name == changed else b""))
+                member.chmod(0o755)
+        deb = root / "candidate.deb"
+        subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(staging), str(deb)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
+        return deb, node.installed_executables(binary, cli)
+
+    def preflight(self, deb, paths, profile):
+        from types import SimpleNamespace
+        args = SimpleNamespace(package=str(deb), binary=str(paths["desktop"]),
+                               cli=str(paths["swarmcraft"]), data_dir=str(profile), salt="ab" * 32)
+        original = node.run
+
+        def package_db(argv, timeout=15):
+            if argv[0] == "dpkg-deb":
+                return original(argv, timeout)
+            if argv[0] == "dpkg":
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if argv[1] == "-W":
+                return SimpleNamespace(returncode=0, stdout="install ok installed 0.5.1", stderr="")
+            if argv[1] == "-S":
+                return SimpleNamespace(returncode=0, stdout="swarm-craft: " + argv[-1], stderr="")
+            if argv[1] == "-L":
+                return SimpleNamespace(returncode=0, stdout="\n".join(map(str, paths.values())), stderr="")
+            raise AssertionError("unexpected package query")
+
+        from io import BytesIO
+        with patch.object(node, "run", side_effect=package_db), patch.object(
+                node.urllib.request, "urlopen", return_value=BytesIO(b"203.0.113.1")) as network:
+            try:
+                return node.preflight(args)
+            except SystemExit:
+                network.assert_not_called()
+                raise
+
+    def test_real_archive_pins_all_five_installed_executable_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            deb, paths = self.fixture(root)
+            self.assertEqual(node.deb_executable_digests(deb, paths), node.executable_digests(paths))
+            report = self.preflight(deb, paths, root / "profile")
+            self.assertIs(report["package_payload_verified"], True)
+            self.assertEqual(report["installed_executable_sha256"], node.executable_digests(paths))
+            self.assertEqual(report["package_sha256"], node.digest(deb))
+
+    def test_same_version_different_build_fails_despite_clean_package_database(self):
+        for changed in ("swarmcraft-desktop", "swarmcraft", "swarmcraft-host", "swarmcraft-runtime", "swarmcraft-import"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                deb, paths = self.fixture(root, changed=changed)
+                with self.assertRaises(SystemExit):
+                    self.preflight(deb, paths, root / "profile")
+
+    def test_missing_or_symlink_archive_member_is_rejected(self):
+        for kwargs in ({"missing": "swarmcraft-import"}, {"alias": "swarmcraft-runtime"}):
+            with self.subTest(kwargs=kwargs), tempfile.TemporaryDirectory() as temp:
+                deb, paths = self.fixture(Path(temp), **kwargs)
+                with self.assertRaises(SystemExit):
+                    node.deb_executable_digests(deb, paths)
+
+    def test_prefix_named_or_symlink_sidecar_does_not_satisfy_installed_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, paths = self.fixture(Path(temp))
+            target = paths["swarmcraft-host"]
+            target.rename(target.with_name(target.name + "-other"))
+            with self.assertRaises(SystemExit):
+                node.installed_executables(paths["desktop"], paths["swarmcraft"])
+            target.symlink_to(target.with_name(target.name + "-other"))
+            with self.assertRaises(SystemExit):
+                node.installed_executables(paths["desktop"], paths["swarmcraft"])
 
 
 class TestFabricClientProvenance(unittest.TestCase):

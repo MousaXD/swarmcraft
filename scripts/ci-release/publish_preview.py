@@ -8,7 +8,9 @@ from pathlib import Path
 import re
 import subprocess
 
-from verify_artifacts import COMMIT, PLATFORM_EXTENSIONS, sha256_file, verify_checksum
+from verify_artifacts import (COMMIT, RELEASE_SCOPES, expected_groups, preview_package_names,
+                              sha256_file, unique_object, verify_checksum, verify_debian_metadata, verify_fabric_metadata,
+                              workspace_version)
 
 
 def gh(*args: str) -> str:
@@ -17,18 +19,43 @@ def gh(*args: str) -> str:
 
 def staged_assets(directory: Path, commit: str) -> dict[str, tuple[int, str]]:
     manifest_name = "release-provenance.json"
+    if not directory.is_dir() or directory.is_symlink():
+        raise ValueError("unsafe preview staging directory")
     files = {path.name: path for path in directory.iterdir()}
     if any(not path.is_file() or path.is_symlink() for path in files.values()):
         raise ValueError("preview staging contains an unsafe entry")
-    manifest = json.loads(files[manifest_name].read_text(encoding="utf-8"))
+    if manifest_name not in files or files[manifest_name].stat().st_size > 65536:
+        raise ValueError("missing or oversized preview provenance")
+    manifest = json.loads(files[manifest_name].read_text(encoding="utf-8"),
+                          object_pairs_hook=unique_object)
+    if not isinstance(manifest, dict) or set(manifest) != {"commit", "version", "channel", "scope", "assets"}:
+        raise ValueError("invalid preview provenance schema")
     if manifest["commit"] != commit or manifest["channel"] != "preview":
         raise ValueError("preview staging belongs to a different commit or channel")
+    version = workspace_version()
+    if manifest["version"] != version:
+        raise ValueError("preview provenance version differs from checked-out workspace")
+    if manifest["scope"] != RELEASE_SCOPES["preview"]:
+        raise ValueError("invalid preview provenance scope")
+    canonical = preview_package_names(version)
+    groups = expected_groups("preview", commit)
     packages = manifest["assets"]
+    fields = {"platform", "file", "bytes", "sha256", "source_artifact"}
+    if not isinstance(packages, list) or any(
+        not isinstance(package, dict) or set(package) != fields
+        or not isinstance(package["platform"], str) or package["platform"] not in groups
+        or not isinstance(package["file"], str)
+        or type(package["bytes"]) is not int or package["bytes"] <= 0
+        or package["source_artifact"] != groups[package["platform"]]
+        for package in packages
+    ):
+        raise ValueError("invalid preview provenance package records or exact source groups")
     names = {package["file"] for package in packages}
     expected_names = {manifest_name, *names, *(f"{name}.sha256" for name in names)}
     if (
-        len(packages) != len(PLATFORM_EXTENSIONS)
-        or {package["platform"] for package in packages} != PLATFORM_EXTENSIONS.keys()
+        len(packages) != len(canonical)
+        or {package["platform"] for package in packages} != canonical.keys()
+        or any(package["file"] != canonical[package["platform"]] for package in packages)
         or len(names) != len(packages)
         or files.keys() != expected_names
     ):
@@ -45,6 +72,10 @@ def staged_assets(directory: Path, commit: str) -> dict[str, tuple[int, str]]:
         size = files[name].stat().st_size
         if (size, digest) != (package["bytes"], package["sha256"]):
             raise ValueError(f"staged package changed after verification: {name}")
+        if package["platform"] == "linux":
+            verify_debian_metadata(files[name], version)
+        elif package["platform"] == "fabric":
+            verify_fabric_metadata(files[name], version)
         assets[name] = (size, f"sha256:{digest}")
     return assets
 

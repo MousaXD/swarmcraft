@@ -1,10 +1,15 @@
 use crate::{
-    transaction::{canonical_file_exists, durable_atomic_write, durable_remove, read_canonical_file},
+    transaction::{
+        canonical_file_exists, durable_atomic_write, durable_remove, durable_write_exact_or_absent, read_canonical_file,
+    },
     Storage, StorageError,
 };
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
-use swarm_protocol::{peer_id_from_public_key, RecoveryBallotV1, RecoveryVoteV1, SoloBranchV1, WorldConfigV1, WorldId};
+use swarm_protocol::{
+    peer_id_from_public_key, EpochMode, EpochRecordV1, Hash32, MembershipRecordV1, RecoveryBallotV1, RecoveryVoteV1,
+    SoloBranchV1, TransferPhase, WorldConfigV1, WorldId,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableRecoveryPromiseV1 {
@@ -26,6 +31,167 @@ impl Storage {
         vote: &RecoveryVoteV1,
     ) -> Result<RecoveryPromiseResult, StorageError> {
         let _guard = self.lock_world_transaction(ballot.world_id)?;
+        self.promise_recovery_ballot_locked(ballot, vote)
+    }
+
+    /// Production vote admission: compare the verified canonical base again
+    /// under the same world transaction as the durable promise write.
+    /// A delayed request cannot recreate a predecessor's promise after an
+    /// epoch advance or persist a vote for a replaced checkpoint or roster.
+    pub fn promise_recovery_ballot_at(
+        &self,
+        expected: &EpochRecordV1,
+        ballot: &RecoveryBallotV1,
+        vote: &RecoveryVoteV1,
+    ) -> Result<RecoveryPromiseResult, StorageError> {
+        let _guard = self.lock_world_transaction(ballot.world_id)?;
+        self.promise_recovery_ballot_at_locked(expected, ballot, vote)
+    }
+
+    /// Resume only an exact existing self-vote. Visibility after a failed
+    /// directory sync is not proof of durability. Never recreate a missing
+    /// promise or replace a different ballot as part of restart recovery.
+    pub fn confirm_recovery_promise_at(
+        &self,
+        expected: &EpochRecordV1,
+        promise: &DurableRecoveryPromiseV1,
+    ) -> Result<(), StorageError> {
+        let world = promise.ballot.world_id;
+        let _guard = self.lock_world_transaction(world)?;
+        if self.load_recovery_promise(world)? != *promise {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        match self.promise_recovery_ballot_at_locked(expected, &promise.ballot, &promise.vote)? {
+            RecoveryPromiseResult::Idempotent => Ok(()),
+            _ => Err(StorageError::WorldMetadataMismatch),
+        }
+    }
+
+    fn promise_recovery_ballot_at_locked(
+        &self,
+        expected: &EpochRecordV1,
+        ballot: &RecoveryBallotV1,
+        vote: &RecoveryVoteV1,
+    ) -> Result<RecoveryPromiseResult, StorageError> {
+        let world = ballot.world_id;
+        self.ensure_no_device_retirement_locked(world)?;
+        let membership = self.validate_recovery_base_locked(expected, ballot)?;
+        let invalid = || StorageError::WorldMetadataMismatch;
+        swarm_core::verify_recovery_vote_signature(vote).map_err(|_| invalid())?;
+        if !membership.members.iter().any(|member| {
+            !member.banned && member.peer_id == vote.voter_peer_id && member.public_key == vote.voter_public_key
+        }) {
+            return Err(invalid());
+        }
+        let pending = self.load_pending_recovery_certificate_locked(expected)?;
+        match self.load_recovery_promise(world) {
+            Ok(promise) => {
+                swarm_core::verify_recovery_ballot_signature(&promise.ballot).map_err(|_| invalid())?;
+                swarm_core::verify_recovery_vote_signature(&promise.vote).map_err(|_| invalid())?;
+                if promise.vote.voter_peer_id != vote.voter_peer_id
+                    || promise.vote.voter_public_key != vote.voter_public_key
+                {
+                    return Err(invalid());
+                }
+                if let Some(proof) = pending.as_ref() {
+                    // Do not change the durable vote/round under a staged
+                    // certificate, even when the caller offers the same value.
+                    if proof.ballot == *ballot && promise.ballot == *ballot && promise.vote == *vote {
+                        self.sync_exact_recovery_promise_locked(&promise)?;
+                        return Ok(RecoveryPromiseResult::Idempotent);
+                    }
+                    return Err(invalid());
+                }
+            }
+            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                if pending.is_some() {
+                    return Err(invalid());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        self.promise_recovery_ballot_locked(ballot, vote)
+    }
+
+    pub(crate) fn validate_recovery_base_locked(
+        &self,
+        expected: &EpochRecordV1,
+        ballot: &RecoveryBallotV1,
+    ) -> Result<MembershipRecordV1, StorageError> {
+        let world = ballot.world_id;
+        let invalid = || StorageError::WorldMetadataMismatch;
+        if expected.world_id != world
+            || self.load_epoch_record(world)? != *expected
+            || ballot.base_epoch != expected.epoch_number
+            || ballot.base_fencing_token != expected.fencing_token
+            || !ballot.generation_is_well_formed()
+            || self.first_contact_replay_pinned_locked(world)?
+            || !self.list_solo_conflicts(world)?.is_empty()
+        {
+            return Err(invalid());
+        }
+        swarm_core::verify_signature(
+            expected.authority_peer_id,
+            expected.authority_public_key,
+            &expected.signing_bytes()?,
+            &expected.signature,
+        )
+        .map_err(|_| invalid())?;
+        swarm_core::verify_recovery_ballot_signature(ballot).map_err(|_| invalid())?;
+        match self.load_membership_promise(world) {
+            Ok(_) => return Err(invalid()),
+            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match self.load_transfer_record(world) {
+            Ok(transfer) => {
+                swarm_core::verify_transfer_signature(&transfer).map_err(|_| invalid())?;
+                let activated = expected.mode == EpochMode::Quorum
+                    && expected.authority_peer_id == transfer.to_peer_id
+                    && expected.epoch_number == transfer.next_epoch
+                    && expected.fencing_token == transfer.next_fencing_token
+                    && expected.previous_epoch_hash.is_some();
+                let superseded =
+                    expected.epoch_number > transfer.next_epoch && expected.fencing_token > transfer.next_fencing_token;
+                if transfer.from_peer_id == transfer.to_peer_id
+                    || transfer.phase != TransferPhase::Committed
+                    || !(activated || superseded)
+                {
+                    return Err(invalid());
+                }
+            }
+            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let membership = self.load_membership_record(world)?;
+        let descriptor = self.load_world_descriptor(world)?;
+        swarm_core::verify_membership_signature(&membership).map_err(|_| invalid())?;
+        if membership.epoch != expected.epoch_number
+            || membership.record_hash()? != ballot.membership_hash
+            || membership.members != descriptor.members
+            || !descriptor.member(ballot.candidate_peer_id).is_some_and(|member| {
+                !member.banned && member.authority_eligible && member.public_key == ballot.candidate_public_key
+            })
+        {
+            return Err(invalid());
+        }
+        let head = self.load_or_initialize_canonical_head_locked(world)?.head;
+        self.validate_no_orphan_manifests_locked(world, head)?;
+        let head = head.ok_or_else(invalid)?;
+        let snapshot = self.load_snapshot_file_unchecked(world, head.snapshot_number)?;
+        swarm_core::verify_snapshot_signature(&snapshot).map_err(|_| invalid())?;
+        if snapshot.manifest_hash()? != ballot.base_snapshot_hash || snapshot.state_root != ballot.base_state_hash {
+            return Err(invalid());
+        }
+        Ok(membership)
+    }
+
+    fn promise_recovery_ballot_locked(
+        &self,
+        ballot: &RecoveryBallotV1,
+        vote: &RecoveryVoteV1,
+    ) -> Result<RecoveryPromiseResult, StorageError> {
+        self.ensure_no_device_retirement_locked(ballot.world_id)?;
         ballot.validate_semantics()?;
         vote.validate_semantics()?;
         if !vote.matches_ballot(ballot)?
@@ -50,14 +216,24 @@ impl Storage {
                 return Ok(RecoveryPromiseResult::Rejected { highest_round: existing.ballot.round });
             }
             if ballot.round == existing.ballot.round {
-                if ballot.ballot_hash()? == existing.ballot.ballot_hash()? {
+                if *ballot == existing.ballot && *vote == existing.vote {
+                    self.sync_exact_recovery_promise_locked(existing)?;
                     return Ok(RecoveryPromiseResult::Idempotent);
                 }
                 return Ok(RecoveryPromiseResult::Rejected { highest_round: existing.ballot.round });
             }
-            if !same_recovery_base(&existing.ballot, ballot) {
+            if !same_recovery_base(&existing.ballot, ballot)
+                || existing.vote.voter_peer_id != vote.voter_peer_id
+                || existing.vote.voter_public_key != vote.voter_public_key
+            {
                 return Ok(RecoveryPromiseResult::Rejected { highest_round: existing.ballot.round });
             }
+            // A higher round does not retract an earlier signed vote: a
+            // collector may still hold it. Preserve the exact current bytes
+            // before replacing the live promise. If archiving fails, leave
+            // the original vote/fence intact. An interrupted archive-only
+            // write is idempotent on retry.
+            self.archive_recovery_promise_locked(ballot.world_id, existing)?;
         }
 
         let promise = DurableRecoveryPromiseV1 { ballot: ballot.clone(), vote: vote.clone() };
@@ -66,13 +242,25 @@ impl Storage {
         Ok(RecoveryPromiseResult::Accepted)
     }
 
+    pub(crate) fn sync_exact_recovery_promise_locked(
+        &self,
+        promise: &DurableRecoveryPromiseV1,
+    ) -> Result<(), StorageError> {
+        let path = self.control_path_v2(promise.ballot.world_id, "recovery-promise.postcard");
+        if self.load_recovery_promise(promise.ballot.world_id)? != *promise {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        durable_write_exact_or_absent(&path, &postcard::to_allocvec(promise)?)
+    }
+
     pub fn load_recovery_promise(&self, world: WorldId) -> Result<DurableRecoveryPromiseV1, StorageError> {
         let path = self.control_path_v2(world, "recovery-promise.postcard");
         let bytes = read_canonical_file(&path)?;
         let promise: DurableRecoveryPromiseV1 = postcard::from_bytes(&bytes)?;
         promise.ballot.validate_semantics()?;
         promise.vote.validate_semantics()?;
-        if promise.ballot.world_id != world
+        if bytes != postcard::to_allocvec(&promise)?
+            || promise.ballot.world_id != world
             || promise.vote.world_id != world
             || !promise.vote.matches_ballot(&promise.ballot)?
         {
@@ -81,8 +269,76 @@ impl Storage {
         Ok(promise)
     }
 
-    /// Clear only after the accepted canonical epoch has advanced beyond this
-    /// promise. Callers must not use this as a timeout mechanism.
+    /// Denial-only fence for ordinary canonical writes. A replica may have
+    /// durably staged a majority certificate without having cast a vote itself
+    /// (interruption between proof and epoch publication). Both durable forms
+    /// must block the predecessor, not only the local promise.
+    pub(crate) fn ensure_recovery_evidence_superseded_locked(&self, world: WorldId) -> Result<(), StorageError> {
+        let promise = match self.load_recovery_promise(world) {
+            Ok(promise) => Some(promise),
+            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let certificates = self.load_recovery_certificates(world)?;
+        if promise.is_none() && certificates.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let epoch = self.load_epoch_record(world)?;
+        if let Some(promise) = promise.as_ref() {
+            self.validate_recovery_promise_supersession(&epoch, promise)?;
+        }
+        for proof in certificates.iter().flatten() {
+            let ballot = &proof.ballot;
+            // Neither component may move backwards. A certificate at the
+            // accepted generation must match that accepted Recovery record.
+            if ballot.target_epoch > epoch.epoch_number
+                || ballot.target_fencing_token > epoch.fencing_token
+                || ((ballot.target_epoch == epoch.epoch_number || ballot.target_fencing_token == epoch.fencing_token)
+                    && !crate::recovery_v2::matches_recovery_epoch(proof, &epoch))
+            {
+                return Err(StorageError::WorldMetadataMismatch);
+            }
+        }
+        Ok(())
+    }
+
+    /// Observe current recovery fences under the canonical world lock. This is
+    /// a denial check, not a live authority grant or an old-writer exit proof.
+    pub fn require_recovery_transition_clear(&self, expected: &EpochRecordV1) -> Result<(), StorageError> {
+        let _guard = self.lock_world_transaction(expected.world_id)?;
+        if self.load_epoch_record(expected.world_id)? != *expected {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        self.ensure_recovery_evidence_superseded_locked(expected.world_id)
+    }
+
+    fn validate_recovery_promise_supersession(
+        &self,
+        epoch: &EpochRecordV1,
+        promise: &DurableRecoveryPromiseV1,
+    ) -> Result<(), StorageError> {
+        if epoch.world_id != promise.ballot.world_id
+            || epoch.epoch_number < promise.ballot.target_epoch
+            || epoch.fencing_token < promise.ballot.target_fencing_token
+        {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        swarm_core::verify_signature(
+            epoch.authority_peer_id,
+            epoch.authority_public_key,
+            &epoch.signing_bytes()?,
+            &epoch.signature,
+        )
+        .map_err(|_| StorageError::WorldMetadataMismatch)?;
+        swarm_core::verify_recovery_ballot_signature(&promise.ballot)
+            .map_err(|_| StorageError::WorldMetadataMismatch)?;
+        swarm_core::verify_recovery_vote_signature(&promise.vote).map_err(|_| StorageError::WorldMetadataMismatch)
+    }
+
+    /// Clear only after the actual accepted signed canonical epoch has
+    /// advanced to or beyond both components of the promised generation.
+    /// The caller's observation is a CAS, not evidence of advancement.
+    /// Archive the exact signed promise bytes before removing the live fence.
     pub fn clear_recovery_promise_after_epoch_advance(
         &self,
         world: WorldId,
@@ -99,8 +355,40 @@ impl Storage {
         if accepted_epoch < promise.ballot.target_epoch {
             return Ok(false);
         }
-        durable_remove(&self.control_path_v2(world, "recovery-promise.postcard"))?;
+        let epoch = self.load_epoch_record(world)?;
+        if epoch.epoch_number != accepted_epoch {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        self.archive_and_remove_recovery_promise_locked(&epoch, &promise)?;
         Ok(true)
+    }
+
+    pub(crate) fn archive_and_remove_recovery_promise_locked(
+        &self,
+        epoch: &EpochRecordV1,
+        promise: &DurableRecoveryPromiseV1,
+    ) -> Result<(), StorageError> {
+        self.validate_recovery_promise_supersession(epoch, promise)?;
+        self.archive_recovery_promise_locked(epoch.world_id, promise)?;
+        durable_remove(&self.control_path_v2(epoch.world_id, "recovery-promise.postcard"))?;
+        Ok(())
+    }
+
+    /// Archive only the exact live promise while holding the world lock.
+    /// Retained evidence is not a new vote, certificate or authority grant.
+    fn archive_recovery_promise_locked(
+        &self,
+        world: WorldId,
+        promise: &DurableRecoveryPromiseV1,
+    ) -> Result<(), StorageError> {
+        let path = self.control_path_v2(world, "recovery-promise.postcard");
+        let bytes = read_canonical_file(&path)?;
+        let exact: DurableRecoveryPromiseV1 = postcard::from_bytes(&bytes)?;
+        if &exact != promise || bytes != postcard::to_allocvec(promise)? {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
+        self.archive_history_locked(world, &format!("recovery-promise-{hash}.postcard"), &bytes)
     }
 
     /// WorldConfig authority transition rule:
@@ -113,6 +401,9 @@ impl Storage {
     /// * sequence and previous hash must extend the accepted config exactly.
     pub fn save_world_config(&self, config: &WorldConfigV1) -> Result<(), StorageError> {
         let _guard = self.lock_world_transaction(config.world_id)?;
+        if self.first_contact_replay_pinned_locked(config.world_id)? {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
         let mut config = config.clone();
         config.normalize_canonical();
         config.validate_semantics()?;
@@ -140,6 +431,7 @@ impl Storage {
             return Err(StorageError::WorldMetadataMismatch);
         }
 
+        self.ensure_recovery_evidence_superseded_locked(config.world_id)?;
         let accepted_epoch = match self.load_epoch_record(config.world_id) {
             Ok(epoch) => Some(epoch),
             Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => None,
@@ -160,11 +452,22 @@ impl Storage {
             }
         }
 
+        // Keep the exact signed predecessor under its chain-link hash before
+        // replacing the canonical value. Historical config never changes
+        // the authority used for the live config validation above.
+        if let Some(previous) = existing.as_ref() {
+            self.archive_history_locked(
+                previous.world_id,
+                &format!("config-{}.postcard", previous.config_hash()?),
+                &postcard::to_allocvec(previous)?,
+            )?;
+        }
         let bytes = postcard::to_allocvec(&config)?;
         durable_atomic_write(&self.control_path_v2(config.world_id, "world-config.postcard"), &bytes)
     }
 
     pub fn load_world_config(&self, world: WorldId) -> Result<WorldConfigV1, StorageError> {
+        self.ensure_stale_publication_clear(world)?;
         let path = self.control_path_v2(world, "world-config.postcard");
         let bytes = read_canonical_file(&path)?;
         let config: WorldConfigV1 = postcard::from_bytes(&bytes)?;
@@ -172,6 +475,21 @@ impl Storage {
             return Err(StorageError::WorldMetadataMismatch);
         }
         config.validate_semantics()?;
+        self.ensure_stale_publication_clear(world)?;
+        Ok(config)
+    }
+
+    pub fn load_world_config_by_hash(&self, world: WorldId, hash: Hash32) -> Result<WorldConfigV1, StorageError> {
+        let _guard = self.lock_world_transaction(world)?;
+        let name = format!("config-{hash}.postcard");
+        let config: WorldConfigV1 = match self.read_history_locked(world, &name)? {
+            Some(bytes) => postcard::from_bytes(&bytes)?,
+            None => self.load_world_config(world)?,
+        };
+        config.validate_semantics()?;
+        if config.world_id != world || config.config_hash()? != hash {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
         Ok(config)
     }
 
@@ -241,6 +559,32 @@ impl Storage {
         }
         branches.sort_by_key(|branch| (branch.head_epoch, branch.head_sequence, branch.head_snapshot_hash));
         Ok(branches)
+    }
+
+    /// Local publication preference only. Never changes signed config,
+    /// membership, storage roots, or authority. An unreadable marker denies
+    /// discovery rather than silently resuming publication.
+    pub fn discovery_listing_paused(&self, world: WorldId) -> Result<bool, StorageError> {
+        let path = self.control_path_v2(world, "discovery-listing.paused");
+        if !canonical_file_exists(&path)? {
+            return Ok(false);
+        }
+        if read_canonical_file(&path)? != b"swarmcraft-discovery-paused-v1\n" {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        Ok(true)
+    }
+
+    pub fn set_discovery_listing_paused(&self, world: WorldId, paused: bool) -> Result<(), StorageError> {
+        self.load_world(world)?;
+        let _guard = self.lock_world_transaction(world)?;
+        let path = self.control_path_v2(world, "discovery-listing.paused");
+        if paused {
+            durable_atomic_write(&path, b"swarmcraft-discovery-paused-v1\n")?;
+        } else if self.discovery_listing_paused(world)? {
+            durable_remove(&path)?;
+        }
+        Ok(())
     }
 
     pub fn set_background_seeding(&self, world: WorldId, enabled: bool) -> Result<(), StorageError> {
@@ -428,6 +772,132 @@ mod tests {
         );
     }
 
+    #[test]
+    fn visible_recovery_promise_requires_successful_sync_before_idempotent_vote() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, world) = test_world();
+        let store = Storage::open(temp.path()).unwrap();
+        let candidate = swarm_core::PeerIdentity::from_secret_bytes([2; 32]);
+        let voter = swarm_core::PeerIdentity::from_secret_bytes([6; 32]);
+        let mut ballot = ballot(world, 2, 1);
+        swarm_core::sign_recovery_ballot(&candidate, &mut ballot).unwrap();
+        let mut vote = vote(&ballot, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut vote).unwrap();
+        let path = store.control_path_v2(world, "recovery-promise.postcard");
+        let directory = path.parent().unwrap();
+        crate::transaction::fail_next_directory_sync_for_test(directory);
+        assert!(store.promise_recovery_ballot(&ballot, &vote).is_err());
+        let visible = store.load_recovery_promise(world).unwrap();
+        assert_eq!(visible.ballot, ballot);
+        assert_eq!(visible.vote, vote);
+        let bytes = fs::read(&path).unwrap();
+        crate::transaction::fail_next_directory_sync_for_test(directory);
+        assert!(store.promise_recovery_ballot(&ballot, &vote).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(store.promise_recovery_ballot(&ballot, &vote).unwrap(), RecoveryPromiseResult::Idempotent);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn higher_recovery_round_archives_exact_signed_votes_and_retries_after_interruption() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, world) = test_world();
+        let store = Storage::open(temp.path()).unwrap();
+        let candidate = swarm_core::PeerIdentity::from_secret_bytes([2; 32]);
+        let voter = swarm_core::PeerIdentity::from_secret_bytes([6; 32]);
+        let mut first = ballot(world, 2, 1);
+        swarm_core::sign_recovery_ballot(&candidate, &mut first).unwrap();
+        let mut first_vote = vote(&first, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut first_vote).unwrap();
+        assert_eq!(store.promise_recovery_ballot(&first, &first_vote).unwrap(), RecoveryPromiseResult::Accepted);
+        let path = store.control_path_v2(world, "recovery-promise.postcard");
+        let bytes = fs::read(&path).unwrap();
+        let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
+        let name = format!("recovery-promise-{hash}.postcard");
+        let original = store.load_recovery_promise(world).unwrap();
+        let mut second = first.clone();
+        second.round = 2;
+        swarm_core::sign_recovery_ballot(&candidate, &mut second).unwrap();
+        let mut second_vote = vote(&second, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut second_vote).unwrap();
+
+        // Simulate the durable archive-only interruption boundary without
+        // changing the current vote or pretending a higher round was cast.
+        {
+            let _guard = store.lock_world_transaction(world).unwrap();
+            store.archive_recovery_promise_locked(world, &original).unwrap();
+        }
+        drop(store);
+        let store = Storage::open(temp.path()).unwrap();
+        assert_eq!(store.load_recovery_promise(world).unwrap(), original);
+        assert_eq!(store.promise_recovery_ballot(&second, &second_vote).unwrap(), RecoveryPromiseResult::Accepted);
+        assert_eq!(store.read_history_locked(world, &name).unwrap(), Some(bytes.clone()));
+        let archived: DurableRecoveryPromiseV1 = postcard::from_bytes(&bytes).unwrap();
+        swarm_core::verify_recovery_ballot_signature(&archived.ballot).unwrap();
+        swarm_core::verify_recovery_vote_signature(&archived.vote).unwrap();
+        assert_eq!(archived.ballot, first);
+        assert_eq!(archived.vote, first_vote);
+        let second_bytes = fs::read(&path).unwrap();
+        let second_hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &second_bytes);
+        let second_name = format!("recovery-promise-{second_hash}.postcard");
+        let mut third = second.clone();
+        third.round = 3;
+        swarm_core::sign_recovery_ballot(&candidate, &mut third).unwrap();
+        let mut third_vote = vote(&third, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut third_vote).unwrap();
+        assert_eq!(store.promise_recovery_ballot(&third, &third_vote).unwrap(), RecoveryPromiseResult::Accepted);
+        assert_eq!(store.read_history_locked(world, &name).unwrap(), Some(bytes));
+        assert_eq!(store.read_history_locked(world, &second_name).unwrap(), Some(second_bytes));
+        assert_eq!(store.load_recovery_promise(world).unwrap().vote, third_vote);
+    }
+
+    #[test]
+    fn higher_recovery_round_refuses_conflicting_archive_and_voter_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, world) = test_world();
+        let store = Storage::open(temp.path()).unwrap();
+        let candidate = swarm_core::PeerIdentity::from_secret_bytes([2; 32]);
+        let voter = swarm_core::PeerIdentity::from_secret_bytes([6; 32]);
+        let other = swarm_core::PeerIdentity::from_secret_bytes([9; 32]);
+        let mut first = ballot(world, 2, 1);
+        swarm_core::sign_recovery_ballot(&candidate, &mut first).unwrap();
+        let mut first_vote = vote(&first, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut first_vote).unwrap();
+        store.promise_recovery_ballot(&first, &first_vote).unwrap();
+        let path = store.control_path_v2(world, "recovery-promise.postcard");
+        let bytes = fs::read(&path).unwrap();
+        let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
+        let name = format!("recovery-promise-{hash}.postcard");
+        let mut second = first.clone();
+        second.round = 2;
+        swarm_core::sign_recovery_ballot(&candidate, &mut second).unwrap();
+        let mut second_vote = vote(&second, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut second_vote).unwrap();
+        let mut wrong_voter = vote(&first, 9);
+        swarm_core::sign_recovery_vote(&other, &mut wrong_voter).unwrap();
+        assert_eq!(
+            store.promise_recovery_ballot(&first, &wrong_voter).unwrap(),
+            RecoveryPromiseResult::Rejected { highest_round: 1 }
+        );
+        let mut wrong_voter = vote(&second, 9);
+        swarm_core::sign_recovery_vote(&other, &mut wrong_voter).unwrap();
+        assert_eq!(
+            store.promise_recovery_ballot(&second, &wrong_voter).unwrap(),
+            RecoveryPromiseResult::Rejected { highest_round: 1 }
+        );
+        assert!(store.read_history_locked(world, &name).unwrap().is_none());
+        // Existing conflicting archive bytes must never be overwritten,
+        // nor may the current promise advance around that failure.
+        {
+            let _guard = store.lock_world_transaction(world).unwrap();
+            store.archive_history_locked(world, &name, b"conflicting history").unwrap();
+        }
+        assert!(store.promise_recovery_ballot(&second, &second_vote).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(store.read_history_locked(world, &name).unwrap(), Some(b"conflicting history".to_vec()));
+        assert_eq!(store.promise_recovery_ballot(&first, &first_vote).unwrap(), RecoveryPromiseResult::Idempotent);
+    }
+
     #[cfg(unix)]
     #[test]
     fn dangling_recovery_promise_is_not_missing_state() {
@@ -474,12 +944,59 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (_, world) = test_world();
         let store = Storage::open(temp.path()).unwrap();
-        let bob = ballot(world, 2, 1);
-        store.promise_recovery_ballot(&bob, &vote(&bob, 6)).unwrap();
+        let candidate = swarm_core::PeerIdentity::from_secret_bytes([2; 32]);
+        let voter = swarm_core::PeerIdentity::from_secret_bytes([6; 32]);
+        let mut bob = ballot(world, 2, 1);
+        swarm_core::sign_recovery_ballot(&candidate, &mut bob).unwrap();
+        let mut signed_vote = vote(&bob, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut signed_vote).unwrap();
+        store.promise_recovery_ballot(&bob, &signed_vote).unwrap();
+        let persisted = store.load_recovery_promise(world).unwrap();
         assert!(!store.clear_recovery_promise_after_epoch_advance(world, 4).unwrap());
-        assert!(store.load_recovery_promise(world).is_ok());
-        assert!(store.clear_recovery_promise_after_epoch_advance(world, 5).unwrap());
+        // A caller-supplied integer cannot replace durable epoch evidence.
+        assert!(store.clear_recovery_promise_after_epoch_advance(world, 5).is_err());
+        let mut epoch = EpochRecordV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            epoch_number: 5,
+            fencing_token: 8,
+            previous_epoch_hash: None,
+            base_state_hash: bob.base_state_hash,
+            authority_peer_id: candidate.peer_id(),
+            authority_public_key: candidate.public_key(),
+            mode: EpochMode::Quorum,
+            reason: "cleanup fixture".into(),
+            signature: Vec::new(),
+        };
+        epoch.signature = candidate.sign(&epoch.signing_bytes().unwrap());
+        // Simulate already-persisted historical state, not an ordinary
+        // publication that would bypass the live recovery fence.
+        assert!(store.save_epoch_record(&epoch).is_err());
+        {
+            let _guard = store.lock_world_transaction(world).unwrap();
+            store.save_epoch_record_locked(&epoch).unwrap();
+        }
+        assert!(store.clear_recovery_promise_after_epoch_advance(world, 5).is_err());
+        assert_eq!(store.load_recovery_promise(world).unwrap(), persisted);
+
+        epoch.previous_epoch_hash = Some(epoch.record_hash().unwrap());
+        epoch.epoch_number = 6;
+        epoch.fencing_token = 9;
+        epoch.signature = candidate.sign(&epoch.signing_bytes().unwrap());
+        assert!(store.save_epoch_record(&epoch).is_err());
+        {
+            let _guard = store.lock_world_transaction(world).unwrap();
+            store.save_epoch_record_locked(&epoch).unwrap();
+        }
+        assert!(store.clear_recovery_promise_after_epoch_advance(world, 5).is_err());
+        assert!(store.clear_recovery_promise_after_epoch_advance(world, 6).unwrap());
         assert!(store.load_recovery_promise(world).is_err());
+        let bytes = postcard::to_allocvec(&persisted).unwrap();
+        let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
+        assert_eq!(
+            store.read_history_locked(world, &format!("recovery-promise-{hash}.postcard")).unwrap(),
+            Some(bytes)
+        );
     }
 
     #[test]
@@ -534,6 +1051,14 @@ mod tests {
         let current_authority = world_config(world, 7, 2, Some(previous));
         store.save_world_config(&current_authority).unwrap();
         assert_eq!(store.load_world_config(world).unwrap(), current_authority);
+        drop(store);
+        let store = Storage::open(temp.path()).unwrap();
+        assert_eq!(store.load_world_config_by_hash(world, previous).unwrap(), first);
+        assert_eq!(
+            store.load_world_config_by_hash(world, current_authority.config_hash().unwrap()).unwrap(),
+            current_authority
+        );
+        assert!(store.load_world_config_by_hash(world, stale_authority.config_hash().unwrap()).is_err());
     }
 
     #[test]

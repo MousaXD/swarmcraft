@@ -1,5 +1,5 @@
-use crate::{require_value, run_cli};
-use tauri::AppHandle;
+use crate::{require_value, run_cli, RuntimeProcesses};
+use tauri::{AppHandle, State};
 
 const TRANSFER_WAIT_ATTEMPTS: usize = 160;
 const TRANSFER_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -45,6 +45,46 @@ pub async fn transfer_supported(app: &AppHandle) -> bool {
     true
 }
 
+pub async fn automatic_transfer_supported(app: &AppHandle) -> bool {
+    for command in ["transfer-start", "transfer-status"] {
+        if run_cli(app, vec!["world".into(), command.into(), "--help".into()]).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn start_automatic_transfer(
+    app: AppHandle,
+    processes: State<'_, RuntimeProcesses>,
+    world: String,
+    target: String,
+    source_epoch: u64,
+) -> Result<String, String> {
+    let history = crate::support_diagnostics::ActionGuard::begin(
+        crate::support_diagnostics::Action::TransferRequest,
+        Some(&world),
+    );
+    let result = async {
+        let world = require_value(world, "World ID")?;
+        let target = require_value(target, "Transfer target peer ID")?;
+        // The daemon, not the Desktop, advances the signed stages. Ensure the
+        // existing networking service is running before submitting the intent.
+        processes.ensure_daemon_running(&app, "/ip4/0.0.0.0/udp/0/quic-v1".into())?;
+        run_cli(&app, vec!["world".into(), "transfer-start".into(), world, target, source_epoch.to_string()]).await
+    }
+    .await;
+    history.finish(&result);
+    result
+}
+
+#[tauri::command]
+pub async fn transfer_progress(app: AppHandle, world: String) -> Result<String, String> {
+    let world = require_value(world, "World ID")?;
+    run_cli(&app, vec!["world".into(), "transfer-status".into(), world]).await
+}
+
 #[tauri::command(rename_all = "camelCase")]
 pub async fn manual_transfer_step(
     app: AppHandle,
@@ -52,6 +92,9 @@ pub async fn manual_transfer_step(
     action: String,
     value: Option<String>,
 ) -> Result<String, String> {
+    let history =
+        crate::support_diagnostics::ActionGuard::begin(crate::support_diagnostics::Action::TransferStep, Some(&world));
+    let result = async {
     let world = require_value(world, "World ID")?;
     match action.trim() {
         "prepare" => {
@@ -96,6 +139,9 @@ pub async fn manual_transfer_step(
         }
         _ => Err("Manual transfer action must be prepare, accept, commit, activate, or observe".into()),
     }
+    }.await;
+    history.finish(&result);
+    result
 }
 
 #[cfg(test)]

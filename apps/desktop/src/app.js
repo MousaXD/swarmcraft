@@ -1,6 +1,17 @@
+import { installSupportHistory } from './support-history.js';
+import { installHostingResources } from './hosting-resources.js';
+import { installWorldListing, installListingMetadata } from './directory-moderation.js';
+import { installFriends } from './friends.js';
 import { createBackendAdapter, connectivityFromStatus, MIGRATION_PHASES, normalizeMigrationState } from './backend-adapter.js';
 import { createImportRequest, parseImportResult } from './import-flow.js';
+import { installImportReview } from './import-review.js';
+import { installClientPreparation } from './client-preparation.js';
+import { describeModAcquisition } from './mod-acquisition.js';
+import { actionPending, focusAvailable, focusCurrentView, guardDialogDismissal, openTaskDialog } from './accessibility.js';
+import { normalizeRecoveryReview, recoveryCopyReceipt, recoveryExportReceipt } from './recovery-copy.js';
+import { validateInviteToken, inspectInviteReceipt, revocationRequest, revokeInviteReceipt, pendingMembershipMessage } from './invite-lifecycle.js';
 import { clientContinuityFromMigration, ensureClientContinuityPanel } from './client-continuity.js';
+import { UNVERIFIED_GAME_ROUTE, connectionDiagnosis, ensureGameReconnectActions, gameReadinessCheckpoints, isUsableGameRoute, normalizeGameRouteStatus, updateGameReadinessChecklist, updateGameRouteControls } from './game-route-status.js';
 
 const $ = (id) => document.getElementById(id);
 const invoke = window.__TAURI__?.core?.invoke;
@@ -10,7 +21,18 @@ let selectedWorldId = '';
 let currentView = 'worlds';
 let migrationRequestGeneration = 0;
 let hostReadinessRequestGeneration = 0;
+let gameRouteRequestGeneration = 0;
+let gameRouteInFlightWorld = '';
+// World-switch operations must be serialized: a slow selection of world A
+// must never re-open A's gateway after the player has moved to world B.
+let gatewaySelectionQueue = Promise.resolve();
+let gatewaySelectionGeneration = 0;
+let gameRouteState = UNVERIFIED_GAME_ROUTE;
+let latestMigrationState = null;
+let localCheckpointVerification = null;
+let latestHostReadiness = null;
 let modsRequestGeneration = 0;
+let modAcquisitionGeneration = 0;
 let connectivityRefreshInFlight = false;
 let connectivityGeneration = 0;
 let networkStoppedBySvelte = false;
@@ -18,6 +40,13 @@ let structuredConnectivity = connectivityFromStatus({ state: 'nat_status_unknown
 let serviceWarning = '';
 let startupInProgress = false;
 let lastWorldError = null;
+let recoveryCopyTarget = null;
+let recoveryReview = null;
+let recoveryCopyPending = false;
+let inviteManagementWorld = '';
+let inviteManagementSelection = null;
+let inviteManagementBusy = false;
+let membershipRequestGeneration = 0;
 const MIGRATION_REFRESH_MS = 5000;
 const CONNECTIVITY_REFRESH_MS = 10000;
 
@@ -25,8 +54,10 @@ const viewMeta = {
   worlds: ['Worlds', 'Choose a world and play'],
   create: ['Create', 'Start a replicated Minecraft world'],
   import: ['Import', 'Bring an existing Minecraft world into SwarmCraft'],
+  discover: ['Discover', 'Find signed public and unlisted world listings'],
+  friends: ['Friends', 'Contacts and presence privacy'],
   join: ['Join', 'Join with a signed invite'],
-  activity: ['Activity', 'Recent actions and detailed errors'],
+  activity: ['Activity', 'Local action history and support export'],
   diagnostics: ['Diagnostics', 'Advanced connectivity, runtime, and recovery tools'],
 };
 
@@ -51,7 +82,7 @@ function setStatus(message, tone = 'neutral') {
     message = 'Networking needs attention';
     tone = 'warning';
   }
-  $('status').textContent = message;
+  if ($('status').textContent !== message) $('status').textContent = message;
   $('statusDot').className = `status-dot ${tone}`;
 }
 
@@ -72,7 +103,7 @@ function setOutput(output, label = '') {
 function showInline(id, message, tone = 'neutral') {
   const element = $(id);
   if (!element) return;
-  element.textContent = message;
+  if (element.textContent !== message) element.textContent = message;
   element.hidden = !message;
   element.dataset.tone = tone;
 }
@@ -124,6 +155,7 @@ async function run(label, work, { quiet = false, successMessage = null, logResul
 
 function showView(name, { focus = true } = {}) {
   if (!viewMeta[name]) return;
+  const changed = currentView !== name;
   currentView = name;
   for (const panel of document.querySelectorAll('[data-view-panel]')) {
     const active = panel.dataset.viewPanel === name;
@@ -139,6 +171,7 @@ function showView(name, { focus = true } = {}) {
   const [title, context] = viewMeta[name];
   $('viewTitle').textContent = title;
   $('viewContext').textContent = context;
+  if (changed) document.dispatchEvent(new Event('swarmcraftcontextchanged'));
   if (name === 'diagnostics') {
     updateDiagnosticsContext();
     // Svelte candidate owns the Diagnostics network display. Shipping legacy
@@ -149,10 +182,7 @@ function showView(name, { focus = true } = {}) {
       refreshConnectivityDiagnostics({ logFailure: false }).catch(() => {});
     }
   }
-  if (focus) {
-    const panel = document.querySelector(`[data-view-panel="${name}"]`);
-    panel?.querySelector('input:not([type="hidden"]):not(:disabled), textarea:not(:disabled), button:not(:disabled), summary, [tabindex]')?.focus({ preventScroll: true });
-  }
+  if (focus) focusCurrentView();
 }
 
 function parseLines(text) {
@@ -194,6 +224,9 @@ function safetySummary(world) {
 
 function hostingEligibility(world) {
   if (!world) return { enabled: false, reason: 'Choose a world first.' };
+  if (pendingMembershipMessage(world.status?.Membership)) {
+    return { enabled: false, reason: pendingMembershipMessage(world.status.Membership) };
+  }
   if (safetyKind(world.status.Safety) === 'danger') {
     return { enabled: false, reason: 'Play is unavailable while divergent history needs review.' };
   }
@@ -265,7 +298,7 @@ async function refreshConnectivityDiagnostics({ logFailure = false } = {}) {
 
 function updatePlayState(world) {
   const eligibility = hostingEligibility(world);
-  $('playWorld').disabled = !eligibility.enabled;
+  $('playWorld').disabled = actionPending($('playWorld')) || !eligibility.enabled;
   $('playAvailability').textContent = eligibility.reason;
   $('playAvailability').dataset.tone = eligibility.enabled ? 'safe' : 'warning';
   $('runtimeEligibilityHint').textContent = eligibility.reason;
@@ -276,13 +309,13 @@ function updateWorldSpecificControls() {
   const world = selectedWorld();
   const hasWorld = Boolean(world);
   const eligibility = hostingEligibility(world);
-  for (const control of document.querySelectorAll('.world-required')) control.disabled = !hasWorld;
-  for (const control of document.querySelectorAll('.authority-required')) control.disabled = !hasWorld || !eligibility.enabled;
-  $('playWorld').disabled = !hasWorld || !eligibility.enabled;
+  for (const control of document.querySelectorAll('.world-required')) control.disabled = actionPending(control) || !hasWorld;
+  for (const control of document.querySelectorAll('.authority-required')) control.disabled = actionPending(control) || !hasWorld || !eligibility.enabled;
+  $('playWorld').disabled = actionPending($('playWorld')) || !hasWorld || !eligibility.enabled;
 
   const migration = backend.migration.capabilities;
-  $('transferHost').disabled = !hasWorld || !migration.transfer || !eligibility.enabled;
-  $('wakeWorld').disabled = !hasWorld || !migration.wake;
+  $('transferHost').disabled = actionPending($('transferHost')) || !hasWorld || !migration.transfer || !eligibility.enabled;
+  $('wakeWorld').disabled = actionPending($('wakeWorld')) || !hasWorld || !migration.wake;
   $('transferAvailability').hidden = migration.transfer;
   $('transferAvailability').textContent = migration.transfer ? '' : 'Manual host transfer is not available in this build.';
   if (migration.transfer && migration.wake) {
@@ -297,11 +330,22 @@ function updateWorldSpecificControls() {
 }
 
 function clearSelection() {
+  membershipRequestGeneration += 1;
+  showInline('membershipNotice', '');
+  if ($('refreshMembership')) $('refreshMembership').hidden = true;
+  const changed = Boolean(selectedWorldId);
   selectedWorldId = '';
+  modAcquisitionGeneration += 1;
+  showInline('modAcquisitionReport', '');
+  clientPreparation.select('');
   migrationRequestGeneration += 1;
   hostReadinessRequestGeneration += 1;
+  gameRouteRequestGeneration += 1;
+  gameRouteState = UNVERIFIED_GAME_ROUTE;
+  localCheckpointVerification = null;
   modsRequestGeneration += 1;
   $('world').value = '';
+  if (changed) document.dispatchEvent(new Event('swarmcraftcontextchanged'));
   $('selectionContent').hidden = true;
   $('noSelection').hidden = false;
   if (window.__swarmcraftSvelteWorldsOwned === true) {
@@ -316,10 +360,13 @@ function clearSelection() {
   showInline('runtimeNotice', '');
   if (window.__swarmcraftSvelteReadinessOwned === true) {
     window.__swarmcraftSvelteReadiness?.clear();
+  } else {
+    renderHostReadiness(null);
   }
   updateWorldSpecificControls();
   updateDiagnosticsContext();
   renderMigration(null);
+  renderGameRoute();
 }
 
 function updateDiagnosticsContext() {
@@ -358,11 +405,12 @@ function runtimeSetupActionButton() {
 }
 
 function renderMigration(state) {
+  latestMigrationState = state;
   const mismatched = Boolean(state && typeof state === 'object' && 'phase' in state && state.world_id !== selectedWorldId);
   const migration = normalizeMigrationState(mismatched
     ? { phase: 'blocked', failure_reason: 'Host status was not bound to the selected world.' }
     : state);
-  const continuity = clientContinuityFromMigration(state, selectedWorldId, selectedWorld()?.status?.Safety);
+  const continuity = clientContinuityFromMigration(state, selectedWorldId, selectedWorld()?.status?.Safety, gameRouteState);
   const targets = ensureClientContinuityPanel(document);
   if (targets) {
     targets.title.textContent = continuity.title;
@@ -373,7 +421,8 @@ function renderMigration(state) {
   // The persisted Ready phase can survive a hard crash. It is not a live
   // Minecraft process check or a signed client route, so never paint it green.
   $('migrationBadge').className = `status-badge ${migration.failed || continuity.tone === 'danger' ? 'danger' : migration.available ? 'warning' : 'neutral'}`;
-  $('migrationSummary').textContent = migration.detail || (migration.available ? migration.label : 'No host migration is active.');
+  const summary = migration.detail || (migration.available ? migration.label : 'No host migration is active.');
+  if ($('migrationSummary').textContent !== summary) $('migrationSummary').textContent = summary;
   $('migrationProgress').hidden = !migration.available || migration.failed || migration.blocked || migration.phase === 'ready';
   $('migrationProgressBar').style.width = `${migration.progress}%`;
   runtimeSetupActionButton().hidden = migration.action !== 'runtime-setup';
@@ -387,10 +436,134 @@ function renderMigration(state) {
     const index = MIGRATION_PHASES.indexOf(phase);
     item.textContent = migrationLabels[phase];
     if (migration.phase === 'failed' && index <= activeIndex) item.classList.add('is-failed');
-    else if (phase === migration.phase) item.classList.add(migration.failed ? 'is-failed' : 'is-current');
+    else if (phase === migration.phase) {
+      item.classList.add(migration.failed ? 'is-failed' : 'is-current');
+      item.setAttribute('aria-current', 'step');
+    }
     else if (index < activeIndex && migration.phase !== 'failed') item.classList.add('is-complete');
     steps.append(item);
   });
+}
+
+function renderGameRoute() {
+  updateGameReadinessChecklist(document, gameReadinessCheckpoints({
+    world: selectedWorld(), route: gameRouteState,
+    localVerification: localCheckpointVerification,
+    readiness: latestHostReadiness,
+  }));
+  ensureGameReconnectActions(document);
+  const route = gameRouteState;
+  const diagnosis = connectionDiagnosis(route.verified && !isUsableGameRoute(route, selectedWorldId, selectedWorld()?.status?.Safety) ? UNVERIFIED_GAME_ROUTE : route, selectedWorldId);
+  if ($('routeDiagnosis')) $('routeDiagnosis').textContent =
+    diagnosis.route + '\n' + diagnosis.detail + '\n' + diagnosis.session;
+  const routeVerified = updateGameRouteControls(document, route, selectedWorldId, selectedWorld()?.status?.Safety);
+  // Also revoke the accessible continuity headline immediately. Do not leave
+  // a green route claim visible between a stop, tab switch and next CLI poll.
+  const continuity = clientContinuityFromMigration(
+    latestMigrationState, selectedWorldId, selectedWorld()?.status?.Safety,
+    routeVerified ? route : UNVERIFIED_GAME_ROUTE,
+  );
+  const continuityTargets = ensureClientContinuityPanel(document);
+  if (continuityTargets) {
+    continuityTargets.title.textContent = continuity.title;
+    continuityTargets.detail.textContent = continuity.detail;
+    continuityTargets.detail.dataset.tone = continuity.tone;
+  }
+}
+
+function invalidateGameRoute() {
+  gameRouteRequestGeneration += 1;
+  gameRouteState = UNVERIFIED_GAME_ROUTE;
+  renderGameRoute();
+}
+
+async function refreshGameRoute(world) {
+  if (networkStoppedBySvelte) return;
+  const requestedWorldId = world?.id;
+  // A fresh signed offer + challenge + independently collected quorum may
+  // legitimately take longer than one UI polling interval. Coalesce only
+  // concurrent requests for the SAME world: superseding each slow request
+  // every five seconds would prevent even a valid route from being shown.
+  // World switches still increment the generation and immediately invalidate.
+  if (requestedWorldId && gameRouteInFlightWorld === requestedWorldId) return;
+  gameRouteInFlightWorld = requestedWorldId || '';
+  const generation = ++gameRouteRequestGeneration;
+  // Never keep an old route live while a refresh, world switch, or a daemon
+  // error is pending. Each poll must produce a fresh independent proof.
+  gameRouteState = UNVERIFIED_GAME_ROUTE;
+  renderGameRoute();
+  if (!requestedWorldId) return;
+  try {
+    let timer;
+    const result = await Promise.race([
+      backend.gameRouteStatus(requestedWorldId),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(normalizeGameRouteStatus({ world_id: requestedWorldId, state: 'unavailable', route_verified: false, diagnostic: 'route_check_timed_out' }, requestedWorldId)), 24_000);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (requestedWorldId !== selectedWorldId || generation !== gameRouteRequestGeneration) return;
+    gameRouteState = result;
+    if (result.verified === true && Number.isSafeInteger(result.validUntil)) {
+      // Invalidate at the earlier proof expiry, even when a poll is delayed.
+      // The generation guard prevents older timers from revoking newer proof.
+      setTimeout(() => {
+        if (generation === gameRouteRequestGeneration && gameRouteState === result) {
+          invalidateGameRoute();
+        }
+      }, Math.max(0, result.validUntil - Date.now()) + 1);
+    }
+    else if (Number.isSafeInteger(result.diagnosticValidUntil)) {
+      setTimeout(() => {
+        if (generation === gameRouteRequestGeneration && gameRouteState === result) invalidateGameRoute();
+      }, Math.max(0, result.diagnosticValidUntil - Date.now()) + 1);
+    }
+  } catch (_) {
+    if (requestedWorldId !== selectedWorldId || generation !== gameRouteRequestGeneration) return;
+    gameRouteState = UNVERIFIED_GAME_ROUTE;
+  } finally {
+    if (gameRouteInFlightWorld === requestedWorldId) gameRouteInFlightWorld = '';
+  }
+  renderGameRoute();
+  // A new signed route can become available even though the local migration
+  // report still describes the old authority; never fabricate that proof.
+  await refreshMigrationState(selectedWorld());
+}
+
+async function retryConnectionDiagnosis() {
+  const world = selectedWorld();
+  if (!world) return;
+  if (gameRouteInFlightWorld === world.id) return;
+  await queueGameGatewaySelection(world);
+}
+
+function copyConnectionDiagnosis() {
+  if (!selectedWorldId) return;
+  const route = gameRouteState;
+  const diagnosis = connectionDiagnosis(route.verified && !isUsableGameRoute(route, selectedWorldId, selectedWorld()?.status?.Safety) ? UNVERIFIED_GAME_ROUTE : route, selectedWorldId);
+  void copyText(['SwarmCraft connection diagnosis', diagnosis.route, diagnosis.detail, diagnosis.session].join('\n'), 'Connection diagnosis');
+}
+
+function refreshVisibleGameRoute() {
+  if (document.hidden) {
+    gameRouteRequestGeneration += 1;
+    gameRouteState = UNVERIFIED_GAME_ROUTE;
+    renderGameRoute();
+    return;
+  }
+  const world = selectedWorld();
+  if (world) void refreshGameRoute(world);
+}
+
+function reconnectWorld() {
+  const route = gameRouteState;
+  if (!isUsableGameRoute(route, selectedWorldId, selectedWorld()?.status?.Safety)) {
+    gameRouteState = UNVERIFIED_GAME_ROUTE;
+    renderGameRoute();
+    throw new Error('No current authenticated Minecraft route. Refresh the world before reconnecting.');
+  }
+  // This is an explicit manual reconnect instruction, never an attempt to
+  // migrate an existing game TCP session or launch an unverified process.
+  showInline('worldNotice', `Open Minecraft Java Multiplayer and connect to ${route.connectionTarget}. Disconnect from the old server first.`, 'safe');
 }
 
 async function refreshMigrationState(world) {
@@ -418,9 +591,16 @@ function refreshVisibleMigration() {
 
 
 function renderHostReadiness(readiness) {
+  latestHostReadiness = readiness;
+  renderGameRoute();
   const panel = $('hostReadinessPanel');
   if (!panel) return;
-  const state = readiness?.state || 'unknown';
+  const claimed = readiness?.state || 'unknown';
+  const proofIsCurrent = readiness?.worldId === selectedWorldId
+    && Number.isSafeInteger(readiness?.validUntil) && readiness.validUntil > Date.now();
+  const state = (claimed === 'safe' || claimed === 'sleeping')
+    && (readiness?.safeToShutdown !== true || !proofIsCurrent)
+    ? 'unknown' : claimed;
   const copy = {
     safe: ['Safe to shut down this PC', 'Another ready device can take over this world.'],
     sleeping: ['Safe to shut down this PC', 'This world is durably stopped and its latest checkpoint is saved.'],
@@ -465,6 +645,13 @@ async function refreshHostReadiness(world) {
     const readiness = await backend.hostReadiness(requestedWorldId);
     if (selectedWorldId === requestedWorldId && requestGeneration === hostReadinessRequestGeneration) {
       renderHostReadiness(readiness);
+      if (Number.isSafeInteger(readiness.validUntil)) {
+        setTimeout(() => {
+          if (selectedWorldId === requestedWorldId && requestGeneration === hostReadinessRequestGeneration) {
+            renderHostReadiness(null);
+          }
+        }, Math.max(0, readiness.validUntil - Date.now()) + 1);
+      }
     }
   } catch (error) {
     if (selectedWorldId === requestedWorldId && requestGeneration === hostReadinessRequestGeneration) {
@@ -474,10 +661,36 @@ async function refreshHostReadiness(world) {
 }
 
 function refreshVisibleHostReadiness() {
-  if (document.hidden) return;
+  if (document.hidden) {
+    hostReadinessRequestGeneration += 1;
+    if (window.__swarmcraftSvelteReadinessOwned === true) {
+      window.__swarmcraftSvelteReadiness?.clear();
+    } else {
+      renderHostReadiness(null);
+    }
+    return;
+  }
   const world = selectedWorld();
-  if (world) refreshHostReadiness(world);
+  if (world) void refreshHostReadiness(world);
 }
+
+function invalidateHostReadiness() {
+  hostReadinessRequestGeneration += 1;
+  if (window.__swarmcraftSvelteReadinessOwned === true) {
+    window.__swarmcraftSvelteReadiness?.clear();
+  } else {
+    renderHostReadiness(null);
+  }
+}
+
+// The signed-transfer wizard and Svelte hosting-consent controls are mounted
+// separately from this legacy controller. They may revoke stale presentation
+// claims before native mutations, but they may never manufacture authority.
+window.__swarmcraftInvalidateTransientSafety = (world) => {
+  if (!selectedWorldId || world !== selectedWorldId) return;
+  invalidateGameRoute();
+  invalidateHostReadiness();
+};
 
 function modComponent(runtimeStatus, id) {
   return runtimeStatus?.components?.find((component) => component.id === id) || null;
@@ -565,6 +778,26 @@ async function refreshWorldMods(world) {
   renderWorldMods(runtimeStatus, modsStatus);
 }
 
+async function acquireRequiredMods() {
+  const world = worldId();
+  const generation = ++modAcquisitionGeneration;
+  showInline('modAcquisitionReport', 'Acquiring permitted exact server artifacts from their authorized providers…');
+  try {
+    const report = await run('Acquiring required server mods…', () => backend.mods.acquire(world), { logResult: false });
+    if (selectedWorldId !== world || modAcquisitionGeneration !== generation) return;
+    showInline('modAcquisitionReport', describeModAcquisition(report, world), report.ready ? 'neutral' : 'warning');
+  } catch {
+    if (selectedWorldId === world && modAcquisitionGeneration === generation) {
+      showInline('modAcquisitionReport', 'Acquisition could not be verified. Refresh the world, then retry or supply exact required JARs.', 'warning');
+    }
+  } finally {
+    if (selectedWorldId === world && modAcquisitionGeneration === generation) {
+      await refreshWorldMods(selectedWorld());
+      await refreshHostReadiness(selectedWorld());
+    }
+  }
+}
+
 async function supplyRequiredMod() {
   const jarPath = $('modJarPath').value.trim();
   if (!jarPath) {
@@ -588,9 +821,49 @@ async function openModsFolder() {
   } catch (_) {}
 }
 
+function queueGameGatewaySelection(world, { startupRetry = false } = {}) {
+  if (!world?.id) return gatewaySelectionQueue;
+  // A restart invalidates the old process-owned TCP gateway. Serialize
+  // selections, and never revive queued work from a stopped generation.
+  const selection = ++gatewaySelectionGeneration;
+  const networking = connectivityGeneration;
+  const current = () => selection === gatewaySelectionGeneration
+    && networking === connectivityGeneration && !networkStoppedBySvelte
+    && selectedWorldId === world.id;
+  gatewaySelectionQueue = gatewaySelectionQueue.catch(() => {}).then(async () => {
+    for (let attempt = 0; current(); attempt++) {
+      try {
+        await backend.gameRouteSelect(world.id);
+        if (current()) void refreshGameRoute(world);
+        return;
+      } catch (error) {
+        if (!startupRetry || attempt >= 5 || !current()) throw error;
+        // A process-spawn acknowledgement may precede its IPC listener.
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    }
+  }).catch(() => {
+    if (current()) invalidateGameRoute();
+  });
+  return gatewaySelectionQueue;
+}
+
 function selectWorld(world, { focusDetail = false } = {}) {
+  const changed = selectedWorldId !== world.id;
+  hostReadinessRequestGeneration += 1;
+  if (window.__swarmcraftSvelteReadinessOwned !== true) renderHostReadiness(null);
+  gameRouteRequestGeneration += 1;
+  gameRouteState = UNVERIFIED_GAME_ROUTE;
+  if (selectedWorldId !== world.id) localCheckpointVerification = null;
+  if (selectedWorldId !== world.id) {
+    modAcquisitionGeneration += 1;
+    showInline('modAcquisitionReport', '');
+  }
   selectedWorldId = world.id;
+  clientPreparation.select(world.id);
+  queueGameGatewaySelection(world);
   $('world').value = world.id;
+  if (changed) document.dispatchEvent(new Event('swarmcraftcontextchanged'));
   // The candidate now renders read-only selected-world metadata directly
   // from Svelte's current native Rust world-list response. Preserve legacy
   // updates in the shipping frontend and keep all action gates in Rust.
@@ -602,6 +875,9 @@ function selectWorld(world, { focusDetail = false } = {}) {
     $('selectedMinecraft').textContent = world.status.Minecraft || 'Unknown';
     $('selectedCheckpoint').textContent = world.status['Latest snapshot'] || (world.snapshots ? `${world.snapshots} stored` : 'None');
     $('selectedCompatibility').textContent = world.compatibility['Authority eligibility'] || 'Not synchronized';
+    for (const field of document.querySelectorAll('[data-local-role-field]')) {
+      field.textContent = world.status[field.dataset.localRoleField] || 'Not verified';
+    }
 
     const safety = world.status.Safety || 'Unknown';
     const kind = safetyKind(safety);
@@ -613,6 +889,8 @@ function selectWorld(world, { focusDetail = false } = {}) {
 
   $('noSelection').hidden = true;
   $('selectionContent').hidden = false;
+  membershipRequestGeneration += 1;
+  renderMembershipNotice(world);
   showInline('worldNotice', '');
   showInline('runtimeNotice', '');
   if (window.__swarmcraftSvelteWorldsOwned === true) {
@@ -628,7 +906,9 @@ function selectWorld(world, { focusDetail = false } = {}) {
   updatePlayState(world);
   updateDiagnosticsContext();
   renderMigration(null);
+  renderGameRoute();
   refreshMigrationState(world);
+  refreshGameRoute(world);
   refreshHostReadiness(world);
   refreshWorldMods(world);
   if (focusDetail) $('selectedName').scrollIntoView({ block: 'nearest' });
@@ -639,6 +919,7 @@ function renderWorld(world) {
   row.type = 'button';
   row.className = 'world-row';
   row.dataset.worldId = world.id;
+  row.setAttribute('aria-controls', 'selectionContent');
   row.setAttribute('aria-pressed', world.id === selectedWorldId ? 'true' : 'false');
   row.addEventListener('click', () => selectWorld(world));
 
@@ -646,6 +927,7 @@ function renderWorld(world) {
   title.className = 'world-row-title';
   const name = document.createElement('strong');
   name.textContent = world.name;
+  name.title = world.name;
   const id = document.createElement('span');
   id.className = 'world-row-id';
   id.textContent = world.id;
@@ -924,6 +1206,8 @@ async function createWorld() {
       fabricLoader: $('createLoader').value.trim(),
       compatibility: $('createCompatibility').value.trim(),
       visibility: $('createVisibility').value,
+      ...($('createVisibility').value !== 'private' && $('createListingRegion').value ? {region:$('createListingRegion').value} : {}),
+      ...($('createVisibility').value !== 'private' && $('createListingLanguage').value ? {language:$('createListingLanguage').value} : {}),
     }));
   } catch (error) {
     showInline('createError', `Could not create world: ${String(error)}`, 'danger');
@@ -955,6 +1239,7 @@ async function importWorld() {
   let request;
   try {
     request = importRequestFromForm();
+    request.expectedCompatibility = importReview.take(request);
     showInline('importError', '');
   } catch (error) {
     showInline('importError', String(error.message || error), 'danger');
@@ -969,7 +1254,7 @@ async function importWorld() {
       successMessage: 'Existing world imported into canonical SwarmCraft storage.',
     });
   } catch (error) {
-    showInline('importError', `Could not import world: ${String(error)}`, 'danger');
+    showInline('importError', 'Could not import world. Verify the source and refresh Worlds before checking the import again.', 'danger');
     return;
   }
 
@@ -1003,7 +1288,7 @@ async function joinWorld() {
   showInline('joinError', '');
   let result;
   try {
-    result = await run('Joining world…', () => backend.joinWorld(invite));
+    result = await run('Joining world…', () => backend.joinWorld(invite, $('joinHostCandidate').checked));
   } catch (error) {
     showInline('joinError', `Could not join world: ${String(error)}`, 'danger');
     return;
@@ -1011,6 +1296,7 @@ async function joinWorld() {
   const match = String(result).match(/World ID:\s*(scworld:[^\s]+)/);
   if (match) selectedWorldId = match[1];
   $('joinInvite').value = '';
+  $('joinHostCandidate').checked = false;
   await refreshWorlds();
   showView('worlds');
 }
@@ -1022,9 +1308,136 @@ function joinWorldId() {
     $('joinWorldId').focus();
     return;
   }
-  const message = `Discovery can look for ${world}, but it does not grant membership. A private world still needs a signed invite.`;
+  const message = `Signed directory lookup is unavailable. Discovery does not grant membership. A private world still needs a signed invite.`;
   showInline('joinWorldIdNotice', message);
-  setOutput(message, 'World discovery');
+}
+
+function renderMembershipNotice(world) {
+  const message = pendingMembershipMessage(world?.status?.Membership);
+  showInline('membershipNotice', message, 'warning');
+  const refresh = $('refreshMembership');
+  if (refresh) refresh.hidden = !message;
+}
+
+async function refreshMembershipStatus() {
+  const world = selectedWorld();
+  if (!world) return;
+  const generation = ++membershipRequestGeneration;
+  try {
+    const raw = await backend.worldStatus(world.id);
+    if (generation !== membershipRequestGeneration || selectedWorldId !== world.id) return;
+    const status = parseLines(raw);
+    if (status['World ID'] !== world.id) throw new Error('Wrong world status');
+    // Refresh the complete world model if membership has advanced. A
+    // successful status read alone does not establish a playable route.
+    if (!pendingMembershipMessage(status.Membership)) {
+      await refreshWorlds();
+      return;
+    }
+    const current = selectedWorld();
+    if (current) {
+      const updated = { ...current, status };
+      worldCache.set(world.id, updated);
+      renderMembershipNotice(updated);
+      updatePlayState(updated);
+    }
+  } catch (_) {
+    if (generation === membershipRequestGeneration && selectedWorldId === world.id) {
+      showInline('membershipNotice', 'Could not confirm membership status. Refresh the world and check connectivity.', 'warning');
+    }
+  }
+}
+
+function clearInviteInspection() {
+  inviteManagementSelection = null;
+  $('inviteInspection').textContent = '';
+  $('inviteInspection').hidden = true;
+  $('revokeInviteConfirm').checked = false;
+  $('revokeInviteConfirmWrap').hidden = true;
+  $('revokeInvite').disabled = true;
+}
+
+function setInviteManagementBusy(busy) {
+  inviteManagementBusy = busy;
+  for (const id of ['manageInviteToken', 'inspectInvite', 'closeInviteManagement', 'revokeInviteConfirm']) $(id).disabled = busy;
+  $('revokeInvite').disabled = busy || !inviteManagementSelection?.receipt.canRequestRevocation || !$('revokeInviteConfirm').checked;
+}
+
+function openInviteManagement() {
+  const world = selectedWorld();
+  if (!world || inviteManagementBusy || $('inviteManagementDialog').open) return;
+  inviteManagementWorld = world.id;
+  // Begin with an empty token; the backend independently verifies the
+  // signature and selected world, and no bearer is logged.
+  $('manageInviteToken').value = '';
+  clearInviteInspection();
+  showInline('inviteManagementNotice', '');
+  setInviteManagementBusy(false);
+  openTaskDialog($('inviteManagementDialog'), $('manageInvites'), $('manageInviteToken'));
+}
+
+async function inspectManagedInvite() {
+  if (inviteManagementBusy || !$('inviteManagementDialog').open) return;
+  clearInviteInspection();
+  showInline('inviteManagementNotice', '');
+  try {
+    if (selectedWorldId !== inviteManagementWorld) throw new Error('Selection changed');
+    const token = validateInviteToken($('manageInviteToken').value);
+    const world = inviteManagementWorld;
+    setInviteManagementBusy(true);
+    const raw = await backend.inspectInvite(token);
+    if (! $('inviteManagementDialog').open || selectedWorldId !== world || world !== inviteManagementWorld
+        || $('manageInviteToken').value.trim() !== token) return;
+    const receipt = inspectInviteReceipt(world, raw);
+    inviteManagementSelection = Object.freeze({ token, receipt });
+    const states = {
+      lifetime_valid: 'Lifetime valid; admission still requires current authority and membership approval.',
+      expired: 'Expired or invalid lifetime.',
+      revoked: 'Revoked by this issuer.',
+    };
+    $('inviteInspection').textContent = [
+      'Invite ID: ' + receipt.id,
+      'World: ' + receipt.world,
+      'Issuer: ' + receipt.issuer,
+      'Expires: ' + new Date(receipt.expires).toLocaleString(),
+      'Reuse: reusable bearer grant',
+      'Status: ' + states[receipt.status],
+      receipt.locallyIssued ? 'Issued by this device. Revocation checks current authority and any prepared membership decision.'
+        : 'Issued by another device. Only the current issuing identity can revoke it.',
+    ].join('\n');
+    $('inviteInspection').hidden = false;
+    $('revokeInviteConfirmWrap').hidden = !receipt.canRequestRevocation;
+  } catch (_) {
+    showInline('inviteManagementNotice', 'Could not verify an invitation for this selected world. Check the token and try again.', 'warning');
+  } finally {
+    setInviteManagementBusy(false);
+  }
+}
+
+async function revokeManagedInvite() {
+  if (inviteManagementBusy || !$('inviteManagementDialog').open) return;
+  try {
+    if (selectedWorldId !== inviteManagementWorld || !inviteManagementSelection) throw new Error('Selection changed');
+    const selection = inviteManagementSelection;
+    const payload = revocationRequest(selection, $('manageInviteToken').value, $('revokeInviteConfirm').checked);
+    setInviteManagementBusy(true);
+    const raw = await backend.revokeInvite(payload);
+    const newlyRevoked = revokeInviteReceipt(selection.receipt, raw);
+    clearInviteInspection();
+    $('manageInviteToken').value = '';
+    showInline('inviteManagementNotice', newlyRevoked
+      ? 'Invitation revoked. Existing committed members retain membership.'
+      : 'This invitation was already revoked. Existing committed members retain membership.', 'safe');
+    setOutput('Invitation revocation confirmed. Existing membership is unchanged.', 'Invite management');
+  } catch (error) {
+    clearInviteInspection();
+    const prepared = String(error).includes('membership decision is already prepared');
+    showInline('inviteManagementNotice', prepared
+      ? 'A membership decision is already prepared. Resolve it before revoking this grant.'
+      : 'Revocation was not confirmed. Inspect the invitation again before retrying.', 'warning');
+  } finally {
+    setInviteManagementBusy(false);
+  }
 }
 
 function openInviteDialog() {
@@ -1035,8 +1448,8 @@ function openInviteDialog() {
   $('inviteResult').value = '';
   $('inviteResultWrap').hidden = true;
   showInline('inviteError', '');
-  $('inviteDialog').showModal();
-  $('inviteMinutes').focus();
+  if (!window.__swarmcraftSvelteInviteOwned) showInline('invitePendingNotice', '');
+  openTaskDialog($('inviteDialog'), $('inviteWorld'), $('inviteMinutes'));
 }
 
 async function createInvite() {
@@ -1060,6 +1473,7 @@ async function createInvite() {
 
 async function copyText(text, label) {
   if (!text) return;
+  const previous = document.activeElement;
   try {
     await navigator.clipboard.writeText(text);
   } catch (_) {
@@ -1068,37 +1482,66 @@ async function copyText(text, label) {
     temp.setAttribute('readonly', '');
     temp.style.position = 'fixed';
     temp.style.opacity = '0';
-    document.body.append(temp);
-    temp.select();
-    document.execCommand('copy');
-    temp.remove();
+    const parent = document.querySelector('dialog[open]') || document.body;
+    parent.append(temp);
+    try {
+      temp.select();
+      if (!document.execCommand('copy')) throw new Error('Clipboard denied');
+    } catch {
+      setStatus(`Could not copy ${label}. Select and copy the text manually.`, 'warning');
+      return;
+    } finally {
+      temp.remove();
+      focusAvailable(previous);
+    }
   }
   setStatus(`${label} copied`, 'safe');
 }
 
+// Explicit detailed-read actions still open their existing raw results.
+// Normal Activity navigation and the support shortcut do not expose them.
+function showDetailedActivity() {
+  showView('activity');
+  const output = $('output');
+  const details = output?.closest('details');
+  if (details) details.open = true;
+  output?.focus();
+}
+
 async function worldStatus() {
   await run('Reading world status…', () => backend.worldStatus(worldId()));
-  showView('activity');
+  showDetailedActivity();
 }
 
 async function worldCompatibility() {
   await run('Checking compatibility…', () => backend.worldCompatibility(worldId()));
-  showView('activity');
+  showDetailedActivity();
 }
 
 async function worldConflicts() {
-  await run('Reading preserved conflicts…', () => backend.worldConflicts(worldId()));
-  showView('activity');
+  showView('diagnostics');
+  await openRecoveryCopy();
 }
 
 async function worldPeers() {
   await run('Reading world members…', () => backend.worldPeers(worldId()));
-  showView('activity');
+  showDetailedActivity();
 }
 
 async function verifyWorld() {
-  await run('Verifying replica…', () => backend.verifyWorld(worldId()), { successMessage: 'Replica verification completed.' });
-  showInline('worldNotice', 'Replica verification completed. Detailed output is available in Activity.', 'safe');
+  const requestedWorldId = worldId();
+  localCheckpointVerification = null;
+  renderGameRoute();
+  const result = await run('Verifying replica…', () => backend.verifyWorld(requestedWorldId));
+  // Successful CLI exit verifies local storage integrity, not a signed live
+  // canonical authority, game route, or permission to start Minecraft.
+  if (requestedWorldId === selectedWorldId) {
+    const hashes = [...String(result ?? '').matchAll(/^Verified checkpoint: ([a-f\d]{64})\s*$/gim)];
+    const manifestHash = hashes.at(-1)?.[1];
+    if (manifestHash) localCheckpointVerification = { worldId: requestedWorldId, manifestHash };
+  }
+  renderGameRoute();
+  if (requestedWorldId === selectedWorldId) showInline('worldNotice', 'Replica verification completed. Detailed output is available in Activity.', 'safe');
 }
 
 async function setSeeding(enabled) {
@@ -1110,10 +1553,13 @@ async function setSeeding(enabled) {
 
 function openSleepDialog() {
   if (!selectedWorld()) throw new Error('Choose a world first.');
-  $('sleepDialog').showModal();
+  showInline('sleepDialogNotice', '');
+  openTaskDialog($('sleepDialog'), $('sleepWorld'), $('cancelSleep'));
 }
 
 async function sleepWorld() {
+  invalidateGameRoute();
+  invalidateHostReadiness();
   await run('Stopping local Minecraft runtime…', () => backend.stopHost(worldId()), {
     successMessage: 'World runtime stopped gracefully. Replica storage can continue separately.',
   });
@@ -1126,7 +1572,8 @@ function openLeaveDialog() {
   if (!world) throw new Error('Choose a world first.');
   $('leaveDialogText').textContent = `This stages a signed leave request for ${world.name}. Local membership changes after the request is accepted.`;
   if (window.__swarmcraftSvelteLeaveOwned) window.__swarmcraftResetSvelteLeave?.();
-  $('leaveDialog').showModal();
+  if (!window.__swarmcraftSvelteLeaveOwned) showInline('leavePendingNotice', '');
+  openTaskDialog($('leaveDialog'), $('leaveWorld'), $('cancelLeave'));
 }
 
 async function performLeaveWorld() {
@@ -1134,6 +1581,9 @@ async function performLeaveWorld() {
   $('leaveDialog').close();
   selectedWorldId = '';
   migrationRequestGeneration += 1;
+  gameRouteRequestGeneration += 1;
+  gameRouteState = UNVERIFIED_GAME_ROUTE;
+  localCheckpointVerification = null;
   $('world').value = '';
   await refreshWorlds();
 }
@@ -1158,22 +1608,32 @@ function showRuntimeValidation(issue) {
 }
 
 async function hostWorld() {
+  invalidateGameRoute();
+  invalidateHostReadiness();
   const issue = runtimeValidationIssue();
   if (issue) {
     showRuntimeValidation(issue);
     return;
   }
+  const requestedWorld = worldId();
   showInline('runtimeNotice', '');
   try {
-    await run('Starting Minecraft…', () => backend.hostWorld({
-      world: worldId(),
+    const pid = await run('Starting Minecraft…', () => backend.hostWorld({
+      world: requestedWorld,
       java: $('java').value.trim(),
       serverJar: $('serverJar').value.trim(),
       modJar: $('modJar').value.trim(),
       acceptEula: $('eula').checked,
-    }), { successMessage: (pid) => `Minecraft authority runtime started. PID ${pid}.` });
+    }), { successMessage: (pid) => pid == null
+      ? 'Fresh signed Minecraft route verified. Desktop did not start a separate Java server or confirm a player login.'
+      : `Minecraft authority runtime started. PID ${pid}.` });
+    // An in-flight launch may finish after the player selects a different
+    // world. Never repaint the new world's panel with the old route/PID.
+    if (selectedWorldId !== requestedWorld) return;
     showView('worlds');
-    showInline('worldNotice', 'Minecraft runtime started. Runtime setup is persisted for automatic takeover.', 'safe');
+    showInline('worldNotice', pid == null
+      ? 'Authenticated Minecraft route verified. Use Join current host to find the localhost address and reconnect in Minecraft Java Multiplayer.'
+      : 'Minecraft runtime started for this solo world. Runtime setup is persisted.', 'safe');
   } catch (error) {
     showInline('runtimeNotice', `Could not start Minecraft: ${String(error)}`, 'danger');
     throw error;
@@ -1181,6 +1641,8 @@ async function hostWorld() {
 }
 
 async function stopHost() {
+  invalidateGameRoute();
+  invalidateHostReadiness();
   await run('Stopping Minecraft runtime…', () => backend.stopHost(worldId()), { successMessage: 'World stopped safely. Latest world state is checkpointed and sleeping.' });
 }
 
@@ -1189,10 +1651,13 @@ async function startDaemon() {
     successMessage: (pid) => `Networking daemon is running. PID ${pid}.`,
   });
   setServiceWarning('');
+  await queueGameGatewaySelection(selectedWorld());
   await refreshConnectivityDiagnostics({ logFailure: true });
 }
 
 async function stopDaemon() {
+  invalidateGameRoute();
+  invalidateHostReadiness();
   await run('Stopping networking…', () => backend.stopDaemon(), { successMessage: 'Desktop-owned networking daemon stopped.' });
   setServiceWarning('Networking is stopped for this Desktop session. Start networking to restore replication and automatic migration supervision.');
 }
@@ -1217,13 +1682,157 @@ async function recoverWorld() {
   await run('Recovering verified snapshot…', () => backend.recoverWorld(worldId(), Number($('snapshotNumber').value || 1), destination));
 }
 
+function updateRecoveryChoiceControls() {
+  const target = recoveryCopyTarget;
+  const acknowledged = !target?.conflictDigest || $('recoveryConflictAck').checked;
+  const ready = Boolean(target && acknowledged && !recoveryCopyPending);
+  const hasDestination = Boolean($('recoveryExportDestination').value.trim());
+  $('recoveryChoice').disabled = recoveryCopyPending || !recoveryReview?.choices.length;
+  $('recoveryConflictAck').disabled = recoveryCopyPending;
+  $('recoveryExportDestination').disabled = recoveryCopyPending;
+  $('confirmRecoveryCopy').hidden = target?.kind !== 'checkpoint';
+  $('confirmRecoveryCopy').disabled = !ready || target?.kind !== 'checkpoint';
+  $('exportRecoveryChoice').hidden = !target || (target.kind === 'branch' && target.localHistory !== 'matching_signed_manifests');
+  $('exportRecoveryChoice').disabled = !ready || !hasDestination;
+  $('exportRecoveryEvidence').hidden = target?.kind !== 'branch';
+  $('exportRecoveryEvidence').disabled = !ready || !hasDestination;
+}
+
+function selectRecoveryChoice() {
+  recoveryCopyTarget = recoveryReview?.choices.find(choice => choice.value === $('recoveryChoice').value) ?? null;
+  const target = recoveryCopyTarget;
+  $('recoveryConflictAck').checked = false;
+  $('recoveryConflictAckWrap').hidden = !target?.conflictDigest;
+  showInline('recoveryCopyResult', '');
+  if (!target) {
+    $('recoveryCopySource').textContent = 'No locally verified recovery choice is available.';
+  } else if (target.kind === 'checkpoint') {
+    $('recoveryCopySource').textContent = [
+      'Snapshot: ' + target.snapshot + (target.latest ? ' (local head)' : ' (earlier checkpoint)'),
+      'Manifest: ' + target.checkpoint, 'Original: ' + target.world, 'Epoch / sequence: ' + target.epoch + ' / ' + target.sequence,
+      'State: ' + target.stateRoot, 'Signer: ' + target.signer,
+      'Signed history checked; ' + target.files + ' files will be verified before action.',
+    ].join('\n');
+  } else {
+    $('recoveryCopySource').textContent = [
+      target.localHistory === 'matching_signed_manifests' ? 'Matching signed local manifests' : 'Evidence only here',
+      'Branch: ' + target.branch, 'Head: ' + target.checkpoint,
+      'Original: ' + target.world, 'Base: ' + target.base,
+      'Epoch / sequence: ' + target.epoch + ' / ' + target.sequence,
+      'State: ' + target.stateRoot, 'Signer: ' + target.signer,
+      target.localHistory === 'matching_signed_manifests'
+        ? 'Matching signed local manifests. Head files must pass verification before export.'
+        : 'Evidence only here. Export files from the branch holder; no remote data is assumed available.',
+    ].join('\n');
+  }
+  updateRecoveryChoiceControls();
+}
+
+async function openRecoveryCopy() {
+  if (recoveryCopyPending || $('recoveryCopyDialog').open) return;
+  const requestedWorld = worldId();
+  showInline('recoveryCopyNotice', 'Reading local signed history…');
+  try {
+    const raw = await backend.recoveryReview(requestedWorld);
+    if (selectedWorldId !== requestedWorld || currentView !== 'diagnostics'
+        || recoveryCopyPending || $('recoveryCopyDialog').open) return;
+    recoveryReview = normalizeRecoveryReview(requestedWorld, raw);
+    const options = recoveryReview.choices.map(choice => {
+      const option = document.createElement('option');
+      option.value = choice.value;
+      option.textContent = choice.kind === 'checkpoint'
+        ? 'Checkpoint #' + choice.snapshot + (choice.latest ? ' · local head' : ' · earlier')
+        : 'Branch ' + choice.branch.slice(0, 12) + '… · ' + (choice.localHistory === 'matching_signed_manifests' ? 'local manifests' : 'evidence only');
+      return option;
+    });
+    $('recoveryChoice').replaceChildren(...options);
+    $('recoveryReviewBody').hidden = false;
+    $('recoveryReviewBody').scrollTop = 0;
+    $('recoveryCopyTitle').textContent = 'Review recovery choices';
+    $('cancelRecoveryCopy').textContent = 'Cancel';
+    $('recoveryExportDestination').value = '';
+    $('recoveryConflictAck').checked = false;
+    const count = recoveryReview.choices.filter(choice => choice.kind === 'branch').length;
+    const notice = [count ? count + ' preserved signed branch record(s). Review each branch before choosing; existing hosting fences stay in place.' : '',
+      recoveryReview.checkpointError ? 'Certified checkpoint review unavailable: ' + recoveryReview.checkpointError : ''].filter(Boolean).join(' ');
+    showInline('recoveryChoiceNotice', notice, count || recoveryReview.checkpointError ? 'warning' : 'neutral');
+    showInline('recoveryCopyNotice', '');
+    selectRecoveryChoice();
+    openTaskDialog($('recoveryCopyDialog'), $('openRecoveryCopy'), $('recoveryChoice'));
+  } catch (error) {
+    if (selectedWorldId === requestedWorld) showInline('recoveryCopyNotice', String(error), 'warning');
+  }
+}
+
+async function performRecoveryChoice(action) {
+  if (!recoveryCopyTarget || recoveryCopyPending || !$('recoveryCopyDialog').open) return;
+  const target = recoveryCopyTarget;
+  if (selectedWorldId !== target.world) {
+    recoveryCopyTarget = null;
+    updateRecoveryChoiceControls();
+    showInline('recoveryCopyResult', 'The selected world changed. Close and review the intended world again.', 'warning');
+    return;
+  }
+  if (target.conflictDigest && !$('recoveryConflictAck').checked) return;
+  const destination = $('recoveryExportDestination').value.trim();
+  if (action === 'copy' && target.kind !== 'checkpoint') return;
+  if (action !== 'copy' && !destination) return;
+  if (action === 'evidence' && target.kind !== 'branch') return;
+  if (action === 'export' && target.kind === 'branch' && target.localHistory !== 'matching_signed_manifests') return;
+  recoveryCopyPending = true;
+  $('cancelRecoveryCopy').disabled = true;
+  updateRecoveryChoiceControls();
+  showInline('recoveryCopyResult', 'Verifying the exact selected history and data…');
+  try {
+    let message;
+    if (action === 'copy') {
+      const raw = await backend.recoverCopy(target.world, target.checkpoint, true, target.conflictDigest);
+      const receipt = recoveryCopyReceipt(target, raw);
+      message = receipt.name + ' created.\nOriginal: ' + receipt.source + '\nNew world: ' + receipt.world
+        + '\nSelect the new world in Worlds; hosting setup is separate.';
+      $('recoveryCopyTitle').textContent = 'Recovered world created';
+    } else {
+      const evidenceOnly = action === 'evidence';
+      const raw = target.kind === 'branch'
+        ? await backend.conflictExport(target.world, target.branch, destination, target.conflictDigest, evidenceOnly)
+        : await backend.recoveryExport(target.world, target.checkpoint, destination, target.conflictDigest);
+      const receipt = recoveryExportReceipt(target, raw, evidenceOnly);
+      message = (receipt.files ? 'Verified head files and signed evidence exported.' : 'Signed evidence exported. No world files were exported.')
+        + '\nDestination: ' + receipt.destination + '\nThe original world was not changed.';
+      $('recoveryCopyTitle').textContent = 'Recovery export completed';
+    }
+    showInline('recoveryCopyResult', message, 'safe');
+    showInline('recoveryCopyNotice', message, 'safe');
+    setOutput(message, action === 'copy' ? 'Recovered copy' : 'Recovery export');
+    if (action === 'copy') await refreshWorlds();
+  } catch (error) {
+    $('recoveryCopyTitle').textContent = 'Recovery outcome not confirmed';
+    showInline('recoveryCopyResult', 'Could not confirm the operation. Inspect Worlds or the destination before retrying. ' + String(error), 'danger');
+  } finally {
+    recoveryCopyTarget = null;
+    recoveryReview = null;
+    recoveryCopyPending = false;
+    $('recoveryReviewBody').hidden = true;
+    updateRecoveryChoiceControls();
+    $('cancelRecoveryCopy').disabled = false;
+    $('cancelRecoveryCopy').focus();
+    $('cancelRecoveryCopy').textContent = 'Done';
+  }
+}
+
+async function confirmRecoveryCopy() { await performRecoveryChoice('copy'); }
+
 async function transferHost() {
+  invalidateGameRoute();
+  invalidateHostReadiness();
   if (!backend.migration.capabilities.transfer) return;
   await run('Preparing host transfer…', () => backend.migration.transferAuthority(worldId()));
   await refreshMigrationState(selectedWorld());
 }
 
 async function wakeWorld() {
+  invalidateGameRoute();
+  invalidateHostReadiness();
   if (!backend.migration.capabilities.wake) return;
   await run('Waking world…', () => backend.migration.wakeWorld(worldId()));
   await refreshMigrationState(selectedWorld());
@@ -1238,6 +1847,8 @@ if (window.__swarmcraftSvelteCreateOwned === true
     || window.__swarmcraftSvelteImportOwned === true
     || window.__swarmcraftSvelteLeaveOwned === true) {
 window.__swarmcraftAfterSvelteLeave = async () => {
+  invalidateGameRoute();
+  invalidateHostReadiness();
   $('leaveDialog').close();
   selectedWorldId = '';
   migrationRequestGeneration += 1;
@@ -1287,6 +1898,8 @@ if (window.__swarmcraftSvelteNetworkingOwned === true) {
   window.__swarmcraftAfterSvelteNetworkingChange = async (outcome) => {
     ++connectivityGeneration;
     if (outcome === 'stopped' || outcome === 'unknown') {
+      invalidateGameRoute();
+      invalidateHostReadiness();
       networkStoppedBySvelte = true;
       setServiceWarning(outcome === 'stopped'
         ? 'Networking is stopped for this Desktop session. Replication and automatic migration supervision may be unavailable.'
@@ -1300,7 +1913,9 @@ if (window.__swarmcraftSvelteNetworkingOwned === true) {
     }
     if (outcome !== 'started') throw new Error('Unknown native networking outcome.');
     networkStoppedBySvelte = false;
+    invalidateGameRoute();
     setServiceWarning('');
+    await queueGameGatewaySelection(selectedWorld(), { startupRetry: true });
     await refreshConnectivityDiagnostics({ logFailure: false });
   };
 }
@@ -1334,25 +1949,72 @@ function bindAction(id, handler, { submit = false } = {}) {
     if (id === 'identityButton' && window.__swarmcraftSvelteIdentityOwned === true) return;
     if ((id === 'startDaemon' || id === 'stopDaemon')
         && window.__swarmcraftSvelteNetworkingOwned === true) return;
-    if (element.dataset.busy === 'true') return;
-    const busyControl = submit && event.submitter ? event.submitter : element;
+    if (actionPending(element)) return;
+    const busyControl = submit ? event.submitter || element.querySelector('button[type="submit"]') || element : element;
+    const hadFocus = document.activeElement === busyControl;
+    const dialog = element.closest('dialog');
+    const dismiss = dialog ? [...dialog.querySelectorAll('button[type="submit"]')] : [];
+    const enabledDismiss = dismiss.filter(control => !control.disabled);
+    const progress = dialog?.querySelector('[data-dialog-progress]');
+    let outcomeUnconfirmed = false;
     element.dataset.busy = 'true';
     busyControl.disabled = true;
     busyControl.setAttribute('aria-busy', 'true');
+    for (const control of enabledDismiss) control.disabled = true;
+    if (progress) {
+      progress.textContent = 'Working with the native backend. This action cannot be dismissed until its outcome is known.';
+      progress.hidden = false;
+    }
     try {
       await handler(event);
     } catch (error) {
+      outcomeUnconfirmed = true;
       if (!error?.swarmcraftActivityLogged) setOutput(String(error), 'Action failed');
+      if (progress) {
+        progress.textContent = 'The outcome could not be confirmed. Review the world or Activity before retrying.';
+        progress.hidden = false;
+      }
     } finally {
       element.dataset.busy = 'false';
       busyControl.disabled = false;
       busyControl.removeAttribute('aria-busy');
+      for (const control of enabledDismiss) control.disabled = false;
+      if (progress && !outcomeUnconfirmed) progress.hidden = true;
       updateWorldSpecificControls();
+      if (id === 'importForm') importReview.sync();
+      if (hadFocus && (document.activeElement === document.body || document.activeElement === dialog)) {
+        focusAvailable(busyControl);
+      }
     }
   });
 }
 
+const importReview = installImportReview($('importForm'), backend, importRequestFromForm,
+  () => {
+    if (window.__swarmcraftSvelteImportOwned === true) {
+      $('importForm').dispatchEvent(new Event('importreviewstart'));
+    } else showInline('importError', '');
+  });
+const clientPreparation = installClientPreparation($('clientProfilePanel'), backend);
+window.__swarmcraftTakeImportReview = request => importReview.take(request);
+window.__swarmcraftRefreshImportReview = () => importReview.sync();
+
+installSupportHistory(invoke, () => selectedWorldId);
+if (window.__swarmcraftSvelteWorldsOwned !== true) installHostingResources(invoke, () => selectedWorldId);
+installListingMetadata();
+installWorldListing(invoke, () => selectedWorldId);
+installFriends(invoke, () => {
+  // Existing signed invitation workflow; the user must select a local world
+  // and explicitly issue an invite. No contact ID grants admission.
+  showView('worlds');
+  if (selectedWorld() && !$('inviteWorld').disabled && !$('inviteWorld').hidden) {
+    $('inviteWorld').click();
+  }
+});
+
 for (const nav of document.querySelectorAll('.nav-item[data-view]')) nav.addEventListener('click', () => showView(nav.dataset.view));
+$('skipToCurrentView')?.addEventListener('click', focusCurrentView);
+document.addEventListener('swarmcraftplaysettled', updateWorldSpecificControls);
 for (const back of document.querySelectorAll('[data-back-worlds]')) back.addEventListener('click', () => showView('worlds'));
 $('quickCreate').addEventListener('click', () => showView('create'));
 $('quickImport').addEventListener('click', () => showView('import'));
@@ -1360,7 +2022,10 @@ $('quickJoin').addEventListener('click', () => showView('join'));
 $('cancelCreate').addEventListener('click', () => showView('worlds'));
 $('cancelImport').addEventListener('click', () => showView('worlds'));
 $('cancelJoin').addEventListener('click', () => showView('worlds'));
+$('discoverToJoin').addEventListener('click', () => showView('join'));
+$('joinToDiscover').addEventListener('click', () => showView('discover'));
 $('openWorldDiagnostics').addEventListener('click', () => showView('diagnostics'));
+$('openSupportHistory')?.addEventListener('click', () => showView('activity'));
 $('clearActivity').addEventListener('click', () => { $('output').textContent = 'Activity cleared.'; });
 $('inviteWorld').addEventListener('click', () => { try { openInviteDialog(); } catch (error) { setOutput(String(error), 'Invite'); } });
 $('sleepWorld').addEventListener('click', () => { try { openSleepDialog(); } catch (error) { setOutput(String(error), 'Stop world'); } });
@@ -1377,16 +2042,52 @@ bindAction('importForm', importWorld, { submit: true });
 bindAction('joinForm', joinWorld, { submit: true });
 bindAction('joinWorldIdButton', joinWorldId);
 bindAction('createInvite', createInvite);
+for (const [dialogId, actionId] of [['inviteDialog', 'createInvite'], ['sleepDialog', 'confirmSleep'], ['leaveDialog', 'confirmLeave']]) {
+  const dialog = $(dialogId);
+  guardDialogDismissal(dialog, () => actionPending($(actionId)), () => {
+    const notice = dialog.querySelector('[data-dialog-progress]');
+    if (notice) {
+      notice.textContent = 'This native action is still pending. Wait for its outcome before closing.';
+      notice.hidden = false;
+    }
+  });
+}
+$('manageInvites')?.addEventListener('click', openInviteManagement);
+$('refreshMembership')?.addEventListener('click', refreshMembershipStatus);
+$('inspectInvite')?.addEventListener('click', inspectManagedInvite);
+$('revokeInvite')?.addEventListener('click', revokeManagedInvite);
+$('manageInviteToken')?.addEventListener('input', () => {
+  if (inviteManagementBusy) return;
+  clearInviteInspection();
+  showInline('inviteManagementNotice', '');
+});
+$('revokeInviteConfirm')?.addEventListener('change', () => setInviteManagementBusy(inviteManagementBusy));
+$('inviteManagementDialog')?.addEventListener('cancel', event => {
+  if (inviteManagementBusy) event.preventDefault();
+});
+$('inviteManagementDialog')?.querySelector('form')?.addEventListener('submit', event => {
+  if (inviteManagementBusy) event.preventDefault();
+});
+$('inviteManagementDialog')?.addEventListener('close', () => {
+  if ($('inviteManagementDialog').open) return;
+  inviteManagementWorld = '';
+  $('manageInviteToken').value = '';
+  clearInviteInspection();
+  showInline('inviteManagementNotice', '');
+});
 bindAction('worldStatus', worldStatus);
 bindAction('worldCompatibility', worldCompatibility);
 bindAction('worldConflicts', worldConflicts);
 bindAction('worldPeers', worldPeers);
 bindAction('verifyWorld', verifyWorld);
 bindAction('diagnosticVerify', verifyWorld);
+$('retryRouteDiagnosis')?.addEventListener('click', () => { void retryConnectionDiagnosis(); });
+$('copyRouteDiagnosis')?.addEventListener('click', copyConnectionDiagnosis);
 bindAction('seedOn', () => setSeeding(true));
 bindAction('seedOff', () => setSeeding(false));
 bindAction('diagnosticSeedOn', () => setSeeding(true));
 bindAction('diagnosticSeedOff', () => setSeeding(false));
+bindAction('acquireRequiredMods', acquireRequiredMods);
 bindAction('supplyRequiredMod', supplyRequiredMod);
 bindAction('refreshMods', () => refreshWorldMods(selectedWorld()));
 bindAction('openModsFolder', openModsFolder);
@@ -1399,12 +2100,35 @@ bindAction('startDaemon', startDaemon);
 bindAction('stopDaemon', stopDaemon);
 bindAction('exportWorld', exportWorld);
 bindAction('recoverWorld', recoverWorld);
+bindAction('openRecoveryCopy', openRecoveryCopy);
+$('confirmRecoveryCopy')?.addEventListener('click', confirmRecoveryCopy);
+$('recoveryChoice')?.addEventListener('change', selectRecoveryChoice);
+$('recoveryConflictAck')?.addEventListener('change', updateRecoveryChoiceControls);
+$('recoveryExportDestination')?.addEventListener('input', updateRecoveryChoiceControls);
+$('exportRecoveryChoice')?.addEventListener('click', () => performRecoveryChoice('export'));
+$('exportRecoveryEvidence')?.addEventListener('click', () => performRecoveryChoice('evidence'));
+$('recoveryCopyDialog')?.addEventListener('cancel', (event) => {
+  if (recoveryCopyPending) event.preventDefault();
+});
+$('recoveryCopyDialog')?.querySelector('form')?.addEventListener('submit', (event) => {
+  if (recoveryCopyPending) event.preventDefault();
+});
+$('recoveryCopyDialog')?.addEventListener('close', () => {
+  // Native close events are queued; an immediately reopened dialog already
+  // owns a different selection, which the previous close must not clear.
+  if (!$('recoveryCopyDialog').open) { recoveryCopyTarget = null; recoveryReview = null; }
+});
 bindAction('transferHost', transferHost);
 bindAction('wakeWorld', wakeWorld);
+document.addEventListener('click', (event) => {
+  if (!event.target?.closest?.('[data-reconnect-world]')) return;
+  try { reconnectWorld(); } catch (error) { showInline('worldNotice', String(error), 'danger'); }
+});
 
 showView(currentView, { focus: false });
 updateWorldSpecificControls();
 renderMigration(null);
+renderGameRoute();
 window.swarmcraftRetryStartup = () => {
   if (startupInProgress) return;
   startup().catch((error) => {
@@ -1417,7 +2141,10 @@ window.swarmcraftRetryStartup = () => {
 };
 window.swarmcraftRetryStartup();
 document.addEventListener('visibilitychange', refreshVisibleMigration);
+document.addEventListener('visibilitychange', refreshVisibleGameRoute);
+document.addEventListener('visibilitychange', refreshVisibleHostReadiness);
 setInterval(refreshVisibleMigration, MIGRATION_REFRESH_MS);
+setInterval(refreshVisibleGameRoute, MIGRATION_REFRESH_MS);
 setInterval(refreshVisibleHostReadiness, MIGRATION_REFRESH_MS);
 setInterval(() => {
   if (!document.hidden) refreshConnectivityDiagnostics({ logFailure: false }).catch(() => {});

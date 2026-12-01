@@ -8,6 +8,7 @@ use std::{
 };
 use swarm_cli::{
     authority_permit::refresh_permit,
+    live_runtime_registry::LiveFabricRuntimeRegistry,
     migration::{
         self, accept_manual_transfer, activate_manual_transfer, commit_manual_transfer, observe_manual_transfer_epoch,
         prepare_manual_transfer, MigrationPhase, RuntimeLaunchConfig, TransferPrepareResult,
@@ -25,6 +26,11 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
+
+// These fixtures represent distinct data roots in the same Linux account.
+// Real host admission deliberately serializes their JVMs; don't let parallel
+// unit-test scheduling contend with unrelated lifecycle assertions.
+static HOST_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct PeerFixture {
     paths: DataPaths,
@@ -57,6 +63,14 @@ fn hosting_capacity_for_process_test() -> bool {
 }
 
 fn peer(root: PathBuf) -> PeerFixture {
+    // Runtime port registries and signed-route floors require private data
+    // ancestors. Temp fixtures under the runner's umask may be group writable
+    // unless the test provisions its own private root explicitly.
+    fs::create_dir_all(&root).unwrap();
+    if let Some(parent) = root.parent() {
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let paths = DataPaths::from_root(root);
     let storage = Storage::open(paths.root.clone()).unwrap();
     let identity = PeerIdentity::load_or_create(&paths).unwrap();
@@ -266,7 +280,7 @@ fn configure_safe_stop_runtime(temp: &Path, peer: &PeerFixture, world: WorldId, 
 fn write_safe_stop_java(path: &Path) {
     fs::write(
         path,
-        r#"#!/usr/bin/env python3
+        r##"#!/usr/bin/env python3
 import os
 import pathlib
 import socket
@@ -279,6 +293,15 @@ fingerprint = os.environ["SWARMCRAFT_COMPAT_FINGERPRINT"]
 
 def encoded(value):
     return value.encode("utf-8").hex()
+
+properties = dict(line.split("=", 1) for line in pathlib.Path("server.properties").read_text(encoding="utf-8").splitlines() if "=" in line and not line.startswith("#"))
+assert properties["server-ip"] == "127.0.0.1"
+assert properties["online-mode"] == "true"
+assert properties["enable-rcon"] == "false"
+assert properties["enable-query"] == "false"
+game_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+game_listener.bind(("127.0.0.1", int(properties["server-port"])))
+game_listener.listen(4)
 
 with socket.create_connection((host, port), timeout=5) as connection:
     reader = connection.makefile("r", encoding="utf-8", newline="\n")
@@ -293,7 +316,7 @@ with socket.create_connection((host, port), timeout=5) as connection:
             writer.write("READY_FOR_SHUTDOWN\t" + fields[1] + "\n")
             writer.flush()
             break
-"#,
+"##,
     )
     .unwrap();
     let mut permissions = fs::metadata(path).unwrap().permissions();
@@ -302,8 +325,17 @@ with socket.create_connection((host, port), timeout=5) as connection:
 }
 
 fn spawn_heartbeat(paths: DataPaths, world: WorldId, generation: AuthorityGeneration) -> JoinHandle<()> {
+    // The security boundary requires private permit directories. Other test
+    // fixtures construct a temporary data root under the runner's umask,
+    // which can be 0002 (group writable). Set explicit test-only permissions;
+    // never relax the production authority-permit path validation instead.
+    let control = paths.root.join("control");
+    let world_control = control.join(world.to_hex());
+    fs::create_dir_all(&world_control).unwrap();
+    fs::set_permissions(&control, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&world_control, fs::Permissions::from_mode(0o700)).unwrap();
     tokio::spawn(async move {
-        for sequence in 1..100u64 {
+        for sequence in 1..1000u64 {
             refresh_permit(&paths, world, generation, sequence).unwrap();
             sleep(Duration::from_millis(100)).await;
         }
@@ -343,6 +375,7 @@ async fn wait_until_sleeping(peer: &PeerFixture, world: WorldId) {
 
 #[tokio::test]
 async fn safe_stop_waits_for_fabric_barrier_then_commits_latest_state_and_sleep_record() {
+    let _host_slot = HOST_TEST_LOCK.lock().await;
     if !hosting_capacity_for_process_test() {
         return;
     }
@@ -362,7 +395,8 @@ async fn safe_stop_waits_for_fabric_barrier_then_commits_latest_state_and_sleep_
         AuthorityGeneration { epoch: shared.epoch.epoch_number, fencing_token: shared.epoch.fencing_token };
     let heartbeat = spawn_heartbeat(alice.paths.clone(), shared.world, generation);
     let supervisor_paths = alice.paths.clone();
-    let supervisor = tokio::spawn(async move { migration::supervise(supervisor_paths).await });
+    let supervisor =
+        tokio::spawn(async move { migration::supervise(supervisor_paths, LiveFabricRuntimeRegistry::default()).await });
 
     wait_until_ready(&alice, shared.world, endpoint).await;
     migration::request_world_stop(&alice.paths, &alice.storage, shared.world).unwrap();
@@ -388,11 +422,14 @@ async fn safe_stop_waits_for_fabric_barrier_then_commits_latest_state_and_sleep_
     assert_eq!(fs::read_to_string(restored.join("level.dat")).unwrap(), "canonical-before-safe-stop\n");
 
     supervisor.abort();
+    let _ = supervisor.await;
     heartbeat.abort();
+    let _ = heartbeat.await;
 }
 
 #[tokio::test]
 async fn withdrawing_active_host_consent_uses_fabric_barrier_and_durable_sleep() {
+    let _host_slot = HOST_TEST_LOCK.lock().await;
     if !hosting_capacity_for_process_test() {
         return;
     }
@@ -411,7 +448,8 @@ async fn withdrawing_active_host_consent_uses_fabric_barrier_and_durable_sleep()
         AuthorityGeneration { epoch: shared.epoch.epoch_number, fencing_token: shared.epoch.fencing_token };
     let heartbeat = spawn_heartbeat(alice.paths.clone(), shared.world, generation);
     let supervisor_paths = alice.paths.clone();
-    let supervisor = tokio::spawn(async move { migration::supervise(supervisor_paths).await });
+    let supervisor =
+        tokio::spawn(async move { migration::supervise(supervisor_paths, LiveFabricRuntimeRegistry::default()).await });
 
     wait_until_ready(&alice, shared.world, endpoint).await;
     swarm_cli::hosting_budget::set_contribution(&alice.paths, shared.world, 0).unwrap();
@@ -430,11 +468,130 @@ async fn withdrawing_active_host_consent_uses_fabric_barrier_and_durable_sleep()
     assert!(swarm_cli::hosting_budget::require_contribution(&alice.paths, shared.world).is_err());
 
     supervisor.abort();
+    let _ = supervisor.await;
     heartbeat.abort();
+    let _ = heartbeat.await;
+}
+
+#[tokio::test]
+async fn hung_withdrawal_barrier_retains_live_runtime_and_blocks_unconfirmed_relaunch() {
+    use swarm_cli::hosting_budget::{contribution_readiness, LocalCheckpointState};
+    let _host_slot = HOST_TEST_LOCK.lock().await;
+    if !hosting_capacity_for_process_test() {
+        assert!(
+            std::env::var_os("SWARMCRAFT_REQUIRE_HUNG_GATE").is_none(),
+            "required live hung barrier gate must not skip"
+        );
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let alice = peer(temp.path().join("alice-hung"));
+    let bob = peer(temp.path().join("bob-hung"));
+    let source = temp.path().join("source-hung");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("level.dat"), b"canonical-before-hung-stop\n").unwrap();
+    let shared = initialize_two_peer_world(&alice, &bob, &source);
+    let before = alice.storage.latest_snapshot(shared.world).unwrap().unwrap();
+    let endpoint = "127.0.0.1:25571";
+    configure_safe_stop_runtime(temp.path(), &alice, shared.world, endpoint);
+    let config = migration::load_runtime_config(&alice.paths, shared.world).unwrap();
+    let script = fs::read_to_string(&config.java).unwrap();
+    let start = script.find("            pathlib.Path(world, \"safe-stop-latest.txt\")").unwrap();
+    let script = format!(
+        "{}{}",
+        &script[..start],
+        r#"
+            import time
+            pathlib.Path(world, "pending-save.txt").write_text("unconfirmed-live-save")
+            # Deliberately never acknowledge the shutdown request.
+            deadline = time.monotonic() + 75
+            while not pathlib.Path(world, "fixture-exit").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            break
+"#
+    );
+    fs::write(&config.java, script).unwrap();
+    let generation =
+        AuthorityGeneration { epoch: shared.epoch.epoch_number, fencing_token: shared.epoch.fencing_token };
+    let heartbeat = spawn_heartbeat(alice.paths.clone(), shared.world, generation);
+    let registry = LiveFabricRuntimeRegistry::default();
+    let supervisor_paths = alice.paths.clone();
+    let supervisor = tokio::spawn(async move { migration::supervise(supervisor_paths, registry).await });
+    wait_until_ready(&alice, shared.world, endpoint).await;
+    let runtime = alice.paths.root.join("runtime").join(shared.world.to_hex()).join("world");
+    swarm_cli::hosting_budget::set_contribution(&alice.paths, shared.world, 0).unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if runtime.join("pending-save.txt").exists() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("hung fixture never received save barrier");
+    let stopping = contribution_readiness(&alice.paths, shared.world).unwrap();
+    assert_eq!(stopping.checkpoint_state, LocalCheckpointState::StoppingAtCheckpoint);
+    assert!(!stopping.may_host_now);
+    let status = migration::load_migration_status(&alice.paths, shared.world).unwrap();
+    assert!(!status.runtime_ready);
+    assert!(status.game_endpoint.is_none());
+    // Wait for the real production 30-second IPC deadline, not a shortened
+    // test-only timeout. The child must remain alive after that failure.
+    timeout(Duration::from_secs(40), async {
+        loop {
+            if migration::load_migration_status(&alice.paths, shared.world).unwrap().phase == MigrationPhase::Blocked {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("hung barrier was not reported as blocked");
+    let blocked = contribution_readiness(&alice.paths, shared.world).unwrap();
+    assert_eq!(blocked.checkpoint_state, LocalCheckpointState::CheckpointBlocked);
+    assert!(!blocked.may_host_now);
+    assert!(swarm_cli::runtime_process_guard::refuse_unaccounted_runtimes(&alice.paths).is_err());
+    assert_eq!(
+        alice.storage.latest_snapshot(shared.world).unwrap().unwrap().manifest_hash().unwrap(),
+        before.manifest_hash().unwrap()
+    );
+    assert!(alice.storage.load_sleep_record(shared.world).is_err());
+    assert_eq!(fs::read_to_string(runtime.join("pending-save.txt")).unwrap(), "unconfirmed-live-save");
+    // Release only our own fixture. A clean exit code without the missing
+    // barrier acknowledgement must not publish a canonical checkpoint.
+    fs::write(runtime.join("fixture-exit"), "").unwrap();
+    timeout(Duration::from_secs(8), async {
+        loop {
+            if swarm_cli::runtime_process_guard::refuse_unaccounted_runtimes(&alice.paths).is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("fixture did not exit cleanly");
+    swarm_cli::hosting_budget::set_contribution(&alice.paths, shared.world, 512).unwrap();
+    assert!(swarm_cli::hosting_budget::require_contribution(&alice.paths, shared.world).is_err());
+    sleep(Duration::from_millis(750)).await;
+    assert_eq!(
+        alice.storage.latest_snapshot(shared.world).unwrap().unwrap().manifest_hash().unwrap(),
+        before.manifest_hash().unwrap()
+    );
+    assert_eq!(fs::read_to_string(runtime.join("pending-save.txt")).unwrap(), "unconfirmed-live-save");
+    assert_eq!(
+        contribution_readiness(&alice.paths, shared.world).unwrap().checkpoint_state,
+        LocalCheckpointState::CheckpointBlocked
+    );
+    supervisor.abort();
+    let _ = supervisor.await;
+    heartbeat.abort();
+    let _ = heartbeat.await;
 }
 
 #[tokio::test]
 async fn invalid_transfer_target_does_not_kill_authority_and_withdrawal_still_checkpoints() {
+    let _host_slot = HOST_TEST_LOCK.lock().await;
     if !hosting_capacity_for_process_test() {
         return;
     }
@@ -453,7 +610,8 @@ async fn invalid_transfer_target_does_not_kill_authority_and_withdrawal_still_ch
         AuthorityGeneration { epoch: shared.epoch.epoch_number, fencing_token: shared.epoch.fencing_token };
     let heartbeat = spawn_heartbeat(alice.paths.clone(), shared.world, generation);
     let supervisor_paths = alice.paths.clone();
-    let supervisor = tokio::spawn(async move { migration::supervise(supervisor_paths).await });
+    let supervisor =
+        tokio::spawn(async move { migration::supervise(supervisor_paths, LiveFabricRuntimeRegistry::default()).await });
     wait_until_ready(&alice, shared.world, endpoint).await;
 
     // An unsigned local intent naming the current authority is invalid.
@@ -468,6 +626,27 @@ async fn invalid_transfer_target_does_not_kill_authority_and_withdrawal_still_ch
     })
     .await
     .expect("invalid transfer intent must be rejected and cleared");
+
+    // A former request to a VALID target must also be rejected if its
+    // generation no longer matches the currently running authority. A stale
+    // request must not cause a checkpoint merely because the target remains
+    // eligible after a recovery or a later transfer.
+    let stale_intent = serde_json::json!({
+        "schema_version": 1,
+        "world_id": shared.world,
+        "epoch": shared.epoch.epoch_number + 1,
+        "fencing_token": shared.epoch.fencing_token,
+        "authority_peer_id": alice.identity.peer_id(),
+        "target_peer_id": bob.identity.peer_id(),
+    });
+    fs::write(&intent, serde_json::to_vec(&stale_intent).unwrap()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        while intent.exists() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("stale generation transfer intent must be rejected and cleared");
     let status = migration::load_migration_status(&alice.paths, shared.world).unwrap();
     assert_eq!(status.phase, MigrationPhase::Ready);
     assert!(status.runtime_ready);
@@ -486,7 +665,9 @@ async fn invalid_transfer_target_does_not_kill_authority_and_withdrawal_still_ch
     alice.storage.restore_snapshot(&latest, &restored).unwrap();
     assert_eq!(fs::read_to_string(restored.join("safe-stop-latest.txt")).unwrap(), "saved-at-shutdown\n");
     supervisor.abort();
+    let _ = supervisor.await;
     heartbeat.abort();
+    let _ = heartbeat.await;
 }
 
 #[test]
@@ -521,6 +702,7 @@ fn player_only_target_rejects_transfer_before_publishing_any_signed_transfer_sta
 
 #[tokio::test]
 async fn manual_transfer_uses_shared_runner_and_fences_alice() {
+    let _host_slot = HOST_TEST_LOCK.lock().await;
     if !hosting_capacity_for_process_test() {
         return;
     }
@@ -564,7 +746,8 @@ async fn manual_transfer_uses_shared_runner_and_fences_alice() {
     let generation = AuthorityGeneration { epoch: bob_epoch.epoch_number, fencing_token: bob_epoch.fencing_token };
     let heartbeat = spawn_heartbeat(bob.paths.clone(), shared.world, generation);
     let supervisor_paths = bob.paths.clone();
-    let supervisor = tokio::spawn(async move { migration::supervise(supervisor_paths).await });
+    let supervisor =
+        tokio::spawn(async move { migration::supervise(supervisor_paths, LiveFabricRuntimeRegistry::default()).await });
 
     wait_until_ready(&bob, shared.world, endpoint).await;
     wait_until_sleeping(&bob, shared.world).await;
@@ -575,11 +758,14 @@ async fn manual_transfer_uses_shared_runner_and_fences_alice() {
     bob.storage.verify_snapshot(&final_snapshot).unwrap();
 
     supervisor.abort();
+    let _ = supervisor.await;
     heartbeat.abort();
+    let _ = heartbeat.await;
 }
 
 #[tokio::test]
 async fn recovered_bob_waits_for_exact_permit_then_restores_and_reaches_fabric_ready() {
+    let _host_slot = HOST_TEST_LOCK.lock().await;
     if !hosting_capacity_for_process_test() {
         return;
     }
@@ -613,7 +799,8 @@ async fn recovered_bob_waits_for_exact_permit_then_restores_and_reaches_fabric_r
     let generation = AuthorityGeneration { epoch: recovery.epoch_number, fencing_token: recovery.fencing_token };
     let heartbeat = spawn_heartbeat(bob.paths.clone(), shared.world, generation);
     let supervisor_paths = bob.paths.clone();
-    let supervisor = tokio::spawn(async move { migration::supervise(supervisor_paths).await });
+    let supervisor =
+        tokio::spawn(async move { migration::supervise(supervisor_paths, LiveFabricRuntimeRegistry::default()).await });
 
     wait_until_ready(&bob, shared.world, endpoint).await;
     wait_until_sleeping(&bob, shared.world).await;
@@ -630,7 +817,9 @@ async fn recovered_bob_waits_for_exact_permit_then_restores_and_reaches_fabric_r
     );
 
     supervisor.abort();
+    let _ = supervisor.await;
     heartbeat.abort();
+    let _ = heartbeat.await;
 }
 
 fn epoch_hash(record: &EpochRecordV1) -> swarm_protocol::Hash32 {
@@ -641,7 +830,7 @@ fn epoch_hash(record: &EpochRecordV1) -> swarm_protocol::Hash32 {
 fn write_mock_java(path: &Path) {
     fs::write(
         path,
-        r#"#!/usr/bin/env python3
+        r##"#!/usr/bin/env python3
 import os
 import pathlib
 import socket
@@ -657,13 +846,22 @@ pathlib.Path(world, "swarmcraft-migration-smoke.txt").write_text("started-after-
 def encoded(value):
     return value.encode("utf-8").hex()
 
+properties = dict(line.split("=", 1) for line in pathlib.Path("server.properties").read_text(encoding="utf-8").splitlines() if "=" in line and not line.startswith("#"))
+assert properties["server-ip"] == "127.0.0.1"
+assert properties["online-mode"] == "true"
+assert properties["enable-rcon"] == "false"
+assert properties["enable-query"] == "false"
+game_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+game_listener.bind(("127.0.0.1", int(properties["server-port"])))
+game_listener.listen(4)
+
 with socket.create_connection((host, port), timeout=5) as connection:
     writer = connection.makefile("w", encoding="utf-8", newline="\n")
     writer.write("AUTH\t" + token + "\n")
     writer.write("WORLD_INFO\t" + encoded("26.1.2") + "\t" + encoded("0.19.3") + "\t" + encoded(world) + "\t" + fingerprint + "\t25\n")
     writer.flush()
     time.sleep(2.0)
-"#,
+"##,
     )
     .unwrap();
     let mut permissions = fs::metadata(path).unwrap().permissions();
@@ -813,6 +1011,7 @@ fn sequential_manual_transfers_ignore_terminal_metadata() {
 
 #[tokio::test]
 async fn former_transfer_source_can_launch_when_a_later_generation_returns_to_it() {
+    let _host_slot = HOST_TEST_LOCK.lock().await;
     if !hosting_capacity_for_process_test() {
         return;
     }
@@ -855,7 +1054,8 @@ async fn former_transfer_source_can_launch_when_a_later_generation_returns_to_it
         AuthorityGeneration { epoch: returned.epoch_number, fencing_token: returned.fencing_token },
     );
     let supervisor_paths = alice.paths.clone();
-    let supervisor = tokio::spawn(async move { migration::supervise(supervisor_paths).await });
+    let supervisor =
+        tokio::spawn(async move { migration::supervise(supervisor_paths, LiveFabricRuntimeRegistry::default()).await });
 
     wait_until_ready(&alice, shared.world, endpoint).await;
     let ready = migration::load_migration_status(&alice.paths, shared.world).unwrap();
@@ -866,7 +1066,9 @@ async fn former_transfer_source_can_launch_when_a_later_generation_returns_to_it
     assert_eq!(final_snapshot.authority_peer_id, alice.identity.peer_id());
 
     supervisor.abort();
+    let _ = supervisor.await;
     heartbeat.abort();
+    let _ = heartbeat.await;
 }
 
 #[test]

@@ -53,6 +53,10 @@ pub enum RetentionError {
     GarbageCollectionActive(WorldId),
     #[error("required recovery snapshot {0} is not present locally; refusing to prune")]
     MissingRequiredSnapshot(Hash32),
+    #[error("historical replay is pinned for world {0}; finish or explicitly resolve replay before cleanup")]
+    HistoricalReplayPinned(WorldId),
+    #[error("world {0} has an incomplete canonical checkpoint chain; refusing destructive cleanup")]
+    IncompleteCanonicalHistory(WorldId),
 }
 
 #[derive(Debug)]
@@ -221,6 +225,26 @@ impl Storage {
         acquire_gc_lock_blocking(&self.world_dir(world))
     }
 
+    /// Complete-blob promotion and canonical publication share the GC
+    /// namespace lock. Network handlers must retry rather than wait behind
+    /// a foreground checkpoint scan. Acquire before world/payload locks.
+    pub(crate) fn try_lock_blob_gc_for_payload_publish(
+        &self,
+        world: WorldId,
+    ) -> Result<BlobGcCoordinationGuard, StorageError> {
+        let world_dir = self.world_dir(world);
+        fs::create_dir_all(&world_dir).map_err(|source| io_error(&world_dir, source))?;
+        let path = gc_lock_path(&world_dir);
+        let file = open_gc_lock_file(&path)?;
+        match platform_lock::try_lock_exclusive(&file) {
+            Ok(true) => Ok(BlobGcCoordinationGuard { _file: file }),
+            Ok(false) => Err(StorageError::StoragePressure {
+                detail: "complete blob publication or garbage collection is active; retry".into(),
+            }),
+            Err(source) => Err(io_error(&path, source)),
+        }
+    }
+
     /// Releases only the pins owned by one local publication transaction.
     ///
     /// The owner lock file and directory are intentionally left in place while
@@ -288,6 +312,9 @@ impl Storage {
     /// Removes snapshot manifests outside the retention set. No blobs are
     /// deleted here, so interruption can only retain extra data.
     pub fn prune_snapshots(&self, world: WorldId, policy: &RetentionPolicy) -> Result<RetentionReport, RetentionError> {
+        // Serialize pruning against publication as well as GC. The list's
+        // world lock is acquired after this lock, matching snapshot commits.
+        let _gc = self.lock_blob_gc_for_snapshot_commit(world)?;
         let snapshots = self.list_snapshots(world)?;
         if snapshots.is_empty() {
             return Ok(RetentionReport::default());
@@ -329,6 +356,13 @@ impl Storage {
         // local publication create their pins while holding the same lock, so
         // GC either sees a durable pin or wins before complete publication.
         let snapshots = self.list_snapshots(world)?;
+        validate_retained_history(self, world, &snapshots)?;
+        // Staged replay may still reference a complete canonical blob not
+        // yet reachable from a committed manifest. Never sweep that namespace
+        // until the pinned recovery decision is resolved.
+        if self.first_contact_replay_pinned(world)? || self.load_staged_stale_replay_proof(world)?.is_some() {
+            return Err(RetentionError::HistoricalReplayPinned(world));
+        }
         let required_hashes = canonical_snapshot_retention_hashes(self, world)?;
         if !required_hashes.is_empty() {
             let manifest_hashes = snapshots
@@ -458,13 +492,44 @@ fn canonical_snapshot_retention_hashes(storage: &Storage, world: WorldId) -> Res
     Ok(required_hashes)
 }
 
+fn validate_retained_history(
+    storage: &Storage,
+    world: WorldId,
+    snapshots: &[SnapshotManifestV1],
+) -> Result<(), RetentionError> {
+    if !crate::transaction::canonical_file_exists(&storage.world_dir(world).join("metadata/world.json"))? {
+        return Ok(());
+    }
+    if snapshots.first().is_some_and(|first| first.snapshot_number != 1 || first.previous_snapshot_hash.is_some()) {
+        return Err(RetentionError::IncompleteCanonicalHistory(world));
+    }
+    for pair in snapshots.windows(2) {
+        let (prior, next) = (&pair[0], &pair[1]);
+        if prior.snapshot_number.checked_add(1) != Some(next.snapshot_number)
+            || prior.sequence.checked_add(1) != Some(next.sequence)
+            || next.previous_snapshot_hash != Some(prior.manifest_hash().map_err(StorageError::from)?)
+        {
+            return Err(RetentionError::IncompleteCanonicalHistory(world));
+        }
+    }
+    Ok(())
+}
+
 fn retention_roots(
     storage: &Storage,
     world: WorldId,
     snapshots: &[SnapshotManifestV1],
     policy: &RetentionPolicy,
 ) -> Result<BTreeSet<u64>, RetentionError> {
+    validate_retained_history(storage, world, snapshots)?;
     let mut retained = policy.protected_snapshots.clone();
+    // All actual V1 worlds retain the full signed checkpoint chain for
+    // historical admission, stale replica replay and authority verification.
+    // The lower-level pruning primitive remains useful for isolated fixture
+    // stores, but no operator path can truncate a real world's ancestry.
+    if crate::transaction::canonical_file_exists(&storage.world_dir(world).join("metadata/world.json"))? {
+        retained.extend(snapshots.iter().map(|manifest| manifest.snapshot_number));
+    }
     let latest = snapshots.last().expect("non-empty snapshot list");
     retained.insert(latest.snapshot_number);
 

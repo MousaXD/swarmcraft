@@ -76,7 +76,7 @@
               <div class="pane-head">
                 <div>
                   <h2>Your worlds</h2>
-                  <p id="worldCount" class="meta-text">{#if $worldState.busy}Loading…{:else if $worldState.phase === 'unavailable'}Could not read local worlds{:else if !$worldState.worlds.length}No local worlds{:else}{$worldState.worlds.length} {$worldState.worlds.length === 1 ? 'world' : 'worlds'}{/if}</p>
+                  <p id="worldCount" class="meta-text" role="status" aria-atomic="true">{#if $worldState.busy}Loading…{:else if $worldState.phase === 'unavailable'}Could not read local worlds{:else if !$worldState.worlds.length}No local worlds{:else}{$worldState.worlds.length} {$worldState.worlds.length === 1 ? 'world' : 'worlds'}{/if}</p>
                 </div>
                 <button id="refresh" class="icon-button" type="button" aria-label="Refresh worlds" title="Refresh worlds" onclick={refreshWorlds} disabled={$worldState.busy} aria-busy={$worldState.busy}>↻</button>
               </div>
@@ -99,10 +99,10 @@
                 {:else}
                   {#each $worldState.worlds as world (world.id)}
                     <button type="button" class="world-row" class:is-selected={selectedId === world.id}
-                      data-world-id={world.id} aria-pressed={selectedId === world.id}
+                      data-world-id={world.id} aria-pressed={selectedId === world.id} aria-controls="selectionContent"
                       disabled={$worldState.busy} onclick={() => selectWorld(world.id)}>
                       <span class="world-row-title">
-                        <strong>{world.name}</strong>
+                        <strong title={world.name}>{world.name}</strong>
                         <span class="world-row-id">{world.id}</span>
                       </span>
                       <span class={`status-badge ${worldSafetyTone(world.status.Safety)}`}>{world.status.Safety || 'Unknown'}</span>
@@ -137,13 +137,13 @@
                       <h2 id="selectedName">{selectedEntry?.name || 'World'}</h2>
                       <span id="selectedSafety" class={`status-badge ${worldSafetyTone(selectedEntry?.status.Safety)}`}>{selectedEntry?.status.Safety || 'Unknown'}</span>
                     </div>
-                    <button id="copyWorldId" class="machine-button" type="button" title="Copy World ID">
+                    <button id="copyWorldId" class="machine-button" type="button" title="Copy World ID" aria-label="Copy full World ID" aria-describedby="selectedWorldId">
                       <span id="selectedWorldId" class="machine-line">{selectedEntry?.id || ''}</span>
                       <span aria-hidden="true">⧉</span>
                     </button>
                   </div>
                   <div class="hero-actions">
-                    <button id="playWorld" class="button button-primary play-button" type="button" disabled>Play</button>
+                    <button id="playWorld" class="button button-primary play-button" type="button" aria-describedby="playAvailability" disabled>Play</button>
                     <button id="inviteWorld" class="button button-secondary" type="button">Invite</button>
                     <button id="transferHost" class="button button-secondary authority-transfer" type="button" disabled>Transfer host</button>
                   </div>
@@ -151,6 +151,30 @@
 
                 <p id="playAvailability" class="action-reason">Checking whether this device can host the world…</p>
                 <p id="transferAvailability" class="action-reason" hidden></p>
+                <div class="compact-actions">
+                  <button id="manageInvites" class="button button-subtle button-small world-required" type="button">Manage invites</button>
+                  <button id="refreshMembership" class="button button-subtle button-small world-required" type="button" hidden>Check membership</button>
+                </div>
+                <div id="membershipNotice" class="inline-notice" role="status" aria-live="polite" hidden></div>
+
+                <details id="worldListingDetails" class="form-details local-listing-controls">
+                  <summary>Discovery visibility and local publication</summary>
+                  <p id="worldListingState" class="field-help" role="status" aria-live="polite">Select a world to check its signed visibility.</p>
+                  <p class="field-help">Pausing this device withdraws its discovery publications and votes. It may reduce discovery quorum. This does not edit signed visibility, change membership, or delete saves.</p>
+                  <div class="compact-actions"><button id="worldListingRefresh" class="button button-secondary button-small" type="button">Refresh</button><button id="worldListingToggle" class="button button-secondary button-small" type="button" disabled>Pause this device</button></div>
+                </details>
+
+                <!-- The native game-route controller owns this display and
+                     both reconnect buttons. This Svelte candidate must never
+                     infer a playable route from compatibility or migration. -->
+                <div class="player-route-entry" aria-label="Minecraft multiplayer route">
+                  <div class="player-route-copy">
+                    <span class="section-label">Join current host</span>
+                    <strong id="candidateRouteState" data-primary-route-state>Minecraft route not verified</strong>
+                    <p data-primary-route-detail>A fresh authenticated route is required before reconnecting.</p>
+                  </div>
+                  <button id="candidateReconnect" class="button button-secondary" type="button" data-reconnect-world disabled>Reconnect instructions</button>
+                </div>
 
                 <div class="world-state-grid" aria-label="World summary">
                   <div class="state-cell">
@@ -180,7 +204,7 @@
                   <button id="worldConflicts" class="text-button world-required" type="button">Review conflicts</button>
                 </section>
 
-                <section id="hostReadinessPanel" class={`safety-panel ${$readinessState.tone}`} data-native-readiness-phase={$readinessState.phase} data-native-readiness-verified-count={$readinessState.verifiedReadCount} aria-busy={$readinessState.busy} aria-labelledby="hostReadinessQuestion">
+                <section id="hostReadinessPanel" class={`safety-panel ${$readinessState.tone}`} data-native-readiness-phase={$readinessState.phase} data-native-readiness-world={$readinessState.world} data-native-readiness-verified-count={$readinessState.verifiedReadCount} aria-busy={$readinessState.busy} aria-labelledby="hostReadinessQuestion">
                   <div>
                     <span id="hostReadinessQuestion" class="section-label">Can I turn off this PC?</span>
                     <h3 id="hostReadinessTitle">{$readinessState.title}</h3>
@@ -193,6 +217,52 @@
                     <HostingContributionPanel world={selectedId} />
                   {/key}
                 {/if}
+
+                <section class="player-section" aria-labelledby="localRolesTitle">
+                  <div class="section-heading"><div>
+                    <h3 id="localRolesTitle">Roles on this device</h3>
+                    <p>Locally accepted V1 membership, not live authorization. Accepted members can play, replicate and vote without volunteering to host. Independent viewer and administrator grants are not supported in V1.</p>
+                  </div></div>
+                  <div class="world-state-grid">
+                    <div class="state-cell">
+                      <span class="section-label">Membership</span>
+                      <strong data-local-role-field="Local member role">{selectedEntry?.status['Local member role'] || 'Not verified'}</strong>
+                    </div>
+                    <div class="state-cell">
+                      <span class="section-label">Player</span>
+                      <strong data-local-role-field="Local player role">{selectedEntry?.status['Local player role'] || 'Not verified'}</strong>
+                    </div>
+                    <div class="state-cell">
+                      <span class="section-label">Replica</span>
+                      <strong data-local-role-field="Local replica role">{selectedEntry?.status['Local replica role'] || 'Not verified'}</strong>
+                    </div>
+                    <div class="state-cell">
+                      <span class="section-label">Voter</span>
+                      <strong data-local-role-field="Local voter role">{selectedEntry?.status['Local voter role'] || 'Not verified'}</strong>
+                    </div>
+                    <div class="state-cell">
+                      <span class="section-label">Host candidate</span>
+                      <strong data-local-role-field="Local host candidate">{selectedEntry?.status['Local host candidate'] || 'Not verified'}</strong>
+                    </div>
+                    <div class="state-cell">
+                      <span class="section-label">Administration</span>
+                      <strong data-local-role-field="Local administration">{selectedEntry?.status['Local administration'] || 'Not verified'}</strong>
+                    </div>
+                    <div class="state-cell">
+                      <span class="section-label">Membership transition</span>
+                      <strong data-local-role-field="Local membership transition">{selectedEntry?.status['Local membership transition'] || 'Not verified'}</strong>
+                    </div>
+                    <div class="state-cell">
+                      <span class="section-label">Hosting preference</span>
+                      <strong data-local-role-field="Local hosting consent">{selectedEntry?.status['Local hosting consent'] || 'Not verified'}</strong>
+                    </div>
+                    <div class="state-cell">
+                      <span class="section-label">Background seeding</span>
+                      <strong data-local-role-field="Background seeding">{selectedEntry?.status['Background seeding'] || 'Not verified'}</strong>
+                    </div>
+                  </div>
+                  <p class="field-help">Host eligibility, local memory consent and actual live authority are separate checks. Replica membership does not mean this device has a complete, verified checkpoint. Refresh Worlds for updated local records.</p>
+                </section>
 
                 <section class="player-section" aria-labelledby="availabilityTitle">
                   <div class="section-heading">
@@ -212,7 +282,7 @@
                   <div class="section-heading migration-heading">
                     <div>
                       <h3 id="migrationTitle">Host handoff</h3>
-                      <p id="migrationSummary">No host migration is active.</p>
+                      <p id="migrationSummary" role="status" aria-atomic="true">No host migration is active.</p>
                     </div>
                     <span id="migrationBadge" class="status-badge neutral">Not active</span>
                   </div>
@@ -233,6 +303,28 @@
                   </div>
                   <p id="migrationAvailability" class="section-note">Transfer and wake are unavailable in this build. Existing Play and graceful stop remain available.</p>
                 </section>
+
+                <details id="clientProfilePanel" class="player-section client-profile-panel">
+                  <summary>Minecraft client setup</summary>
+                  <p class="field-help">Prepare a separate client instance in your preferred launcher. SwarmCraft never reads your launcher account files, changes existing profiles, or starts the launcher.</p>
+                  <div class="field">
+                    <label for="clientLauncher">Your Minecraft Java launcher</label>
+                    <select id="clientLauncher">
+                      <option value="official">Minecraft Launcher</option>
+                      <option value="prism">Prism Launcher</option>
+                      <option value="other">Other Java Edition launcher</option>
+                    </select>
+                  </div>
+                  <div id="clientProfileRequirements" class="client-profile-text" hidden></div>
+                  <div id="clientLauncherInstructions" class="client-profile-text" hidden></div>
+                  <div class="field">
+                    <label for="clientModsFolder">Client instance mods folder (optional)</label>
+                    <input id="clientModsFolder" class="machine-input" autocomplete="off" placeholder="/path/to/instance/mods" />
+                    <p class="field-help">Only this folder's top-level mod JARs are inspected. Leave blank to view requirements without inspecting files.</p>
+                  </div>
+                  <button id="checkClientProfile" class="button button-secondary" type="button" disabled>Check client profile</button>
+                  <p id="clientInventoryStatus" class="client-profile-text" role="status" aria-live="polite">Open to check the signed client requirements.</p>
+                </details>
 
                 <section id="modsPanel" class="player-section" aria-labelledby="modsTitle">
                   <div class="section-heading">
@@ -271,10 +363,12 @@
                     <p class="field-help">This supplies a locally missing canonical artifact. It does not change the world's signed modpack.</p>
                   </div>
                   <div class="compact-actions">
+                    <button id="acquireRequiredMods" class="button button-secondary world-required" type="button">Acquire required server mods</button>
                     <button id="supplyRequiredMod" class="button button-secondary world-required" type="button">Supply required JAR</button>
                     <button id="refreshMods" class="button button-subtle world-required" type="button">Refresh / Verify</button>
                     <button id="openModsFolder" class="button button-subtle world-required" type="button">Open mods folder</button>
                   </div>
+                  <p id="modAcquisitionReport" class="client-profile-text" role="status" aria-live="polite" hidden></p>
                 </section>
 
                 <details class="details-panel">

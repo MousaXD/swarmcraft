@@ -6,11 +6,15 @@ import vm from 'node:vm';
 const bootstrap = readFileSync(new URL('../src/bootstrap.js', import.meta.url), 'utf8');
 
 // Exercise the real early-loading watchdog, not a fake Tauri invoke or backend.
-function surface() {
+function surface(startedAt = '2026-12-01T08:00:00.000Z') {
   const scheduled = new Map();
   const listeners = new Map();
   let timerId = 0;
   let banner = null;
+  let now = startedAt;
+  class Clock extends Date {
+    constructor() { super(now); }
+  }
   const element = (id, text = '') => ({
     id, textContent: text, hidden: false, className: '', dataset: {},
     children: [], attrs: {},
@@ -45,11 +49,13 @@ function surface() {
     location: { reload() { throw Error('Unexpected full reload'); } },
   };
   vm.runInNewContext(bootstrap, {
-    window, document,
+    window, document, Date: Clock,
     setTimeout(callback) { const id = ++timerId; scheduled.set(id, callback); return id; },
     clearTimeout(id) { scheduled.delete(id); },
   }, { filename: 'bootstrap.js' });
-  return { window, document, items, listeners, scheduled, get banner() { return banner; } };
+  return { window, document, items, listeners, scheduled, setTime(value) { now = value; },
+    get banner() { return banner; },
+    get attempt() { return banner?.children.find(item => item.id === 'startupAttempt')?.textContent; } };
 }
 
 test('startup never starts Ready and only reaches ready after explicit completion', () => {
@@ -98,4 +104,43 @@ test('backend failures redact token-looking errors on screen', () => {
   const display = ui.banner.children.map(c => c.textContent || '').join(' ');
   assert.doesNotMatch(display, /private-key-secret/);
   assert.match(display, /sanitized native startup diagnostics/);
+});
+
+test('repeated failure events and no-op Retry do not manufacture a new startup attempt', () => {
+  const ui = surface();
+  const startup = ui.window.__swarmcraftStartup;
+  startup.begin();
+  startup.fail('backend', 'Missing sidecar');
+  const first = 'Startup attempt 1, started 2026-12-01T08:00:00.000Z.';
+  assert.equal(ui.attempt, first);
+  ui.setTime('2026-12-01T08:00:01.000Z');
+  startup.fail('backend', 'Same failure again');
+  assert.equal(ui.attempt, first);
+  ui.window.swarmcraftRetryStartup = () => {};
+  ui.banner.children.find(item => item.id === 'retryStartup').listeners.click();
+  assert.equal(ui.attempt, first);
+  ui.window.swarmcraftRetryStartup = () => {
+    startup.begin();
+    assert.equal(ui.banner, null);
+    startup.fail('backend', 'Missing sidecar');
+  };
+  ui.banner.children.find(item => item.id === 'retryStartup').listeners.click();
+  assert.equal(ui.attempt, 'Startup attempt 2, started 2026-12-01T08:00:01.000Z.');
+});
+
+test('document reload starts a fresh lifetime, while a delayed setup after early failure advances its attempt', () => {
+  const before = surface();
+  before.listeners.get('error')({});
+  assert.equal(before.attempt, 'Startup attempt 1, started 2026-12-01T08:00:00.000Z.');
+  let reloads = 0;
+  before.window.location.reload = () => reloads++;
+  before.banner.children.find(item => item.id === 'retryStartup').listeners.click();
+  assert.equal(reloads, 1);
+  assert.equal(before.attempt, 'Startup attempt 1, started 2026-12-01T08:00:00.000Z.');
+  const after = surface('2026-12-01T08:00:01.000Z');
+  after.listeners.get('error')({});
+  assert.equal(after.attempt, 'Startup attempt 1, started 2026-12-01T08:00:01.000Z.');
+  after.window.__swarmcraftStartup.begin();
+  after.window.__swarmcraftStartup.fail('backend', 'Still unavailable');
+  assert.equal(after.attempt, 'Startup attempt 2, started 2026-12-01T08:00:01.000Z.');
 });

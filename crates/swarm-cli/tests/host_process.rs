@@ -30,12 +30,30 @@ fn hosting_capacity_for_process_test() -> bool {
     }
 }
 
+static HOST_FIXTURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn real_host_process_restores_launches_and_commits_mutated_world() {
+    exercise_host_process(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wildcard_child_listener_cannot_reach_runtime_ready_or_commit_snapshot() {
+    exercise_host_process(true).await;
+}
+
+async fn exercise_host_process(wildcard: bool) {
+    let _slot = HOST_FIXTURE_LOCK.lock().await;
     if !hosting_capacity_for_process_test() {
+        assert!(
+            std::env::var_os("SWARMCRAFT_HOST_CGROUP_ROOT").is_none(),
+            "delegated cap integration gate must not skip on low-memory runner"
+        );
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    // Port registries must have private ancestors, even under umask 0002.
+    let temp = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
     let paths = DataPaths::from_root(temp.path().join("data"));
     let storage = Storage::open(paths.root.clone()).unwrap();
     let identity = PeerIdentity::load_or_create(&paths).unwrap();
@@ -141,7 +159,7 @@ async fn real_host_process_restores_launches_and_commits_mutated_world() {
     let mock = temp.path().join("mock-java");
     fs::write(
         &mock,
-        r#"#!/usr/bin/env python3
+        r##"#!/usr/bin/env python3
 import os
 import pathlib
 import socket
@@ -155,10 +173,29 @@ port = int(os.environ["SWARMCRAFT_IPC_PORT"])
 token = os.environ["SWARMCRAFT_IPC_TOKEN"]
 world = os.environ["SWARMCRAFT_WORLD_DIR"]
 fingerprint = os.environ["SWARMCRAFT_COMPAT_FINGERPRINT"]
+if os.environ.get("SWARMCRAFT_HOST_CGROUP_ROOT"):
+    group = pathlib.Path("/sys/fs/cgroup" + pathlib.Path("/proc/self/cgroup").read_text().strip().removeprefix("0::"))
+    assert group.parent == pathlib.Path(os.environ["SWARMCRAFT_HOST_CGROUP_ROOT"])
+    assert group.name.startswith("swarmcraft-jvm-")
+    assert int((group / "memory.max").read_text()) == 1536 * 1024 * 1024
+    assert int((group / "memory.swap.max").read_text()) == 0
+    pathlib.Path(world, "cgroup-verified.txt").write_text("attached-before-exec\n")
 pathlib.Path(world, "swarmcraft-runtime-smoke.txt").write_text("mutated-by-real-host-process\n", encoding="utf-8")
 
 def encoded(value):
     return value.encode("utf-8").hex()
+
+# The real host supervisor now refuses Fabric WORLD_INFO if no Minecraft
+# listener is running. Mirror the private listener with a real bound mock;
+# do not weaken the production readiness probe or advertise a fake port.
+properties = dict(line.split("=", 1) for line in pathlib.Path("server.properties").read_text(encoding="utf-8").splitlines() if "=" in line and not line.startswith("#"))
+assert properties["server-ip"] == "127.0.0.1"
+assert properties["online-mode"] == "true"
+assert properties["enable-rcon"] == "false"
+assert properties["enable-query"] == "false"
+game_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+game_listener.bind(("127.0.0.1", int(properties["server-port"])))
+game_listener.listen(4)
 
 with socket.create_connection((host, port), timeout=5) as connection:
     writer = connection.makefile("w", encoding="utf-8", newline="\n")
@@ -166,9 +203,15 @@ with socket.create_connection((host, port), timeout=5) as connection:
     writer.write("WORLD_INFO\t" + encoded("26.1.2") + "\t" + encoded("0.19.3") + "\t" + encoded(world) + "\t" + fingerprint + "\t25\n")
     writer.flush()
     time.sleep(0.5)
-"#,
+"##,
     )
     .unwrap();
+    if wildcard {
+        let source = fs::read_to_string(&mock).unwrap();
+        let modified = source.replace("game_listener.bind((\"127.0.0.1\",", "game_listener.bind((\"0.0.0.0\",");
+        assert_ne!(modified, source);
+        fs::write(&mock, modified).unwrap();
+    }
     let mut permissions = fs::metadata(&mock).unwrap().permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&mock, permissions).unwrap();
@@ -180,13 +223,24 @@ with socket.create_connection((host, port), timeout=5) as connection:
 
     swarm_cli::hosting_budget::set_contribution(&paths, world, 512).unwrap();
 
-    host::run(
+    let result = host::run(
         &paths,
         &storage,
         host::HostOptions { world, java: mock, server_jar: dummy_server, mod_jar: dummy_mod, accept_eula: true },
     )
-    .await
-    .unwrap();
+    .await;
+    if wildcard {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("not bound exclusively to IPv4 loopback"), "{error:#}");
+        assert_eq!(
+            storage.latest_snapshot(world).unwrap().unwrap().manifest_hash().unwrap(),
+            initial.manifest_hash().unwrap()
+        );
+        assert!(!swarm_cli::migration::load_migration_status(&paths, world).unwrap().runtime_ready);
+        assert!(storage.load_sleep_record(world).is_err(), "unverified runtime must not publish a sleep boundary");
+        return;
+    }
+    result.unwrap();
 
     let latest = storage.latest_snapshot(world).unwrap().unwrap();
     assert_eq!(latest.snapshot_number, 2);
@@ -199,6 +253,25 @@ with socket.create_connection((host, port), timeout=5) as connection:
 
     let restored = temp.path().join("restored");
     storage.restore_snapshot(&latest, &restored).unwrap();
+    if std::env::var_os("SWARMCRAFT_HOST_CGROUP_ROOT").is_some() {
+        assert_eq!(fs::read_to_string(restored.join("cgroup-verified.txt")).unwrap(), "attached-before-exec\n");
+        swarm_core::verify_snapshot_signature(&initial).unwrap();
+        swarm_core::verify_snapshot_signature(&latest).unwrap();
+        println!("host launch fixture verified kernel cgroup membership and cap before exec");
+        println!(
+            "memory_stress_receipt={}",
+            serde_json::json!({
+                "configured_java_heap_mib": 512,
+                "verified_kernel_limit_mib": 1536,
+                "previous_verified_checkpoint": initial.manifest_hash().unwrap().to_string(),
+                "last_accepted_checkpoint": latest.manifest_hash().unwrap().to_string(),
+                "snapshot_number": latest.snapshot_number,
+                "signed_snapshot_and_sleep_boundary_verified": true,
+                "restored_pre_exec_marker": true,
+                "scope": "actual host launcher with mock Java process, not Minecraft"
+            })
+        );
+    }
     assert_eq!(
         fs::read_to_string(restored.join("swarmcraft-runtime-smoke.txt")).unwrap(),
         "mutated-by-real-host-process\n"

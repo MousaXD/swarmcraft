@@ -1,3 +1,8 @@
+> Local-first policy update (2026-11-25): the Svelte candidate Actions
+> workflows described below are historical evidence, not active workflows.
+> Run their checks locally, never recreate agent workflows, and request only
+> necessary final native verification under [CI_LOCAL_FIRST.md](../../docs/CI_LOCAL_FIRST.md).
+
 # Issue #87 — SwarmCraft Svelte/TypeScript migration and feature-parity audit
 
 **Baseline:** `main` at `45174310d1433116e64b9b6978cb4f2aa1c22c15`, including merged PR #88. **Branch:** `agent-04/svelte-typescript-desktop`. **Status:** IN PROGRESS / NOT READY TO MERGE.
@@ -23,7 +28,7 @@ The original DOM is retained in ten extracted Svelte components under `frontend/
 | Create canonical world / compatibility | `#createForm #createMinecraft #createLoader`; `catalog-selectors.js` | Strict Fabric adapter support; canonical world creation GUI smoke | Native Svelte form and typed IPC; legacy world-list/catalog handoff; exact-head native recertification pending |
 | Import pre-existing world and required mods | `#importForm #importSource #importServerMods`; `import-flow.js` | Rust import; preserve source/untrusted paths; adapter guards | Native Svelte validation/submit; legacy rich list; full real-world import E2E pending |
 | Signed invite issuance and acceptance | `#inviteDialog #inviteMinutes #joinForm #joinInvite` | Signed membership remains Rust-only | Svelte native Join and signed-invite issuance are implemented; successful remote signed acceptance still requires E2E |
-| Public discovery and world-ID resolution | `launcher-controller.js`; `#joinWorldId` and dynamic discovery controls | Discovery is not membership; fail closed on invite policy | Svelte World-ID signed discovery resolves through Rust; broader provider/list flows remain delegated |
+| Public discovery and world-ID resolution | `discovery-lobby.js`, `discovery-diagnostics.js`, `launcher-controller.js`; dedicated Discover view | Discovery is not membership; fail closed on invite policy | Both views share bounded paging and expiry behavior; Svelte owns exact signed lookup through Rust |
 | Leave membership with confirmation | `#leaveWorld #leaveDialog #confirmLeave` | Rust signed leave; focus/confirmation regression | Svelte confirm/Cancel and native leave request implemented; successful multi-peer reconciliation needs E2E |
 | Play and runtime eligibility | `#playWorld #host #stopHost`, `backend-adapter.js` | Rust authority/compatibility and authenticated Fabric readiness | DOM retained, controller delegated |
 | Managed Java, Minecraft, Fabric, EULA | `runtime-wizard.js`; `#runtimeSection #eula` | Explicit EULA acceptance; runtime install/repair/verify | DOM retained, controller delegated |
@@ -112,6 +117,14 @@ The candidate-only Linux workflow additionally builds a **second, separately ext
 ## Actual defect from compiled Svelte bootstrap corruption
 
 At `3906b8b7ec04bd0a2de305a622003d7032493cab`, [native GUI run 42485876003](https://github.com/MousaXD/swarmcraft/actions/runs/42485876003) passed real boot/create/restart, both responsive window dimensions, and the missing-installed-sidecar negative control. The **deliberately broken Svelte module** failed the required observable startup failure: Svelte never mounted, so no `#status` DOM existed, and the PR #88 classic watchdog's old `app.js` module error selector did not match Vite's hashed entry. The new `public/candidate-startup-guard.js` is a separate, classic pre-Svelte companion that observes the original watchdog's `failed` transition and handles the Vite module error; `index.html` now includes a static, accessible `#bootstrapFallback` and standalone CSS, removed only after successful Svelte mount. The **legacy PR #88 `bootstrap.js` remains byte-for-byte unchanged**. The broken compiled-module native acceptance must be rerun and explicitly pass before claiming this fix is certified.
+
+The later December 1 startup-retry qualification strengthens the shared
+watchdog without changing its timers or recovery path: the failure banner
+now includes the startup attempt number and UTC start time. The two
+`bootstrap.js` copies remain byte-for-byte identical to each other.
+The current installed negative-control runner requires a genuinely new
+attempt, not simply the old failure banner after a click. Earlier
+watchdog receipts remain scoped to their original source.
 
 ## Native-backed Svelte signed invite creation
 
@@ -256,4 +269,117 @@ The shutdown-readiness display is independently migrated through `host-readiness
 
 Vitest and source tests cover adversarial and contradictory Rust reports, malformed payloads, stale responses after world changes, timeout/retry and native-only invocation. Installed WebKitGTK QA now demands a fresh Rust host-readiness completion on the selected world, and verifies the Svelte header/name/safety match the actual selected native world row; artifact observations are allowlisted Booleans only, without source values.
 
+The verified-read counter credits only fresh, exact-world, recognized Rust
+states whose explicit boolean agrees with the state. A valid fresh `unknown`
+with `safe_to_shutdown: false` counts as a negative native observation, never
+as safe shutdown. Wrong-world, stale, unsupported, malformed or contradictory
+responses leave the counter unchanged and the phase unavailable.
+
 **Certification is outstanding** until new exact-head candidate CI, installed Linux GUI negative and positive controls, actual native Windows/macOS and independent Agent 00 review. Full world-detail action parity and signed hosting/consent/recovery systems are not migrated or certified; no production frontendDist cutover, merge or release.
+
+## 2026-11-25: Sabathon #38 — cutover decision and rollback rehearsal
+
+**Decision: defer the production frontend switch.** The legacy package
+remains the default; the Svelte overlay remains an explicit local QA
+build. Do not restore the retired hosted candidate workflows.
+
+The real Chromium harness now has an explicit compiled-Svelte mode
+(`SWARMCRAFT_BROWSER_VARIANT=candidate`). It serves the built Vite
+assets on an isolated loopback fixture server and exercises the shared
+legacy controllers through the same creation/provider, recovery,
+selection, conflict-evidence and invitation scenarios as the shipping
+renderer. Only the Rust IPC boundary is mocked. All five scenarios
+passed at 980x760, 720x560 and 1280x900 in the local candidate run.
+This is browser integration evidence, not an installed-app release
+pass. Live transfer, verified Minecraft reconnect, safe stop/wake and
+the complete native join/recovery journeys remain separate gates.
+
+The initial real debug Debian variants were built from `7af383f` with
+the same package identity/version and identical hashes for all four staged
+Rust sidecars. The new local
+`scripts/acceptance/native_frontend_rollback.py` rehearsal extracts
+both packages into disposable locations and exercises the following
+sequence against one shared private data root:
+
+1. Legacy creation with a verified signed checkpoint and no hosting consent.
+2. Candidate startup and an explicitly confirmed 512 MiB hosting preference.
+3. Legacy restart with unchanged identity, world, checkpoint and preference.
+4. Candidate restart and explicit withdrawal.
+5. Legacy restart with the original signed history and zero hosting preference.
+
+Each stage must close its own native session and verify the disposable
+process group and packaged executables have exited before starting the
+next stage. This is an idle-world frontend replacement rehearsal, not
+OS updater rollback, live hosting shutdown, or authority transfer.
+The deliberate opt-in/rollback sequence is only for the isolated
+fixture. Do not roll a real opted-in host back to a renderer without
+the consent controls; first withdraw consent using a supported control,
+complete any required safe checkpoint/handoff/stop, verify the result
+and preserve the data and recovery evidence. Never restore an older
+data directory as a substitute for a frontend rollback.
+
+### Local continuation
+
+Reuse the existing two installers while their recorded build inputs
+remain unchanged; no additional build is required for harness-only
+changes. Run from the repository root:
+
+```sh
+python3 -m unittest discover -s scripts/acceptance -p 'test_*.py'
+python3 -m unittest discover -s apps/desktop/frontend/scripts -p 'test_*.py'
+python3 scripts/check_workflow_policy.py
+(cd apps/desktop/frontend && npm run check && npm test && npm run test:source)
+SWARMCRAFT_LOCAL_CDP=1 SWARMCRAFT_BROWSER_ARTIFACTS="$LEGACY_EVIDENCE" \
+  node --test apps/desktop/tests/desktop-browser-webdriver.test.mjs
+```
+
+Then, on a fresh authenticated local Xvfb display or disposable OS
+desktop session (not the operator's daily desktop), with the existing
+packages and native driver paths supplied:
+
+```sh
+python3 scripts/acceptance/native_frontend_rollback.py \
+  --shipping "$SHIPPING_DEB" --candidate "$CANDIDATE_DEB" \
+  --build-commit "$BUILD_COMMIT" --driver "$TAURI_DRIVER" \
+  --native-driver "$WEBKIT_DRIVER" --disposable-display \
+  --artifacts "$NEW_ROLLBACK_EVIDENCE"
+```
+
+Require `complete: true` and all five named stages in the resulting
+`result.json`; inspect the native screenshots and package hashes.
+Earlier attempts did not complete: the legacy nested Diagnostics
+disclosure prevented the separate networking-stop journey, and the
+candidate's hosting preference visibly reported an unavailable read.
+A focused packaged repro confirmed that with ordinary warning logging,
+the real CLI returned tracing text before its typed JSON response.
+Disabling logging proved the JSON document itself was valid, but is
+not the fix. The production CLI now routes tracing to stderr, preserving
+all warnings and the strict decoder. The native harness retains warning
+logging, creates private data directories despite a permissive umask,
+and excludes descendants of closed details even when WebKit retains
+layout geometry. The idle rollback path does not use the separately
+gated Diagnostics stop journey.
+
+Local verification: 82 Svelte Vitest tests, 30 source parity tests,
+zero Svelte type warnings/errors, legacy browser regression at all
+three viewports, 23 acceptance-contract tests, three frontend script
+tests, six hosting-consent CLI tests (including the real invalid-record
+warning/JSON separation regression), strict targeted Clippy, formatting,
+and five-workflow policy check passed.
+
+The corrected real Linux packages were built from
+`c1e3ade9987f65c82487a9ffb278f41e8bfca848`. All five native rollback
+stages passed on one isolated WebKitGTK/Xvfb session sequence: private
+world creation, explicit candidate opt-in to 512 MiB, legacy rollback,
+candidate withdrawal, and final legacy rollback. Each stage verified
+the same identity, world, signed checkpoint and persisted consent;
+the application and its packaged sidecars exited between stages.
+The four sidecar hashes were identical across packages. The screenshots
+were reviewed locally: opt-in reported insufficient current memory
+for hosting, and withdrawal visibly returned the device to player-only.
+No Java server was started and no eligibility or safe live-host
+shutdown was inferred. See the sanitized
+[exact-commit evidence](../../research/desktop-rollback/evidence/linux-native-20261125.json).
+This is a completed local idle rollback, not OS updater rollback or
+full release certification. Windows/macOS installed QA, the complete
+multi-device journeys and final production cutover remain outstanding.

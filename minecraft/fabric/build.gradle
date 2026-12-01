@@ -44,3 +44,104 @@ jar {
         rename { "${it}_${project.name}" }
     }
 }
+
+// Explicitly requested isolated test artifact. Not part of build, sourcesJar,
+// nested production dependencies or any release workflow.
+sourceSets {
+    ownerlessProbe {
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+    }
+}
+tasks.register('ownerlessProbeJar', Jar) {
+    dependsOn tasks.named('ownerlessProbeClasses')
+    archiveBaseName = 'ownerless-permission-probe-test-only'
+    destinationDirectory = layout.buildDirectory.dir('ownerless-probe')
+    from sourceSets.ownerlessProbe.output
+}
+
+// Optional client-only artifact. Never nest it in the server bridge or
+// implicitly install it in a managed server runtime.
+sourceSets {
+    clientReconnect {
+        compileClasspath += sourceSets.main.compileClasspath
+    }
+    clientReconnectTest {
+        compileClasspath += sourceSets.clientReconnect.output + sourceSets.clientReconnect.compileClasspath
+    }
+}
+tasks.named('processClientReconnectResources') {
+    inputs.property 'version', project.version
+    filesMatching('fabric.mod.json') {
+        expand 'version': project.version
+    }
+}
+tasks.register('clientReconnectJar', Jar) {
+    dependsOn tasks.named('clientReconnectClasses')
+    archiveBaseName = 'swarmcraft-fabric-reconnect'
+    destinationDirectory = layout.buildDirectory.dir('client-reconnect')
+    from sourceSets.clientReconnect.output
+    from('../../LICENSE') {
+        rename { "${it}_swarmcraft-fabric-reconnect" }
+    }
+}
+tasks.register('clientReconnectCheck', JavaExec) {
+    dependsOn tasks.named('clientReconnectTestClasses')
+    // The pure policy runner does not launch Minecraft or require Loom's
+    // development launcher runtime (which is not needed to build the JAR).
+    classpath = sourceSets.clientReconnectTest.output + sourceSets.clientReconnect.output +
+            sourceSets.clientReconnect.compileClasspath
+    mainClass = 'dev.swarmcraft.reconnect.ReconnectPolicyTest'
+}
+
+// A test-only Java entrypoint for the real native gateway process gate.
+// Keep it out of the distributable client and server artifacts.
+tasks.register('clientReconnectProbeJar', Jar) {
+    dependsOn tasks.named('clientReconnectTestClasses')
+    archiveBaseName = 'swarmcraft-reconnect-live-probe-test-only'
+    destinationDirectory = layout.buildDirectory.dir('client-reconnect-test')
+    from(sourceSets.clientReconnectTest.output) {
+        include 'dev/swarmcraft/reconnect/LiveGatewayProbe.class'
+    }
+}
+tasks.register('clientReconnectProbeClasspath') {
+    dependsOn tasks.named('clientReconnectProbeJar'), tasks.named('clientReconnectJar')
+    def output = layout.buildDirectory.file('client-reconnect-test/classpath.txt')
+    outputs.file(output)
+    outputs.upToDateWhen { false } // absolute paths belong to this checkout
+    // Use exact resolved Gson from the existing Minecraft compile classpath.
+    doLast {
+        def gson = sourceSets.clientReconnect.compileClasspath.files.findAll { it.name ==~ /gson-[0-9].*\.jar/ }
+        if (gson.size() != 1) throw new GradleException('Expected exactly one Minecraft Gson JAR')
+        output.get().asFile.text = files(tasks.named('clientReconnectProbeJar').get().archiveFile,
+                tasks.named('clientReconnectJar').get().archiveFile, gson).asPath + System.lineSeparator()
+    }
+}
+
+tasks.register('runtimeChallengeCheck', JavaExec) {
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.output + sourceSets.main.output
+    mainClass = 'dev.swarmcraft.fabric.RuntimeChallengeSlotTest'
+}
+
+tasks.register('authorityPermitCheck', JavaExec) {
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.output + sourceSets.main.output
+    mainClass = 'dev.swarmcraft.fabric.AuthorityPermitWatchTest'
+}
+
+tasks.register('terminalRuntimeFenceCheck', JavaExec) {
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.output + sourceSets.main.output
+    mainClass = 'dev.swarmcraft.fabric.TerminalRuntimeFenceTest'
+}
+
+// These dependency-free regression mains are deliberately not JUnit
+// tests. Execute them on the ordinary release build/test path, rather than
+// allowing Gradle 9's discovery check to fail (or disabling that check for
+// future framework tests).
+tasks.named('test') {
+    dependsOn tasks.named('runtimeChallengeCheck'), tasks.named('authorityPermitCheck'), tasks.named('terminalRuntimeFenceCheck')
+    exclude 'dev/swarmcraft/fabric/RuntimeChallengeSlotTest.class'
+    exclude 'dev/swarmcraft/fabric/AuthorityPermitWatchTest.class'
+    exclude 'dev/swarmcraft/fabric/TerminalRuntimeFenceTest.class'
+}

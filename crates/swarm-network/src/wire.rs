@@ -20,6 +20,9 @@ pub const MAX_DISCOVERY_TAGS: usize = 16;
 pub const MAX_DISCOVERY_QUERY_BYTES: usize = 512;
 pub const MAX_DISCOVERY_ANNOUNCEMENT_BYTES: usize = 16 * 1024;
 pub const MAX_DISCOVERY_MEMBERSHIP_PROOF_BYTES: usize = 512 * 1024;
+/// A signed, nonce-bound host Fabric report is a short single-proof envelope.
+/// It is never a substitute for the separately signed quorum transcript.
+pub const MAX_HOST_FABRIC_ATTESTATION_BYTES: usize = 4 * 1024;
 pub const MAX_DISCOVERY_MEMBERSHIP_CERTIFICATES: usize = 256;
 pub const MAX_HANDSHAKE_TRANSPORT_ID_BYTES: usize = 128;
 
@@ -71,6 +74,29 @@ pub struct BlobResumeV1 {
     pub hash: Hash32,
     pub offset: u64,
 }
+
+/// Data-only target. The receiver has already accepted the manifest and
+/// current signed membership; this is never a lease or a replica receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReplicaPullTargetV1 {
+    pub world_id: WorldId,
+    pub membership_hash: Hash32,
+    pub epoch_hash: Hash32,
+    pub snapshot_number: u64,
+    pub manifest_hash: Hash32,
+}
+
+impl ReplicaPullTargetV1 {
+    fn valid(&self) -> bool {
+        self.world_id != WorldId::default()
+            && self.membership_hash != Hash32::default()
+            && self.epoch_hash != Hash32::default()
+            && self.snapshot_number > 0
+            && self.manifest_hash != Hash32::default()
+    }
+}
+
+pub const REPLICA_PULL_CAPABILITY: &str = "snapshot-multi-source-pull-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerHelloProofV1 {
@@ -156,6 +182,46 @@ pub enum WireRequest {
         expires_unix_ms: u64,
     },
     DiscoveryFreshnessVote(Box<DiscoveryFreshnessChallengeV1>),
+    // Append-only: signed host runtime evidence is requested ONLY from an
+    // application-authenticated canonical world member, and signed by the
+    // actual authority after a fresh authenticated Fabric IPC challenge.
+    HostFabricChallenge {
+        world_id: WorldId,
+        nonce: [u8; 32],
+    },
+    // First contact must carry the entire genesis-anchored membership history.
+    // These are only accepted for the exact locally staged signed invitation.
+    JoinMembershipProposal(Box<DiscoveryMembershipProofV1>),
+    JoinMembershipCommit(Box<DiscoveryMembershipProofV1>),
+    // Append-only; authenticated data-only history exchange.
+    HistoricalReplayProof {
+        world_id: WorldId,
+    },
+    // Receiver-driven continuation of a verified, pinned replay proof.
+    HistoricalReplayNext {
+        world_id: WorldId,
+        membership_hash: Hash32,
+        snapshot_number: u64,
+        manifest_hash: Hash32,
+    },
+    HistoricalReplayManifest {
+        membership_hash: Hash32,
+        manifest: Box<SnapshotManifestV1>,
+    },
+    // Targeted to an already authorized current member. The receiver may
+    // not know the new authority yet: only a verified anchored envelope can
+    // authorize data-only replay, never this RPC or its acknowledgement.
+    HistoricalReplayOffer {
+        world_id: WorldId,
+        proof: Vec<u8>,
+    },
+    // Append only. Negotiate support using the connection-bound signed hello.
+    ReplicaBlobRead {
+        target: ReplicaPullTargetV1,
+        hash: Hash32,
+        offset: u64,
+        max_bytes: u32,
+    },
 }
 
 impl WireRequest {
@@ -175,17 +241,25 @@ impl WireRequest {
             | Self::FriendPresence { .. }
             | Self::MembershipProposal(_)
             | Self::MembershipCommit(_)
+            | Self::JoinMembershipProposal(_)
+            | Self::JoinMembershipCommit(_)
             | Self::HelloChallenge { .. }
             | Self::HelloProof(_)
             | Self::DiscoveryFreshnessContext { .. }
-            | Self::DiscoveryFreshnessVote(_) => None,
+            | Self::DiscoveryFreshnessVote(_)
+            | Self::HistoricalReplayOffer { .. } => None,
             Self::WorldStatus { world_id }
             | Self::WorldDescriptor { world_id }
             | Self::MissingBlobs { world_id, .. }
             | Self::BlobChunk { world_id, .. }
-            | Self::HostCapability { world_id } => Some(*world_id),
+            | Self::HostCapability { world_id }
+            | Self::HostFabricChallenge { world_id, .. }
+            | Self::HistoricalReplayProof { world_id }
+            | Self::HistoricalReplayNext { world_id, .. } => Some(*world_id),
             Self::LeaveRequest(request) => Some(request.world_id),
             Self::SnapshotManifest(manifest) => Some(manifest.world_id),
+            Self::HistoricalReplayManifest { manifest, .. } => Some(manifest.world_id),
+            Self::ReplicaBlobRead { target, .. } => Some(target.world_id),
             Self::ReplicaAck(ack) => Some(ack.world_id),
             Self::Membership(record) => Some(record.world_id),
             Self::Epoch(record) => Some(record.world_id),
@@ -232,6 +306,9 @@ impl WireRequest {
             Self::MembershipCommit(certificate) if certificate.votes.len() > MAX_MEMBERSHIP_VOTES => {
                 Err(WireLimitError::TooManyMembershipVotes(certificate.votes.len()))
             }
+            Self::JoinMembershipProposal(proof) | Self::JoinMembershipCommit(proof) => {
+                validate_membership_proof_size(proof)
+            }
             Self::WorldConfig(config) => {
                 let artifacts = config.compatibility.required_server_mods.len()
                     + config.compatibility.required_client_mods.len()
@@ -250,6 +327,46 @@ impl WireRequest {
                     || proof.receiver_transport_peer.len() > MAX_HANDSHAKE_TRANSPORT_ID_BYTES =>
             {
                 Err(WireLimitError::HandshakeTransportIdTooLarge)
+            }
+            Self::HostFabricChallenge { world_id, nonce } if *world_id == WorldId::default() || *nonce == [0; 32] => {
+                Err(WireLimitError::InvalidHostFabricChallenge)
+            }
+            Self::HistoricalReplayProof { world_id } if *world_id == WorldId::default() => {
+                Err(WireLimitError::InvalidHistoricalReplayWorld)
+            }
+            Self::HistoricalReplayOffer { world_id, .. } if *world_id == WorldId::default() => {
+                Err(WireLimitError::InvalidHistoricalReplayWorld)
+            }
+            Self::HistoricalReplayOffer { proof, .. }
+                if proof.is_empty() || proof.len() > swarm_protocol::MAX_REPLAY_PROOF_BYTES =>
+            {
+                Err(WireLimitError::HistoricalReplayProofTooLarge(proof.len()))
+            }
+            Self::HistoricalReplayNext { world_id, membership_hash, snapshot_number, manifest_hash }
+                if *world_id == WorldId::default()
+                    || *membership_hash == Hash32::default()
+                    || *snapshot_number == 0
+                    || *snapshot_number > swarm_protocol::MAX_REPLAY_CHECKPOINTS as u64
+                    || *manifest_hash == Hash32::default() =>
+            {
+                Err(WireLimitError::InvalidHistoricalReplayWorld)
+            }
+            Self::HistoricalReplayManifest { membership_hash, manifest }
+                if *membership_hash == Hash32::default()
+                    || manifest.world_id == WorldId::default()
+                    || manifest.snapshot_number == 0
+                    || manifest.snapshot_number > swarm_protocol::MAX_REPLAY_CHECKPOINTS as u64 =>
+            {
+                Err(WireLimitError::InvalidHistoricalReplayWorld)
+            }
+            Self::ReplicaBlobRead { target, hash, offset, max_bytes }
+                if !target.valid()
+                    || *hash == Hash32::default()
+                    || *max_bytes == 0
+                    || *max_bytes as usize > MAX_BLOB_CHUNK
+                    || offset.checked_add(*max_bytes as u64).is_none() =>
+            {
+                Err(WireLimitError::InvalidReplicaPull)
             }
             _ => Ok(()),
         }
@@ -289,6 +406,49 @@ pub enum WireResponse {
     HelloChallengeAccepted,
     DiscoveryFreshnessContext(Option<Box<DiscoveryMembershipProofV1>>),
     DiscoveryFreshnessVote(Option<Box<DiscoveryFreshnessVoteV1>>),
+    // Signed bytes are decoded and verified by the independent authority
+    // source; the wire response itself does not assert readiness or authority.
+    HostFabricAttestation(Option<Vec<u8>>),
+    // An absent proof is an explicit refusal, not permission to bootstrap
+    // a latest epoch without validating the historical transition chain.
+    HistoricalReplayProof(Option<Vec<u8>>),
+    HistoricalReplayScheduled,
+    // Not a completed replica ACK. Receiver will request missing blobs.
+    ManifestPullAccepted { target: ReplicaPullTargetV1 },
+    ReplicaBlobData { target: ReplicaPullTargetV1, hash: Hash32, offset: u64, data: Vec<u8>, finished: bool },
+}
+
+fn validate_membership_proof_size(proof: &DiscoveryMembershipProofV1) -> Result<(), WireLimitError> {
+    if proof.membership_certificates.len() > MAX_DISCOVERY_MEMBERSHIP_CERTIFICATES {
+        return Err(WireLimitError::TooManyDiscoveryMembershipCertificates(proof.membership_certificates.len()));
+    }
+    let member_count = proof
+        .membership_certificates
+        .iter()
+        .flat_map(|certificate| {
+            [certificate.proposal.previous.members.len(), certificate.proposal.proposed.members.len()]
+        })
+        .chain([proof.initial_membership.members.len(), proof.current_membership.members.len()])
+        .chain(
+            proof
+                .pending_membership
+                .iter()
+                .flat_map(|proposal| [proposal.previous.members.len(), proposal.proposed.members.len()]),
+        )
+        .max()
+        .unwrap_or(0);
+    if member_count > MAX_WORLD_MEMBERS {
+        return Err(WireLimitError::TooManyMembers(member_count));
+    }
+    let vote_count = proof.membership_certificates.iter().map(|certificate| certificate.votes.len()).max().unwrap_or(0);
+    if vote_count > MAX_MEMBERSHIP_VOTES {
+        return Err(WireLimitError::TooManyMembershipVotes(vote_count));
+    }
+    let bytes = serde_json::to_vec(proof).map_err(|_| WireLimitError::DiscoveryMembershipProofTooLarge(usize::MAX))?;
+    if bytes.len() > MAX_DISCOVERY_MEMBERSHIP_PROOF_BYTES {
+        return Err(WireLimitError::DiscoveryMembershipProofTooLarge(bytes.len()));
+    }
+    Ok(())
 }
 
 impl WireResponse {
@@ -304,41 +464,24 @@ impl WireResponse {
                 Ok(())
             }
             Self::DiscoveryResolved(Some(value)) => validate_announcement_size(value),
-            Self::DiscoveryFreshnessContext(Some(proof)) => {
-                if proof.membership_certificates.len() > MAX_DISCOVERY_MEMBERSHIP_CERTIFICATES {
-                    return Err(WireLimitError::TooManyDiscoveryMembershipCertificates(
-                        proof.membership_certificates.len(),
-                    ));
-                }
-                let member_count = proof
-                    .membership_certificates
-                    .iter()
-                    .flat_map(|certificate| {
-                        [certificate.proposal.previous.members.len(), certificate.proposal.proposed.members.len()]
-                    })
-                    .chain([proof.initial_membership.members.len(), proof.current_membership.members.len()])
-                    .chain(
-                        proof
-                            .pending_membership
-                            .iter()
-                            .flat_map(|proposal| [proposal.previous.members.len(), proposal.proposed.members.len()]),
-                    )
-                    .max()
-                    .unwrap_or(0);
-                if member_count > MAX_WORLD_MEMBERS {
-                    return Err(WireLimitError::TooManyMembers(member_count));
-                }
-                let vote_count =
-                    proof.membership_certificates.iter().map(|certificate| certificate.votes.len()).max().unwrap_or(0);
-                if vote_count > MAX_MEMBERSHIP_VOTES {
-                    return Err(WireLimitError::TooManyMembershipVotes(vote_count));
-                }
-                let bytes = serde_json::to_vec(proof.as_ref())
-                    .map_err(|_| WireLimitError::DiscoveryMembershipProofTooLarge(usize::MAX))?;
-                if bytes.len() > MAX_DISCOVERY_MEMBERSHIP_PROOF_BYTES {
-                    return Err(WireLimitError::DiscoveryMembershipProofTooLarge(bytes.len()));
-                }
-                Ok(())
+            Self::DiscoveryFreshnessContext(Some(proof)) => validate_membership_proof_size(proof),
+            Self::HostFabricAttestation(Some(bytes)) if bytes.len() > MAX_HOST_FABRIC_ATTESTATION_BYTES => {
+                Err(WireLimitError::HostFabricAttestationTooLarge(bytes.len()))
+            }
+            Self::HistoricalReplayProof(Some(bytes))
+                if bytes.is_empty() || bytes.len() > swarm_protocol::MAX_REPLAY_PROOF_BYTES =>
+            {
+                Err(WireLimitError::HistoricalReplayProofTooLarge(bytes.len()))
+            }
+            Self::ManifestPullAccepted { target } if !target.valid() => Err(WireLimitError::InvalidReplicaPull),
+            Self::ReplicaBlobData { target, hash, offset, data, .. }
+                if !target.valid()
+                    || *hash == Hash32::default()
+                    || data.is_empty()
+                    || data.len() > MAX_BLOB_CHUNK
+                    || offset.checked_add(data.len() as u64).is_none() =>
+            {
+                Err(WireLimitError::InvalidReplicaPull)
             }
             _ => Ok(()),
         }
@@ -366,6 +509,16 @@ fn validate_announcement_size(value: &WorldAnnouncementV1) -> Result<(), WireLim
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WireLimitError {
+    #[error("replica pull request or response violates its exact target/chunk bounds")]
+    InvalidReplicaPull,
+    #[error("historical replay query lacks a valid world")]
+    InvalidHistoricalReplayWorld,
+    #[error("historical replay proof is empty or exceeds the encoded byte limit: {0}")]
+    HistoricalReplayProofTooLarge(usize),
+    #[error("host Fabric challenge lacks a valid world or fresh nonce")]
+    InvalidHostFabricChallenge,
+    #[error("host Fabric attestation is {0} bytes; maximum is {MAX_HOST_FABRIC_ATTESTATION_BYTES}")]
+    HostFabricAttestationTooLarge(usize),
     #[error("blob chunk is {0} bytes; maximum is {MAX_BLOB_CHUNK}")]
     BlobChunkTooLarge(usize),
     #[error("missing-blob request contains {0} hashes; maximum is {MAX_MISSING_BLOBS}")]
@@ -417,6 +570,42 @@ mod tests {
             finished: false,
         };
         assert_eq!(request.validate_limits(), Err(WireLimitError::BlobChunkTooLarge(MAX_BLOB_CHUNK + 1)));
+    }
+
+    #[test]
+    fn historical_replay_wire_limits_and_membership_scope() {
+        let world = WorldId([17; 32]);
+        let request = WireRequest::HistoricalReplayProof { world_id: world };
+        assert_eq!(request.membership_world_id(), Some(world));
+        assert!(request.validate_limits().is_ok());
+        assert!(WireRequest::HistoricalReplayProof { world_id: WorldId::default() }.validate_limits().is_err());
+        let offer = WireRequest::HistoricalReplayOffer { world_id: world, proof: vec![1] };
+        assert_eq!(offer.membership_world_id(), None);
+        assert!(offer.validate_limits().is_ok());
+        assert!(WireRequest::HistoricalReplayOffer { world_id: world, proof: vec![] }.validate_limits().is_err());
+        assert!(WireRequest::HistoricalReplayOffer {
+            world_id: world,
+            proof: vec![255; swarm_protocol::MAX_REPLAY_PROOF_BYTES]
+        }
+        .validate_limits()
+        .is_ok());
+        assert!(WireRequest::HistoricalReplayOffer {
+            world_id: world,
+            proof: vec![0; swarm_protocol::MAX_REPLAY_PROOF_BYTES + 1]
+        }
+        .validate_limits()
+        .is_err());
+        assert!(WireRequest::HistoricalReplayOffer { world_id: WorldId::default(), proof: vec![1] }
+            .validate_limits()
+            .is_err());
+        assert!(WireResponse::HistoricalReplayProof(None).validate_limits().is_ok());
+        assert!(WireResponse::HistoricalReplayProof(Some(vec![])).validate_limits().is_err());
+        assert!(WireResponse::HistoricalReplayProof(Some(vec![0; swarm_protocol::MAX_REPLAY_PROOF_BYTES]))
+            .validate_limits()
+            .is_ok());
+        assert!(WireResponse::HistoricalReplayProof(Some(vec![0; swarm_protocol::MAX_REPLAY_PROOF_BYTES + 1]))
+            .validate_limits()
+            .is_err());
     }
 
     #[test]
@@ -477,6 +666,66 @@ mod tests {
             WireRequest::DiscoveryPublic { filter }.validate_limits(),
             Err(WireLimitError::DiscoveryFilterTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn host_fabric_rpc_is_append_only_world_scoped_and_bounded() {
+        let world = WorldId([19; 32]);
+        let challenge = WireRequest::HostFabricChallenge { world_id: world, nonce: [21; 32] };
+        assert_eq!(challenge.membership_world_id(), Some(world));
+        assert!(challenge.validate_limits().is_ok());
+        assert_eq!(
+            WireRequest::HostFabricChallenge { world_id: world, nonce: [0; 32] }.validate_limits(),
+            Err(WireLimitError::InvalidHostFabricChallenge)
+        );
+        assert_eq!(
+            WireRequest::HostFabricChallenge { world_id: WorldId::default(), nonce: [21; 32] }.validate_limits(),
+            Err(WireLimitError::InvalidHostFabricChallenge)
+        );
+        assert_eq!(
+            WireResponse::HostFabricAttestation(Some(vec![0; MAX_HOST_FABRIC_ATTESTATION_BYTES + 1])).validate_limits(),
+            Err(WireLimitError::HostFabricAttestationTooLarge(MAX_HOST_FABRIC_ATTESTATION_BYTES + 1))
+        );
+        let encoded = postcard::to_allocvec(&challenge).unwrap();
+        let decoded: WireRequest = postcard::from_bytes(&encoded).unwrap();
+        assert_eq!(decoded, challenge);
+        // Fail closed: a malformed or overly large signed report is not a
+        // transport permit, even from an already authenticated remote peer.
+    }
+
+    #[test]
+    fn replica_pull_is_world_scoped_bounded_and_roundtrips() {
+        let target = ReplicaPullTargetV1 {
+            world_id: WorldId([1; 32]),
+            membership_hash: Hash32([2; 32]),
+            epoch_hash: Hash32([3; 32]),
+            snapshot_number: 2,
+            manifest_hash: Hash32([4; 32]),
+        };
+        let hash = Hash32([5; 32]);
+        let request = |target, offset, max_bytes| WireRequest::ReplicaBlobRead { target, hash, offset, max_bytes };
+        let valid = request(target, 17, MAX_BLOB_CHUNK as u32);
+        assert_eq!(valid.membership_world_id(), Some(target.world_id));
+        assert!(valid.validate_limits().is_ok());
+        assert_eq!(postcard::from_bytes::<WireRequest>(&postcard::to_allocvec(&valid).unwrap()).unwrap(), valid);
+        for invalid in [
+            request(target, 0, 0),
+            request(target, 0, MAX_BLOB_CHUNK as u32 + 1),
+            request(target, u64::MAX, 2),
+            request(ReplicaPullTargetV1 { epoch_hash: Hash32::default(), ..target }, 0, 1),
+            request(ReplicaPullTargetV1 { membership_hash: Hash32::default(), ..target }, 0, 1),
+            request(ReplicaPullTargetV1 { snapshot_number: 0, ..target }, 0, 1),
+        ] {
+            assert_eq!(invalid.validate_limits(), Err(WireLimitError::InvalidReplicaPull));
+        }
+        let data = |offset, bytes| WireResponse::ReplicaBlobData { target, hash, offset, data: bytes, finished: false };
+        let response = data(17, vec![0; MAX_BLOB_CHUNK]);
+        assert!(response.validate_limits().is_ok());
+        assert_eq!(postcard::from_bytes::<WireResponse>(&postcard::to_allocvec(&response).unwrap()).unwrap(), response);
+        for invalid in [data(0, vec![]), data(0, vec![0; MAX_BLOB_CHUNK + 1]), data(u64::MAX, vec![1])] {
+            assert_eq!(invalid.validate_limits(), Err(WireLimitError::InvalidReplicaPull));
+        }
+        assert!(WireResponse::ManifestPullAccepted { target }.validate_limits().is_ok());
     }
 
     #[test]

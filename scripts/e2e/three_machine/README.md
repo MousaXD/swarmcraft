@@ -2,6 +2,11 @@
 
 **Agent 05 / issue #85. Current verdict: BLOCKED.** This is a reproducible,
 fail-closed field-test harness, not a claim that a real three-player run passed.
+For the sabathon's authenticated localhost game gateway and reconnect gate,
+also follow [SABATHON_DESKTOP_FIELD_RUNBOOK.md](SABATHON_DESKTOP_FIELD_RUNBOOK.md).
+The verifier requires a fresh native `world game-route-status` proof at each
+playable checkpoint and a stable per-player localhost port through handoff;
+an unavailable daemon adapter explicitly blocks certification.
 Do not close #85 or add this job to mandatory release gates without the complete
 evidence and independent review.
 
@@ -16,6 +21,8 @@ accepted recovery epoch/fencing, and a guarded authority process crash.
 Every subsequent stage is bound to the **same machine fingerprint recorded
 in preflight** and the **same authenticated peer identity** observed in the
 accepted checkpoint; switching hosts or players between stages fails closed.
+Every capture also rehashes the same installed Desktop and four sidecars
+before and after probing. All five hashes must match the pinned preflight.
 
 Prerequisites: #82/#83 packaged startup acceptance, #84 actual enforced
 hosting consent (Bob opt-in; Carol 0 GB), and #87 genuine Tauri/Svelte desktop.
@@ -61,11 +68,16 @@ negative tests reject those ambiguous/multiline values.
 
 The preflight also requires an empty, successful `dpkg --verify` result for
 the installed package. Missing, modified or unverifiable dpkg-owned files
-block the test. This is an integrity check against the local package-manager
-database, **not** cryptographic proof that every installed byte came from the
-pinned `.deb`. An independent reviewer must still check the exact candidate
-build provenance and package SHA-256; no installation is field-certified by
-passing this preflight alone.
+block the test. In addition, preflight streams the pinned Debian payload
+using `dpkg-deb --fsys-tarfile` and GNU `timeout`, without extracting or
+executing archive members. It compares SHA-256 of the Desktop binary and
+four exact sibling sidecars to the corresponding installed regular
+executables. A clean package database for another build of the same version
+is insufficient. All three preflight manifests must match and each stage
+must retain those hashes; older receipts without this binding require a new
+preflight/run. This is executable-byte evidence, not full package content,
+remote attestation or gameplay proof. An independent reviewer must still
+check build provenance, package SHA-256 and real-player evidence.
 
 The command fails if the local or remote SHA differs from the expected
 candidate package. If one host fails, provision.json records which earlier
@@ -463,13 +475,21 @@ actual reviewed artifacts.
 
 ## Isolated optional GitHub Action
 
-The new .github/workflows/three-machine-certification.yml runs **negative-only
-harness unit tests** on relevant PR changes. When manually dispatched it
-performs **preflight only**, using three repository secrets:
+Run the harness locally using the commands below. The retained
+`.github/workflows/three-machine-certification.yml` has **manual dispatch only**
+and is restricted to a separately approved, isolated self-hosted field-lab
+runner. It never runs on push, PR, a schedule, or a GitHub-hosted runner.
+It performs **preflight only** if explicitly requested, using three repository secrets:
 
 - SWARMCRAFT_E2E_CONFIG_JSON — private config matching workflow source commit.
 - SWARMCRAFT_E2E_SSH_PRIVATE_KEY — scoped field-lab SSH identity.
 - SWARMCRAFT_E2E_SSH_KNOWN_HOSTS — independently verified host-key pins.
+
+The manual preflight uses isolated temporary SSH credentials rather than
+writing to the runner account's existing SSH configuration or identities.
+Use directly resolvable SSH targets in the secret configuration (not aliases
+that rely on a personal SSH config). Prefer an ephemeral lab runner; a
+hard-killed job may require secure cleanup of its temporary files.
 
 A green preflight means only that three installed .deb packages and network
 endpoints passed preliminary checks. It does **not** mean the complete E2E

@@ -13,7 +13,9 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tomllib
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
@@ -25,14 +27,65 @@ PLATFORM_EXTENSIONS = {
     "macos-x86_64": (".dmg",),
     "fabric": (".jar",),
 }
-ARCH_IDENTIFIERS = {
-    "macos-arm64": ("arm64", "aarch64"),
-    "macos-x86_64": ("x86_64", "x64", "amd64"),
+RELEASE_SCOPES = {
+    "preview": "current-workflow artifact checksums, not a signing attestation",
+    "production": "current-workflow artifact checksums and hash-bound native verification receipts; not independent publisher trust verification",
 }
+
+
+def workspace_version() -> str:
+    with (ROOT / "Cargo.toml").open("rb") as stream:
+        return tomllib.load(stream)["workspace"]["package"]["version"]
 
 
 def reject(reason: str) -> None:
     raise ValueError(f"release artifact verification failed: {reason}")
+
+
+def preview_package_names(version: str) -> dict[str, str]:
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        reject("invalid application version")
+    return {
+        "linux": f"SwarmCraft_{version}_amd64.deb",
+        "windows": f"SwarmCraft_{version}_x64-setup.exe",
+        "macos-arm64": f"SwarmCraft_{version}_arm64.dmg",
+        "macos-x86_64": f"SwarmCraft_{version}_x86_64.dmg",
+        "fabric": f"swarmcraft-fabric-{version}.jar",
+    }
+
+
+def verify_debian_metadata(package: Path, version: str) -> None:
+    # Read control metadata only; never install or execute packaged code.
+    try:
+        text = subprocess.check_output(
+            ["dpkg-deb", "-f", str(package.resolve()), "Package", "Version", "Architecture"],
+            encoding="utf-8", timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        reject(f"cannot read Debian package metadata: {error}")
+    fields = {}
+    for line in text.splitlines():
+        name, _, value = line.partition(": ")
+        if name in fields or not value:
+            reject("ambiguous Debian package identity")
+        fields[name] = value
+    if fields != {"Package": "swarm-craft", "Version": version, "Architecture": "amd64"}:
+        reject("Debian package identity/version/architecture mismatch")
+
+
+def verify_fabric_metadata(package: Path, version: str) -> None:
+    try:
+        with zipfile.ZipFile(package) as jar:
+            entries = [info for info in jar.infolist() if info.filename == "fabric.mod.json"]
+            if len(entries) != 1 or entries[0].file_size > 65536:
+                reject("invalid Fabric metadata entry")
+            mod = json.loads(jar.read(entries[0]).decode("utf-8"), object_pairs_hook=unique_object)
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as error:
+        reject(f"invalid Fabric archive: {error}")
+    if not isinstance(mod, dict) or (mod.get("id"), mod.get("version"), mod.get("environment")) != (
+        "swarmcraft", version, "server"
+    ):
+        reject("Fabric version or identity mismatch")
 
 
 def expected_groups(channel: str, commit: str) -> dict[str, str]:
@@ -84,10 +137,48 @@ def verify_checksum(package: Path, checksum: Path) -> str:
 def expected_status_file(platform: str) -> str | None:
     return {
         "linux": "SIGNING_STATUS_LINUX.txt",
-        "windows": "SIGNING_STATUS_WINDOWS.txt",
-        "macos-arm64": "SIGNING_STATUS_MACOS_arm64.txt",
-        "macos-x86_64": "SIGNING_STATUS_MACOS_x86_64.txt",
+        "windows": "SIGNING_EVIDENCE_WINDOWS.json",
+        "macos-arm64": "SIGNING_EVIDENCE_MACOS_arm64.json",
+        "macos-x86_64": "SIGNING_EVIDENCE_MACOS_x86_64.json",
     }.get(platform)
+
+
+NATIVE_CHECKS = {
+    "windows": ["authenticode_trust", "all_signatures", "trusted_timestamp", "expected_signer"],
+    "macos-arm64": ["dmg_staple", "mounted_app_codesign", "developer_id_team", "app_staple", "gatekeeper", "binary_architecture"],
+    "macos-x86_64": ["dmg_staple", "mounted_app_codesign", "developer_id_team", "app_staple", "gatekeeper", "binary_architecture"],
+}
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            reject(f"duplicate JSON field: {key}")
+        result[key] = value
+    return result
+
+
+def verify_native_signing_receipt(path: Path, platform: str, commit: str, package: Path, digest: str) -> dict:
+    # The platform job must perform the native checks. The publisher checks
+    # their byte-bound receipts, not the OS trust chain on a Linux runner.
+    if path.stat().st_size > 16384:
+        reject("oversized native signing evidence")
+    receipt = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    fields = {"schema", "commit", "platform", "file", "bytes", "sha256", "checks", "identity"}
+    if not isinstance(receipt, dict) or receipt.keys() != fields:
+        reject("malformed native signing evidence")
+    if (receipt["schema"] != "swarmcraft-native-signing-v1"
+        or receipt["commit"] != commit or receipt["platform"] != platform
+        or receipt["file"] != package.name or receipt["sha256"] != digest
+        or type(receipt["bytes"]) is not int or receipt["bytes"] != package.stat().st_size
+        or receipt["checks"] != NATIVE_CHECKS[platform]):
+        reject(f"native signing evidence does not match package: {package.name}")
+    pattern = r"[A-F0-9]{40}" if platform == "windows" else r"[A-Z0-9]{10}"
+    if not isinstance(receipt["identity"], str) or not re.fullmatch(pattern, receipt["identity"]):
+        reject(f"invalid native signing identity: {platform}")
+    return {"file": path.name, "sha256": sha256_file(path)}
+
 
 
 def verify(source: Path, output: Path, channel: str, commit: str, version: str) -> list[dict]:
@@ -127,14 +218,10 @@ def verify(source: Path, output: Path, channel: str, commit: str, version: str) 
             if len(matching) != 1:
                 reject(f"{folder} requires exactly one {ext} package, got {len(matching)}")
             package = matching[0]
-            if package.stat().st_size == 0 or "swarmcraft" not in package.name.lower():
-                reject(f"empty or unexpected package: {package.name}")
-            if version not in package.name:
-                reject(f"package version differs from Cargo workspace: {package.name}")
-            if platform in ARCH_IDENTIFIERS and not any(
-                arch in package.name.lower() for arch in ARCH_IDENTIFIERS[platform]
-            ):
-                reject(f"macOS package architecture unrecognizable: {package.name}")
+            expected_name = (f"SwarmCraft_{version}_amd64.AppImage" if ext == ".AppImage"
+                             else preview_package_names(version)[platform])
+            if package.stat().st_size == 0 or package.name != expected_name:
+                reject(f"package version differs, architecture or canonical filename mismatch: {package.name}")
             packages.append(package)
 
         expected_filenames = {item.name for item in packages}
@@ -148,13 +235,21 @@ def verify(source: Path, output: Path, channel: str, commit: str, version: str) 
 
         for package in packages:
             digest = verify_checksum(package, directory / f"{package.name}.sha256")
-            evidence.append({
+            if platform == "linux" and package.suffix == ".deb":
+                verify_debian_metadata(package, version)
+            elif platform == "fabric":
+                verify_fabric_metadata(package, version)
+            record = {
                 "platform": platform,
                 "source_artifact": folder,
                 "file": package.name,
                 "sha256": digest,
                 "bytes": package.stat().st_size,
-            })
+            }
+            if channel == "production" and platform in NATIVE_CHECKS:
+                record["native_signing_evidence"] = verify_native_signing_receipt(
+                    directory / expected_status_file(platform), platform, commit, package, digest)
+            evidence.append(record)
         for item in files:
             if item.name in staged_names:
                 reject(f"colliding asset names between platform groups: {item.name}")
@@ -171,7 +266,7 @@ def verify(source: Path, output: Path, channel: str, commit: str, version: str) 
             "commit": commit,
             "version": version,
             "channel": channel,
-            "scope": "current-workflow artifact checksums, not a signing attestation",
+            "scope": RELEASE_SCOPES[channel],
             "assets": evidence,
         }, indent=2) + "\n", encoding="utf-8"
     )
@@ -185,9 +280,7 @@ def main() -> None:
     parser.add_argument("--channel", choices=("preview", "production"), required=True)
     parser.add_argument("--commit", required=True)
     args = parser.parse_args()
-    with (ROOT / "Cargo.toml").open("rb") as stream:
-        version = tomllib.load(stream)["workspace"]["package"]["version"]
-    results = verify(args.source, args.output, args.channel, args.commit, version)
+    results = verify(args.source, args.output, args.channel, args.commit, workspace_version())
     for entry in results:
         print(f"VERIFIED {entry['platform']} {entry['file']} sha256={entry['sha256']} bytes={entry['bytes']}")
     print(f"PASS: {len(results)} checked packages from exact-run groups at {args.commit}")

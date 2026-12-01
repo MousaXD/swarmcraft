@@ -1,6 +1,7 @@
 import { registerRuntimeWizard } from './runtime-wizard.js';
 import { adaptProviderInvocation } from './provider-contract-bridge.js';
 import { registerTransferWizard } from './transfer-wizard.js';
+import { normalizeGameRouteStatus } from './game-route-status.js';
 
 const unavailable = (feature) => {
   const error = new Error(`${feature} is not available in this build.`);
@@ -388,22 +389,44 @@ export function normalizeMigrationState(raw) {
   };
 }
 
-export function normalizeHostReadiness(raw) {
+export function normalizeHostReadiness(raw, expectedWorldId = null, now = Date.now()) {
   const source = raw && typeof raw === 'object' ? raw : {};
-  const state = connectivityKey(source.state || 'unknown');
+  // A local report can outlive its current quorum or a world selection.
+  // The Rust side expires at 6 seconds; repeat the world/freshness guard at
+  // the presentation boundary so even a contradictory JSON object is safe.
+  const generatedAt = source.generated_unix_ms;
+  const fresh = Number.isSafeInteger(generatedAt) && generatedAt >= 0
+    && Number.isSafeInteger(generatedAt + 6000)
+    && generatedAt <= now + 2000 && now - generatedAt < 6000;
+  const worldMatches = expectedWorldId !== null && source.world_id === expectedWorldId;
+  const reported = connectivityKey(source.state || 'unknown');
+  const positive = (reported === 'safe' || reported === 'sleeping')
+    && source.safe_to_shutdown === true;
+  const state = fresh && worldMatches && (!(reported === 'safe' || reported === 'sleeping') || positive)
+    ? reported : 'unknown';
   const mapped = HOST_READINESS_STATES[state] || HOST_READINESS_STATES.unknown;
+  const usableReport = state !== 'unknown' && Boolean(HOST_READINESS_STATES[state]);
+  const validPeer = (peer) => typeof peer === 'string' && /^scpeer:[a-f\d]{64}$/i.test(peer)
+    ? peer : null;
+  const safeSuccessor = usableReport && positive && state === 'safe';
   return {
-    available: state !== 'unknown',
+    available: usableReport,
     state: HOST_READINESS_STATES[state] ? state : 'unknown',
+    worldId: usableReport ? expectedWorldId : null,
+    validUntil: usableReport ? generatedAt + 6000 : null,
     kind: mapped.kind,
     label: mapped.label,
-    detail: String(source.detail || '').trim() || 'SwarmCraft has not yet proven whether this computer may safely shut down.',
-    safeToShutdown: Boolean(source.safe_to_shutdown ?? source.safeToShutdown),
-    successorPeerId: source.successor_peer_id ?? source.successorPeerId ?? null,
-    handoffCandidatePeerId: source.handoff_candidate_peer_id ?? source.handoffCandidatePeerId ?? null,
-    worldDataReplicated: Boolean(source.world_data_replicated ?? source.worldDataReplicated),
-    peers: Array.isArray(source.peers) ? source.peers : [],
-    raw: source,
+    detail: state === 'unknown'
+      ? 'SwarmCraft has not verified current shutdown safety for this world. Keep hosting until a fresh report is available.'
+      : String(source.detail || '').trim() || 'SwarmCraft has not yet proven whether this computer may safely shut down.',
+    safeToShutdown: positive && state === reported,
+    // A stale/unknown or unsafe report must not recommend a successor in the
+    // signed manual transfer wizard, even if it contains plausible peer IDs.
+    successorPeerId: safeSuccessor ? validPeer(source.successor_peer_id) : null,
+    handoffCandidatePeerId: usableReport ? validPeer(source.handoff_candidate_peer_id) : null,
+    worldDataReplicated: usableReport && source.world_data_replicated === true,
+    peers: usableReport && Array.isArray(source.peers) ? source.peers : [],
+    raw: usableReport ? source : {},
   };
 }
 
@@ -429,7 +452,7 @@ export function createBackendAdapter(invoke) {
     }
   };
 
-  const migrationCapabilities = { status: false, transfer: false, wake: false };
+  const migrationCapabilities = { status: false, transfer: false, automaticTransfer: false, wake: false };
   let migrationCapabilityProbe = null;
   const ensureMigrationCapabilities = () => {
     if (!migrationCapabilityProbe) {
@@ -439,6 +462,7 @@ export function createBackendAdapter(invoke) {
           const supported = new Set(String(raw || '').split(',').map(slug).filter(Boolean));
           migrationCapabilities.status = supported.has('status');
           migrationCapabilities.transfer = supported.has('transfer');
+          migrationCapabilities.automaticTransfer = migrationCapabilities.transfer && supported.has('automatic-transfer');
           migrationCapabilities.wake = supported.has('wake');
           return migrationCapabilities;
         })
@@ -470,6 +494,12 @@ export function createBackendAdapter(invoke) {
       return call('list_worlds');
     },
     createWorld: (payload) => call('create_world', payload),
+    pickImportFolder: () => call('pick_import_folder'),
+    previewImport: (payload) => call('preview_import_world', {
+      source: payload.source, name: payload.name, minecraft: payload.minecraft,
+      fabricLoader: payload.fabricLoader, visibility: payload.visibility,
+      serverMods: payload.serverMods, noServerMods: payload.noServerMods === true,
+    }),
     importWorld: (payload) => call('import_world', {
       source: payload.source,
       name: payload.name,
@@ -478,19 +508,36 @@ export function createBackendAdapter(invoke) {
       visibility: payload.visibility,
       serverMods: payload.serverMods,
       noServerMods: payload.noServerMods === true,
+      ...(payload.expectedCompatibility === undefined ? {} : { expectedCompatibility: payload.expectedCompatibility }),
     }),
-    joinWorld: (invite) => call('join_world', { invite }),
+    joinWorld: (invite, hostCandidate = false) => call('join_world', { invite, hostCandidate: hostCandidate === true }),
     leaveWorld: (world) => call('leave_world', { world }),
     createInvite: (payload) => call('create_invite', payload),
+    inspectInvite: (invite) => call('inspect_invite', { invite }),
+    revokeInvite: (payload) => {
+      if (payload.confirmRevocation !== true) return Promise.reject(new Error('Confirm revocation of the signed grant.'));
+      return call('revoke_invite', payload);
+    },
     worldStatus: (world) => call('world_status', { world }),
     hostReadiness: async (world) => {
       const raw = await call('host_readiness', { world });
       try {
-        return normalizeHostReadiness(typeof raw === 'string' ? JSON.parse(raw) : raw);
+        return normalizeHostReadiness(typeof raw === 'string' ? JSON.parse(raw) : raw, world);
       } catch (error) {
         throw new Error(`Host readiness was not valid JSON: ${error}`);
       }
     },
+    // This native command reads a bounded, world-bound, independently verified
+    // route. An unavailable daemon route adapter MUST NOT fall back to either
+    // migration_status.game_endpoint or generic peer connectivity.
+    gameRouteStatus: async (world) => {
+      const raw = await callOptional('game_route_status', { world }, 'Verified Minecraft route');
+      return normalizeGameRouteStatus(typeof raw === 'string' ? JSON.parse(raw) : raw, world);
+    },
+    // Selected-world hint only. This can reserve a loopback listener but it
+    // cannot grant game traffic; gameRouteStatus must independently verify it.
+    gameRouteSelect: (world) => call('game_route_select', { world }),
+    clientProfile: (world, modsDir = null) => call('client_profile', { world, modsDir }),
     worldCompatibility: (world) => call('world_compatibility', { world }),
     worldConflicts: (world) => call('world_conflicts', { world }),
     setBackgroundSeeding: (world, enabled) => call('set_background_seeding', { world, enabled }),
@@ -498,6 +545,15 @@ export function createBackendAdapter(invoke) {
     verifyWorld: (world) => call('verify_world', { world }),
     exportWorld: (world, destination) => call('export_world', { world, destination }),
     recoverWorld: (world, snapshot, destination) => call('recover_world', { world, snapshot, destination }),
+    recoveryReview: (world) => callOptional('recovery_review', { world }, 'Recovery review'),
+    recoveryExport: (world, checkpoint, destination, acknowledgedConflicts) =>
+      callOptional('recovery_export', { world, checkpoint, destination, ...(acknowledgedConflicts ? { acknowledgedConflicts } : {}) }, 'Verified recovery export'),
+    conflictExport: (world, branch, destination, acknowledgedConflicts, evidenceOnly) =>
+      callOptional('conflict_export', { world, branch, destination, acknowledgedConflicts, evidenceOnly: evidenceOnly === true }, 'Signed conflict export'),
+    recoverCopy: (world, checkpoint, confirmNewIdentity, acknowledgedConflicts) => {
+      if (confirmNewIdentity !== true) return Promise.reject(new Error('Confirm creation of a separate world identity.'));
+      return call('recover_copy', { world, checkpoint, confirmNewIdentity, ...(acknowledgedConflicts ? { acknowledgedConflicts } : {}) });
+    },
     ensureDaemonRunning: (listen) => call('ensure_daemon_running', { listen }),
     startDaemon: (listen) => call('start_daemon', { listen }),
     stopDaemon: () => call('stop_daemon'),
@@ -530,6 +586,9 @@ export function createBackendAdapter(invoke) {
       status: async (world) => parseJsonContract(
         await call('world_mods_status', { world }),
         'Server mod status',
+      ),
+      acquire: async (world) => parseJsonContract(
+        await call('world_mods_acquire', { world }), 'Server mod acquisition',
       ),
       supplyRequiredJar: (world, jarPath) => call('world_mods_add', { world, jarPath }),
       removeLocal: (world, modId) => call('world_mods_remove', { world, modId }),
@@ -579,6 +638,19 @@ export function createBackendAdapter(invoke) {
         }
       },
       transferPrepare: (world, target) => transferStep(world, 'prepare', target),
+      startAutomaticTransfer: async (world, target, sourceEpoch) => {
+        await ensureMigrationCapabilities();
+        if (!migrationCapabilities.automaticTransfer) throw unavailable('Automatic host transfer');
+        if (!Number.isSafeInteger(sourceEpoch) || sourceEpoch < 0) throw new Error('A valid source epoch is required');
+        const raw = await call('start_automatic_transfer', { world, target, sourceEpoch });
+        return typeof raw === 'string' ? JSON.parse(raw) : raw;
+      },
+      transferProgress: async (world) => {
+        await ensureMigrationCapabilities();
+        if (!migrationCapabilities.automaticTransfer) throw unavailable('Automatic host transfer progress');
+        const raw = await call('transfer_progress', { world });
+        return typeof raw === 'string' ? JSON.parse(raw) : raw;
+      },
       transferAccept: (world, token) => transferStep(world, 'accept', token),
       transferCommit: (world, token) => transferStep(world, 'commit', token),
       transferActivate: (world, token) => transferStep(world, 'activate', token),

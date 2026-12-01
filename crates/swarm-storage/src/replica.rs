@@ -57,6 +57,28 @@ impl Storage {
         fs::metadata(&path).map(|metadata| metadata.len()).map_err(|source| StorageError::Io { path, source }.into())
     }
 
+    /// A process may exit after syncing the last partial bytes but before
+    /// renaming them into the complete blob namespace. Verify and promote
+    /// that exact partial instead of reporting an unfinishable EOF offset.
+    pub fn resume_historical_blob(
+        &self,
+        world: WorldId,
+        descriptor: &BlobDescriptor,
+    ) -> Result<Option<u64>, ReplicationError> {
+        if self.has_complete_blob(world, descriptor) {
+            return Ok(None);
+        }
+        let offset = self.partial_blob_offset(world, descriptor)?;
+        if offset > descriptor.encoded_size {
+            return Err(ReplicationError::SizeMismatch { expected: descriptor.encoded_size, received: offset });
+        }
+        if offset == descriptor.encoded_size {
+            self.receive_blob_chunk(world, descriptor, offset, &[], true)?;
+            return Ok(None);
+        }
+        Ok(Some(offset))
+    }
+
     pub fn read_encoded_blob_chunk(
         &self,
         world: WorldId,
@@ -88,6 +110,11 @@ impl Storage {
         data: &[u8],
         finished: bool,
     ) -> Result<u64, ReplicationError> {
+        // Partial names are not canonical or collected. Serialize only
+        // complete promotion with publication/GC, before the world lock.
+        let _gc = if finished { Some(self.try_lock_blob_gc_for_payload_publish(world)?) } else { None };
+        let _guard = self.lock_world_transaction(world)?;
+        let budget = self.try_begin_blob_write(world)?;
         let dir = self.world_dir(world).join("blobs");
         fs::create_dir_all(&dir).map_err(|source| StorageError::Io { path: dir.clone(), source })?;
         let partial = partial_blob_path(self, world, descriptor);
@@ -107,6 +134,7 @@ impl Storage {
         if next > descriptor.encoded_size {
             return Err(ReplicationError::SizeMismatch { expected: descriptor.encoded_size, received: next });
         }
+        budget.require(data.len() as u64)?;
         file.write_all(data).map_err(|source| StorageError::Io { path: partial.clone(), source })?;
         file.sync_data().map_err(|source| StorageError::Io { path: partial.clone(), source })?;
         drop(file);
@@ -123,9 +151,13 @@ impl Storage {
                 return Err(error);
             }
             let final_path = blob_path(self, world, descriptor);
-            if final_path.exists() {
-                fs::remove_file(&final_path).map_err(|source| StorageError::Io { path: final_path.clone(), source })?;
+            if final_path.exists() && verify_encoded_blob(&final_path, descriptor).is_ok() {
+                // Never unlink a verified existing recovery blob just to
+                // promote an identical download; a failed rename must not
+                // destroy the only committed copy.
+                fs::remove_file(&partial).map_err(|source| StorageError::Io { path: partial, source })?;
                 sync_parent(&dir)?;
+                return Ok(next);
             }
             fs::rename(&partial, &final_path)
                 .map_err(|source| StorageError::Io { path: final_path.clone(), source })?;
@@ -139,9 +171,7 @@ impl Storage {
         if !self.missing_blobs(manifest).is_empty() {
             return Err(ReplicationError::Incomplete(manifest.snapshot_number));
         }
-        if self.latest_snapshot(manifest.world_id)?.as_ref() == Some(manifest) {
-            return Ok(());
-        }
+        // Exact duplicates also need the shared commit durability barrier.
         self.commit_snapshot_streaming(manifest)?;
         Ok(())
     }
@@ -315,6 +345,115 @@ mod tests {
             validate_replica_direct_extension(Some(&first), &same_sequence_conflict),
             Err(ReplicationError::HistoryConflict { .. })
         ));
+    }
+
+    #[test]
+    fn final_replica_chunk_retries_without_mutating_payload_while_gc_namespace_is_owned() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Storage::open(temp.path().join("store")).unwrap();
+        let world = WorldId([0xb2; 32]);
+        let bytes = b"completed only after the namespace lock is released";
+        let descriptor = BlobDescriptor {
+            hash: BlobDescriptor::hash_uncompressed(bytes),
+            uncompressed_size: bytes.len() as u64,
+            encoded_size: bytes.len() as u64,
+            encoding: BlobEncoding::Raw,
+        };
+        let prefix = 10;
+        storage.receive_blob_chunk(world, &descriptor, 0, &bytes[..prefix], false).unwrap();
+        let guard = storage.lock_blob_gc_for_snapshot_commit(world).unwrap();
+        // A complete publisher must not wait behind the GC owner or consume
+        // the final chunk. The offset remains available for an exact retry.
+        assert!(matches!(
+            storage.receive_blob_chunk(world, &descriptor, prefix as u64, &bytes[prefix..], true),
+            Err(ReplicationError::Storage(StorageError::StoragePressure { .. }))
+        ));
+        assert_eq!(storage.partial_blob_offset(world, &descriptor).unwrap(), prefix as u64);
+        assert!(!storage.has_complete_blob(world, &descriptor));
+        drop(guard);
+        assert_eq!(
+            storage.receive_blob_chunk(world, &descriptor, prefix as u64, &bytes[prefix..], true).unwrap(),
+            bytes.len() as u64
+        );
+        assert!(storage.has_complete_blob(world, &descriptor));
+    }
+
+    #[test]
+    fn visible_replica_blob_after_failed_rename_sync_cannot_publish_checkpoint() {
+        use crate::transaction::fail_next_directory_sync_for_test;
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("level.dat"), b"exact replicated checkpoint").unwrap();
+        let sender = Storage::open(temp.path().join("sender")).unwrap();
+        let world = WorldId([0xb1; 32]);
+        let mut snapshot = sender
+            .snapshot_directory_streaming(
+                &source,
+                crate::SnapshotContext {
+                    world,
+                    snapshot_number: 1,
+                    epoch: 1,
+                    sequence: 1,
+                    previous_snapshot_hash: None,
+                    authority_peer_id: PeerId([2; 32]),
+                    authority_public_key: [2; 32],
+                },
+            )
+            .unwrap();
+        snapshot.signature = vec![1; 64];
+        let manifest = snapshot.manifest();
+        let descriptor = &manifest.entries[0].blob;
+        let (bytes, finished) = sender
+            .read_encoded_blob_chunk(world, descriptor, 0, usize::try_from(descriptor.encoded_size).unwrap())
+            .unwrap();
+        assert!(finished);
+        let receiver_root = temp.path().join("receiver");
+        let receiver = Storage::open(&receiver_root).unwrap();
+        assert!(receiver.canonical_snapshot_head(world).unwrap().head.is_none());
+        let path = blob_path(&receiver, world, descriptor);
+        let blob_dir = path.parent().unwrap();
+        let world_dir = receiver.world_dir(world);
+
+        // The last chunk is synced and renamed, but its containing
+        // directory fails to sync. Its bytes remain readable after reopen.
+        fail_next_directory_sync_for_test(blob_dir);
+        assert!(receiver
+            .receive_blob_chunk(world, descriptor, 0, &bytes, true)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        drop(receiver);
+        let receiver = Storage::open(&receiver_root).unwrap();
+        assert!(receiver.missing_blobs(manifest).is_empty());
+        let manifest_path = world_dir.join("snapshots").join("00000000000000000001.postcard");
+        let intent_path = world_dir.join("metadata").join("snapshot-commit.intent.postcard");
+        for directory in [blob_dir, world_dir.as_path()] {
+            fail_next_directory_sync_for_test(directory);
+            assert!(receiver
+                .finalize_replica(manifest)
+                .unwrap_err()
+                .to_string()
+                .contains("injected directory sync failure"));
+            assert!(receiver.canonical_snapshot_head(world).unwrap().head.is_none());
+            assert!(!manifest_path.exists());
+            assert!(!intent_path.exists());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        receiver.finalize_replica(manifest).unwrap();
+        assert_eq!(receiver.latest_snapshot(world).unwrap().as_ref(), Some(manifest));
+        // An exact finalization retry must not bypass the same prerequisite.
+        fail_next_directory_sync_for_test(blob_dir);
+        assert!(receiver
+            .finalize_replica(manifest)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        receiver.finalize_replica(manifest).unwrap();
+        assert_eq!(receiver.latest_snapshot(world).unwrap().as_ref(), Some(manifest));
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]

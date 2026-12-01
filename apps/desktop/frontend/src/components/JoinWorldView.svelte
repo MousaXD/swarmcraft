@@ -1,14 +1,11 @@
 <script lang="ts">
   import { nativeWorldActions } from '../lib/native-world-actions';
   import { WorldFormError } from '../lib/world-actions';
-  import { resolveSignedDiscovery, formatDiscoveryResult, discoveryUnavailable } from '../lib/discovery';
 
   let inviteInput: HTMLTextAreaElement | undefined;
-  let worldIdInput: HTMLInputElement | undefined;
-  let worldIdNotice = $state('');
-  let worldIdTone = $state('neutral');
   let busy = $state(false);
   let error = $state('');
+  let hostCandidate = $state(false);
 
   async function join(event: SubmitEvent) {
     event.preventDefault();
@@ -23,12 +20,13 @@
     try {
       // The Rust command verifies the entire signed invite and membership.
       // Neither the plaintext invite nor signing material is logged here.
-      const response = await nativeWorldActions().join(inviteInput?.value ?? '');
+      const response = await nativeWorldActions().join(inviteInput?.value ?? '', hostCandidate);
       nativeSucceeded = true;
       // Rust finished the native join command; clearing its token before a
       // UI refresh failure avoids unintended duplicate submissions. Only
       // canonical membership status can confirm whether joining is complete.
       if (inviteInput) inviteInput.value = '';
+      hostCandidate = false;
       const match = String(response).match(/World ID:\s*(scworld:[^\s]+)/);
       // A valid Rust join can succeed without an ID in older CLI output:
       // still refresh the actual world list, never fabricate a membership.
@@ -49,32 +47,6 @@
     }
   }
 
-  // Resolve the signed announcement through Rust. Discovery never joins.
-  let resolvingWorldId = $state(false);
-  async function checkWorldId() {
-    if (resolvingWorldId) return;
-    const world = worldIdInput?.value.trim() ?? '';
-    if (!world) {
-      worldIdNotice = 'Enter a World ID first.';
-      worldIdTone = 'danger';
-      worldIdInput?.focus();
-      return;
-    }
-    resolvingWorldId = true;
-    worldIdNotice = 'Checking the signed discovery announcement…';
-    worldIdTone = 'neutral';
-    try {
-      const display = formatDiscoveryResult(await resolveSignedDiscovery(world));
-      worldIdNotice = display.message;
-      worldIdTone = display.tone;
-    } catch {
-      const display = discoveryUnavailable();
-      worldIdNotice = display.message;
-      worldIdTone = display.tone;
-    } finally {
-      resolvingWorldId = false;
-    }
-  }
 </script>
 
 <section id="joinPanel" class="view task-view" data-view-panel="join" aria-labelledby="joinTitle" hidden>
@@ -83,7 +55,7 @@
               <button class="back-button" type="button" data-back-worlds aria-label="Back to worlds">←</button>
               <div>
                 <h2 id="joinTitle">Join with an invite</h2>
-                <p>Paste the complete signed invite from a world member. Discovery alone never grants membership.</p>
+                <p>Paste a complete signed invite. Joining stages a request; membership approval and checkpoint synchronization must finish before play. Discovery alone never grants membership.</p>
               </div>
             </div>
 
@@ -92,6 +64,10 @@
                 <label for="joinInvite">Invite</label>
                 <textarea id="joinInvite" bind:this={inviteInput} rows="7" placeholder="scinvite:…" required spellcheck="false"></textarea>
               </div>
+              <label class="field field-wide" for="joinHostCandidate">
+                <span><input id="joinHostCandidate" type="checkbox" bind:checked={hostCandidate} disabled={busy} /> Request eligibility to host this world in the future</span>
+                <span class="muted">Accepted members can replicate and vote even if this is unchecked. Hosting additionally requires explicit local memory consent, EULA acceptance and verified authority.</span>
+              </label>
               <div id="joinError" class="form-error field-wide" role="alert" hidden={!error}>{error}</div>
               <div class="form-actions field-wide">
                 <button id="cancelJoin" class="button button-secondary" type="button" disabled={busy}>Cancel</button>
@@ -99,15 +75,6 @@
               </div>
             </form>
 
-            <details class="task-secondary">
-              <summary>Have only a World ID?</summary>
-              <p>A World ID can check discovery for public or unlisted worlds, but you still need accepted membership before joining a private world.</p>
-              <div class="inline-field">
-                <label for="joinWorldId">World ID</label>
-                <input id="joinWorldId" bind:this={worldIdInput} class="machine-input" placeholder="scworld:…" />
-                <button id="joinWorldIdButton" class="button button-secondary" type="button" onclick={checkWorldId} disabled={resolvingWorldId} aria-busy={resolvingWorldId}>Check</button>
-              </div>
-              <div id="joinWorldIdNotice" class="inline-notice" role="status" data-tone={worldIdTone} hidden={!worldIdNotice}>{worldIdNotice}</div>
-            </details>
+            <p class="field-help">Have only a World ID? <button id="joinToDiscover" class="button button-subtle button-small" type="button">Check discovery</button></p>
           </div>
         </section>

@@ -92,10 +92,18 @@ test('Play flow is wizard-first only when setup is missing, but ready runtimes l
   const wizard = await source('runtime-wizard.js');
   assert.match(wizard, /const status = await backend\.runtime\.status\(world\.id\)/);
   assert.match(wizard, /if \(status\.ready\) \{\s*await launchPreparedWorld/);
-  assert.match(wizard, /dialog\.showModal\(\)/);
+  assert.match(wizard, /openTaskDialog\(dialog, playButton/);
   assert.match(wizard, /backend\.runtime\.install\(world\.id, \{ acceptEula: acceptedEula \}\)/);
   assert.match(wizard, /backend\.runtime\.verify\(world\.id\)/);
   assert.match(wizard, /backend\.runtime\.launch\(world\.id\)/);
+});
+
+test('daemon-owned multiplayer Play does not claim that Desktop started a JVM or observed a Minecraft login', async () => {
+  const wizard = await source('runtime-wizard.js');
+  assert.match(wizard, /if \(pid == null\) \{/);
+  assert.match(wizard, /No direct Minecraft server was launched by Desktop/);
+  assert.match(wizard, /Minecraft server started · PID \$\{pid\}/);
+  assert.doesNotMatch(wizard, /Minecraft started\$\{pid \?/);
 });
 
 test('wizard exposes explicit EULA, retry safety, advanced fallback, progress, and keyboard restoration', async () => {
@@ -114,7 +122,8 @@ test('wizard exposes explicit EULA, retry safety, advanced fallback, progress, a
   }
   assert.match(wizard, /status\?\.retrySafe !== true/);
   assert.match(wizard, /latestStatus\?\.retrySafe !== true/);
-  assert.match(wizard, /previousFocus\?\.focus/);
+  const accessibility = await source('accessibility.js');
+  assert.match(accessibility, /focusAvailable\(trigger\)/);
   assert.match(wizard, /dialog\.addEventListener\('cancel'/);
   assert.match(wizard, /pollRuntimeStatus/);
   assert.match(wizard, /Automatic Minecraft setup is not available in this build/);

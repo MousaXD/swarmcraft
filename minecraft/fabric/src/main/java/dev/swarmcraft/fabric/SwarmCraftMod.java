@@ -12,8 +12,11 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.HexFormat;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import net.fabricmc.api.ModInitializer;
@@ -29,19 +32,28 @@ public final class SwarmCraftMod implements ModInitializer {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration CONTROLLER_TIMEOUT = Duration.ofSeconds(8);
     private static final Duration CONTROLLER_POLL_INTERVAL = Duration.ofMillis(250);
-    private static final Duration PERMIT_START_TIMEOUT = Duration.ofSeconds(15);
-    private static final Duration PERMIT_TIMEOUT = Duration.ofSeconds(6);
     private static final Duration PERMIT_POLL_INTERVAL = Duration.ofMillis(250);
+    private static final TerminalRuntimeFence TERMINAL_FENCE = new TerminalRuntimeFence();
     private static volatile Bridge bridge;
     private static volatile PermitGuard permitGuard;
 
     @Override
     public void onInitialize() {
+        // Validate the isolated policy pin before any managed server starts.
+        OwnerlessPermissionGuard.active();
         ServerLifecycleEvents.SERVER_STARTED.register(SwarmCraftMod::serverStarted);
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> closeRuntimeGuards());
     }
 
     private static void serverStarted(MinecraftServer server) {
+        if (OwnerlessPermissionGuard.active()) {
+            if (!server.getPlayerList().getOps().isEmpty()) {
+                // Imported operator lists are not accepted in this mode.
+                throw new IllegalStateException("Ownerless permission lab requires an empty operator list");
+            }
+            LOGGER.info("SwarmCraft ownerless permission lab active: {}; no live admission", OwnerlessPermissionGuard.binding());
+            return;
+        }
         String host = System.getenv("SWARMCRAFT_IPC_HOST");
         String port = System.getenv("SWARMCRAFT_IPC_PORT");
         String token = System.getenv("SWARMCRAFT_IPC_TOKEN");
@@ -67,7 +79,7 @@ public final class SwarmCraftMod implements ModInitializer {
             }
         } catch (Exception error) {
             LOGGER.error("Unable to start authenticated SwarmCraft lifecycle bridge; managed runtime will fail closed", error);
-            failClosedRuntime(server, "authenticated lifecycle bridge startup failed", error);
+            failClosedRuntime(server, "authenticated lifecycle bridge startup failed", 76);
         }
     }
 
@@ -88,19 +100,17 @@ public final class SwarmCraftMod implements ModInitializer {
         private final MinecraftServer server;
         private final Path permitPath;
         private final AtomicBoolean closed = new AtomicBoolean();
-        private String lastPermit;
-        private long lastChangeNanos;
-        private final long startedNanos = System.nanoTime();
-        private boolean livePermitObserved;
+        private final AuthorityPermitWatch watch;
 
         private PermitGuard(MinecraftServer server, Path permitPath) {
             this.server = server;
             this.permitPath = permitPath;
+            this.watch = new AuthorityPermitWatch(System.getenv(AuthorityPermitWatch.GENERATION_ENV), System.nanoTime());
         }
 
         private static PermitGuard createIfRequired(MinecraftServer server, String worldDirectory) throws IOException {
             if (worldDirectory.isBlank()) {
-                return null;
+                throw new IOException("managed SwarmCraft runtime has no world directory");
             }
             Path world = Path.of(worldDirectory).toAbsolutePath().normalize();
             Path worldIdDirectory = world.getParent();
@@ -111,11 +121,21 @@ public final class SwarmCraftMod implements ModInitializer {
             }
             String worldHex = worldIdDirectory.getFileName().toString();
             Path descriptor = dataRoot.resolve("worlds").resolve(worldHex).resolve("metadata").resolve("descriptor.json");
-            if (countMembers(descriptor) <= 1) {
+            // The owning Rust supervisor supplies the policy from the
+            // accepted signed epoch. A daemon-managed quorum-of-one MUST
+            // have a live permit too; otherwise its first route can never
+            // be proven and a subsequent membership expansion is unguarded.
+            String policy = System.getenv("SWARMCRAFT_REQUIRE_AUTHORITY_PERMIT");
+            if (policy != null && !policy.equals("true") && !policy.equals("false")) {
+                throw new IOException("invalid SwarmCraft authority permit policy");
+            }
+            // Older launchers retain the previous conservative multi-member
+            // protection. An explicit false cannot exempt a shared world.
+            if (!"true".equals(policy) && countMembers(descriptor) <= 1) {
                 return null;
             }
             Path permit = dataRoot.resolve("control").resolve(worldHex).resolve("authority.permit");
-            LOGGER.info("SwarmCraft authority permit guard enabled for multi-member world {}", worldHex);
+            LOGGER.info("SwarmCraft authority permit guard enabled for managed world {}", worldHex);
             return new PermitGuard(server, permit);
         }
 
@@ -138,43 +158,51 @@ public final class SwarmCraftMod implements ModInitializer {
         }
 
         private void watchLoop() {
+            // Distinguish a once-current heartbeat that became stale from a
+            // deliberately lower heartbeat. Keep a small bounded set of
+            // distinct numeric samples per rejection kind, not every poll.
+            var reported = new java.util.EnumMap<AuthorityPermitWatch.Observation, java.util.Set<String>>(AuthorityPermitWatch.Observation.class);
             while (!closed.get()) {
-                long now = System.nanoTime();
-                observePermit(now);
-                if (!livePermitObserved && elapsed(startedNanos, now).compareTo(PERMIT_START_TIMEOUT) >= 0) {
-                    expire("no changing authority permit arrived before startup timeout");
+                if (watch.expired(System.nanoTime())) {
+                    expire("authority permit observation deadline expired");
                     return;
                 }
-                if (livePermitObserved && elapsed(lastChangeNanos, now).compareTo(PERMIT_TIMEOUT) >= 0) {
-                    expire("authority permit heartbeat expired");
+                String observed = null;
+                try {
+                    observed = AuthorityPermitWatch.read(permitPath);
+                } catch (IOException | SecurityException | UnsupportedOperationException ignored) {
+                    // Missing, malformed or unreadable evidence denies readiness.
+                }
+                var result = watch.observe(observed, System.nanoTime());
+                switch (result) {
+                    case WRONG_EPOCH, WRONG_FENCE, REGRESSING -> {
+                        var samples = reported.computeIfAbsent(result, ignored -> new java.util.HashSet<>());
+                        String sample = observed.trim().replaceAll("\\s+", " ");
+                        if (samples.size() < 8 && samples.add(sample)) {
+                            LOGGER.warn("SwarmCraft rejected authority permit: {} sample={}", result, sample);
+                        }
+                    }
+                    default -> {}
+                }
+                if (watch.expired(System.nanoTime())) {
+                    expire("authority permit observation deadline expired");
                     return;
                 }
                 try {
                     Thread.sleep(PERMIT_POLL_INTERVAL.toMillis());
                 } catch (InterruptedException error) {
                     Thread.currentThread().interrupt();
+                    expire("authority permit watcher interrupted");
                     return;
                 }
             }
         }
 
-        private void observePermit(long now) {
-            try {
-                String current = Files.readString(permitPath, StandardCharsets.UTF_8).trim();
-                if (current.isBlank()) {
-                    return;
-                }
-                if (lastPermit == null) {
-                    lastPermit = current;
-                    return;
-                }
-                if (!lastPermit.equals(current)) {
-                    lastPermit = current;
-                    lastChangeNanos = now;
-                    livePermitObserved = true;
-                }
-            } catch (IOException ignored) {
-            }
+        // A route readiness challenge requires a current, changing permit,
+        // not merely a file that happens to exist. Until the guard has seen
+        // two successive controller heartbeats (or after it expires), refuse.
+        private boolean hasLivePermit() {
+            return !TERMINAL_FENCE.active() && !closed.get() && watch.live(System.nanoTime());
         }
 
         private void expire(String reason) {
@@ -182,18 +210,7 @@ public final class SwarmCraftMod implements ModInitializer {
                 return;
             }
             LOGGER.error("SwarmCraft authority permit lost: {}. Saving then terminating non-canonically.", reason);
-            server.execute(() -> {
-                try {
-                    saveEverything(server);
-                } catch (Exception error) {
-                    LOGGER.error("Unable to save before authority permit termination", error);
-                }
-                System.exit(75);
-            });
-        }
-
-        private static Duration elapsed(long start, long end) {
-            return Duration.ofNanos(Math.max(0L, end - start));
+            failClosedRuntime(server, reason, 75);
         }
 
         @Override
@@ -207,8 +224,18 @@ public final class SwarmCraftMod implements ModInitializer {
         private final InetAddress host;
         private final int port;
         private final String token;
+        // Generated by the running Java process, never read from a persisted Ready report.
+        private final String runtimeInstanceNonce;
         private final AtomicBoolean closed = new AtomicBoolean();
         private final AtomicBoolean controllerFailureStarted = new AtomicBoolean();
+        private final RuntimeChallengeSlot runtimeChallenges = new RuntimeChallengeSlot();
+        // Do not run refusal I/O on the lease watchdog: its heartbeat
+        // expiry check must remain independent even if the socket stalls.
+        private final ScheduledThreadPoolExecutor challengeTimer = new ScheduledThreadPoolExecutor(1, task -> {
+            Thread thread = new Thread(task, "swarmcraft-runtime-challenge-deadline");
+            thread.setDaemon(true);
+            return thread;
+        });
         private volatile long lastControllerHeartbeatNanos;
         private Socket socket;
         private BufferedWriter writer;
@@ -218,6 +245,10 @@ public final class SwarmCraftMod implements ModInitializer {
             this.host = host;
             this.port = port;
             this.token = token;
+            byte[] random = new byte[32];
+            new SecureRandom().nextBytes(random);
+            this.runtimeInstanceNonce = HexFormat.of().formatHex(random);
+            challengeTimer.setRemoveOnCancelPolicy(true);
         }
 
         private void start() throws IOException {
@@ -294,11 +325,25 @@ public final class SwarmCraftMod implements ModInitializer {
             } else {
                 LOGGER.error("SwarmCraft controller ownership lost: {}. Saving and stopping server.", reason, cause);
             }
-            failClosedRuntime(server, reason, cause);
+            failClosedRuntime(server, reason, 76);
         }
 
         private void handle(String line) {
             String[] fields = line.split("\\t", -1);
+            if (fields.length == 3 && fields[0].equals("RUNTIME_CHALLENGE")) {
+                // Only a live authenticated controller can use this IPC connection.
+                // A challenge is answered on the server thread after SERVER_STARTED,
+                // not from an old migration report or the launch configuration.
+                if (!fields[1].matches("[0-9]{1,20}") || !fields[2].matches("[0-9a-f]{64}")) {
+                    LOGGER.warn("Ignoring malformed SwarmCraft runtime challenge");
+                    return;
+                }
+                lastControllerHeartbeatNanos = System.nanoTime();
+                String requestId = fields[1];
+                String nonce = fields[2];
+                queueRuntimeChallenge(requestId, nonce);
+                return;
+            }
             if (fields.length != 2) {
                 LOGGER.warn("Ignoring malformed SwarmCraft IPC command");
                 return;
@@ -315,9 +360,77 @@ public final class SwarmCraftMod implements ModInitializer {
             }
         }
 
+        private void queueRuntimeChallenge(String requestId, String nonce) {
+            RuntimeChallengeSlot.Pending pending = runtimeChallenges.begin(requestId, System.nanoTime());
+            if (pending == null) {
+                sendRuntimeResponse(RuntimeChallengeSlot.refusal(requestId));
+                return;
+            }
+            try {
+                var deadline = challengeTimer.schedule(
+                    () -> pending.refuse(this::sendRuntimeResponse),
+                    RuntimeChallengeSlot.BUDGET_NANOS, TimeUnit.NANOSECONDS);
+                try {
+                    server.execute(() -> {
+                        try {
+                            if (!pending.completed()) {
+                                String reply = runtimeChallengeReply(requestId, nonce);
+                                pending.finish(reply, System.nanoTime(), this::sendRuntimeResponse);
+                            }
+                        } finally {
+                            deadline.cancel(false);
+                            runtimeChallenges.release(pending);
+                        }
+                    });
+                } catch (RuntimeException error) {
+                    deadline.cancel(false);
+                    pending.refuse(this::sendRuntimeResponse);
+                    runtimeChallenges.release(pending);
+                }
+            } catch (RuntimeException error) {
+                pending.refuse(this::sendRuntimeResponse);
+                runtimeChallenges.release(pending);
+            }
+        }
+
+        private void sendRuntimeResponse(String response) {
+            try {
+                send(response);
+            } catch (IOException error) {
+                controllerLost("failed to report runtime-readiness result", error);
+            }
+        }
+
+        private String runtimeChallengeReply(String requestId, String challengeNonce) {
+            try {
+                PermitGuard guard = permitGuard;
+                if (TERMINAL_FENCE.active() || closed.get() || controllerFailureStarted.get() || guard == null || !guard.hasLivePermit()) {
+                    throw new IOException("managed server authority guard is not live");
+                }
+                String worldDirectory = valueOrEmpty(System.getenv("SWARMCRAFT_WORLD_DIR"));
+                String compatibility = valueOrEmpty(System.getenv("SWARMCRAFT_COMPAT_FINGERPRINT"));
+                // Mojang's officially mapped 26.1.2 MinecraftServer API uses
+                // getPort() (the old Yarn name was getServerPort()). Read
+                // the live server object, not a saved server.properties port.
+                int serverPort = server.getPort();
+                if (worldDirectory.isBlank() || !compatibility.matches("[0-9a-f]{64}")
+                    || serverPort <= 0 || serverPort > 65535) {
+                    throw new IOException("managed Fabric runtime identity or listener is unavailable");
+                }
+                return "RUNTIME_READY\t" + requestId + "\t" + challengeNonce + "\t"
+                    + runtimeInstanceNonce + "\t" + serverPort + "\t"
+                    + encode(Path.of(worldDirectory).toAbsolutePath().normalize().toString()) + "\t" + compatibility;
+            } catch (Exception error) {
+                LOGGER.warn("Refusing SwarmCraft runtime-readiness challenge", error);
+                return RuntimeChallengeSlot.refusal(requestId);
+            }
+        }
+
         private void runSaveBarrier(String requestId, boolean shutdown) {
             try {
+                if (TERMINAL_FENCE.active()) throw new IOException("managed runtime is terminally fenced");
                 saveEverything(server);
+                if (TERMINAL_FENCE.active()) throw new IOException("managed runtime is terminally fenced");
                 send((shutdown ? "READY_FOR_SHUTDOWN" : "SAVE_COMPLETE") + "\t" + requestId);
                 if (shutdown) {
                     requestServerStop(server);
@@ -346,6 +459,7 @@ public final class SwarmCraftMod implements ModInitializer {
             if (!closed.compareAndSet(false, true)) {
                 return;
             }
+            challengeTimer.shutdownNow();
             try {
                 if (socket != null) {
                     socket.close();
@@ -356,19 +470,23 @@ public final class SwarmCraftMod implements ModInitializer {
         }
     }
 
-    private static void failClosedRuntime(MinecraftServer server, String reason, Exception cause) {
-        server.execute(() -> {
+    private static void failClosedRuntime(MinecraftServer server, String reason, int exitCode) {
+        // This is a denial-only action after loss of the authenticated
+        // controller or required advancing permit. It never acknowledges a
+        // canonical save, and no later IPC/permit update can revive it.
+        TERMINAL_FENCE.begin(server::execute, () -> {
             try {
                 saveEverything(server);
             } catch (Exception saveError) {
-                LOGGER.error("Unable to complete save barrier while failing closed after {}", reason, saveError);
+                LOGGER.error("Unable to complete local save while failing closed after {}", reason, saveError);
             }
-            try {
-                requestServerStop(server);
-            } catch (Exception stopError) {
-                LOGGER.error("Unable to stop Minecraft cleanly after {}; terminating process", reason, stopError);
-                System.exit(76);
+        }, exitCode, () -> {
+            var guard = permitGuard;
+            if (guard != null) {
+                LOGGER.error("SwarmCraft terminal authority evidence: {}", guard.watch.terminalEvidence(System.nanoTime()));
             }
+            LOGGER.error("SwarmCraft terminal shutdown armed: {}; best-effort local save, noncanonical exit within {} seconds",
+                reason, TerminalRuntimeFence.SAVE_GRACE.toSeconds());
         });
     }
 

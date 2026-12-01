@@ -1,5 +1,5 @@
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::{env, path::Path, time::Duration};
 use swarm_network::{
     load_or_create_transport_key, BlobResumeV1, NetworkEvent, SwarmNode, TransportPeerId, WireRequest, WireResponse,
@@ -430,8 +430,8 @@ async fn run_interrupted_transfer(total_bytes: u64, restart_every: u64, chunk_by
     let temp = tempdir().unwrap();
     let sender_transport_path = temp.path().join("sender/transport.key");
     let receiver_transport_path = temp.path().join("receiver/transport.key");
-    let sender_app_key = SigningKey::generate(&mut OsRng);
-    let receiver_app_key = SigningKey::generate(&mut OsRng);
+    let sender_app_key = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let receiver_app_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let sender_app = signed_hello(&sender_app_key, 1).peer_id;
     let receiver_hello = signed_hello(&receiver_app_key, 2);
     let receiver_app = receiver_hello.peer_id;

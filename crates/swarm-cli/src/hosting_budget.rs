@@ -9,9 +9,14 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-use swarm_core::{DataPaths, PeerIdentity};
+use swarm_core::{create_private_dir_all, DataPaths, PeerIdentity};
 
-use crate::{host_readiness, runtime_process_guard};
+use crate::{
+    host_memory_cap::{self, HostMemoryCap, ProcessCpuReport, ProcessMemoryReport},
+    host_readiness,
+    machine_hosting::MachineHostingReservation,
+    runtime_process_guard,
+};
 use swarm_protocol::{PeerId, WorldId};
 
 const SCHEMA_VERSION: u16 = 1;
@@ -33,6 +38,10 @@ pub struct HostingConsentV1 {
     pub peer_id: PeerId,
     pub enabled: bool,
     pub heap_mib: u64,
+    /// Absent only for legacy heap-only consent. A positive explicit CPU
+    /// limit is enforced by the kernel, never just a renderer preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millicores: Option<u64>,
     pub revision: u64,
 }
 
@@ -42,11 +51,22 @@ pub struct AvailableMemory {
     pub available_mib: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalCheckpointState {
+    NoPendingCheckpoint,
+    StoppingAtCheckpoint,
+    CheckpointBlocked,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContributionReadiness {
     pub world_id: String,
     pub consented: bool,
     pub selected_heap_mib: u64,
+    pub selected_cpu_millicores: Option<u64>,
+    pub cpu_capacity_millicores: Option<u64>,
+    pub process_cpu: ProcessCpuReport,
     pub physical_mib: Option<u64>,
     pub available_mib: Option<u64>,
     pub estimated_native_overhead_mib: u64,
@@ -55,8 +75,10 @@ pub struct ContributionReadiness {
     pub daemon_headroom_mib: u64,
     pub may_host_now: bool,
     pub reason: String,
-    /// Heap-only JVM configuration, never a guaranteed whole-process RSS cap.
+    /// Cgroup charges are not a guaranteed whole-process RSS cap.
     pub hard_process_memory_cap_guaranteed: bool,
+    pub process_memory: ProcessMemoryReport,
+    pub checkpoint_state: LocalCheckpointState,
     /// Decimal string, never a lossy JavaScript number. None is an absent
     /// local preference; zero MiB can have a durable revocation revision.
     pub consent_revision: Option<String>,
@@ -68,7 +90,43 @@ pub struct ContributionReadiness {
 /// launches from racing a single available-memory reading.
 pub struct HostingAdmission {
     _exclusive_memory_lock: File,
+    machine_reservation: Option<MachineHostingReservation>,
     consent: HostingConsentV1,
+}
+
+/// Explicit headless profile for a dedicated data root. Holding the same
+/// memory reservation as a JVM prevents another supported launch path from
+/// racing the replica daemon. The separate profile lock denies candidacy and
+/// transfer activation even when an old positive consent record remains.
+pub struct ReplicaOnlyProfile {
+    _profile_lock: File,
+    _exclusive_memory_lock: File,
+}
+
+pub fn begin_replica_only(paths: &DataPaths) -> Result<ReplicaOnlyProfile> {
+    // Serialize with consent changes and authority transitions. Neither the
+    // profile nor its restart modifies an existing local consent revision.
+    let consent_lock = open_lock(&control_path(paths).join("hosting-consent-write.lock"))?;
+    consent_lock.lock_exclusive().context("cannot serialize replica-only profile with hosting operations")?;
+    let memory_lock = open_lock(&control_path(paths).join("hosting-active-memory.lock"))?;
+    memory_lock
+        .try_lock_exclusive()
+        .context("cannot start replica-only while Minecraft hosting admission is active")?;
+    runtime_process_guard::refuse_unaccounted_runtimes(paths)?;
+    let profile_lock = open_lock(&control_path(paths).join("hosting-replica-only.lock"))?;
+    profile_lock
+        .try_lock_exclusive()
+        .context("cannot exclusively establish replica-only profile; another hosting operation is active")?;
+    Ok(ReplicaOnlyProfile { _profile_lock: profile_lock, _exclusive_memory_lock: memory_lock })
+}
+
+/// A shared lock is retained during short authority-changing operations.
+/// I/O errors and a live exclusive replica-only profile both fail closed.
+pub fn hosting_profile_guard(paths: &DataPaths) -> Result<File> {
+    let lock = open_lock(&control_path(paths).join("hosting-replica-only.lock"))?;
+    FileExt::try_lock_shared(&lock)
+        .context("replica-only profile active or hosting profile could not be verified; hosting denied")?;
+    Ok(lock)
 }
 
 impl HostingAdmission {
@@ -78,6 +136,20 @@ impl HostingAdmission {
 
     pub fn consent(&self) -> &HostingConsentV1 {
         &self.consent
+    }
+
+    pub(crate) fn begin_runtime_process(
+        &self,
+        paths: &DataPaths,
+        world: WorldId,
+        memory_cap: Option<HostMemoryCap>,
+    ) -> Result<runtime_process_guard::RuntimeProcessGuard<'_>> {
+        runtime_process_guard::RuntimeProcessGuard::begin_coordinated(
+            paths,
+            world,
+            self.machine_reservation.as_ref(),
+            memory_cap,
+        )
     }
 }
 
@@ -91,7 +163,7 @@ fn control_path(paths: &DataPaths) -> PathBuf {
 
 fn open_lock(path: &Path) -> Result<File> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        create_private_dir_all(parent)?;
     }
     OpenOptions::new()
         .read(true)
@@ -102,6 +174,49 @@ fn open_lock(path: &Path) -> Result<File> {
         .with_context(|| format!("cannot open hosting lock {}", path.display()))
 }
 
+// Reference runtime qualification shares capacity exclusion with canonical
+// hosting, but must never create a canonical world or its consent record.
+#[cfg(target_os = "linux")]
+pub(crate) fn reserve_reference_capacity(paths: &DataPaths) -> Result<(File, File, MachineHostingReservation)> {
+    let profile = hosting_profile_guard(paths)?;
+    let memory = open_lock(&control_path(paths).join("hosting-active-memory.lock"))?;
+    memory.try_lock_exclusive().context("another hosting admission is active in this profile")?;
+    runtime_process_guard::refuse_unaccounted_runtimes(paths)?;
+    let machine = MachineHostingReservation::acquire()?.context("Linux account reservation is unavailable")?;
+    Ok((profile, memory, machine))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_reference_probe_recovery(paths: &DataPaths) -> Result<(File, File, MachineHostingReservation)> {
+    let profile = hosting_profile_guard(paths)?;
+    let memory = open_lock(&control_path(paths).join("hosting-active-memory.lock"))?;
+    memory.try_lock_exclusive().context("another hosting admission is active in this profile")?;
+    let machine = MachineHostingReservation::acquire_for_probe_recovery()?;
+    Ok((profile, memory, machine))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn reference_runtime_memory_pressure() -> Result<bool> {
+    let memory = memory_snapshot()?;
+    Ok(memory.available_mib < os_headroom_mib(memory.physical_mib))
+}
+
+/// Serializes an explicitly player-only local recovery operation with all
+/// consent mutations. This is not hosting admission or authority permission.
+#[cfg(unix)]
+pub(crate) fn with_player_only_recovery<T>(
+    paths: &DataPaths,
+    world: WorldId,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let lock = open_lock(&control_path(paths).join("hosting-consent-write.lock"))?;
+    lock.lock_exclusive().context("cannot serialize runtime archival with local consent")?;
+    if load_consent(paths, world)?.is_some_and(|consent| consent.enabled) {
+        bail!("withdraw local hosting contribution before archiving an unconfirmed runtime");
+    }
+    operation()
+}
+
 fn verify_record(world: WorldId, peer: PeerId, value: &HostingConsentV1) -> Result<()> {
     if value.schema_version != SCHEMA_VERSION || value.world_id != world || value.peer_id != peer {
         bail!("hosting consent schema/world/peer identity mismatch; hosting disabled");
@@ -110,6 +225,12 @@ fn verify_record(world: WorldId, peer: PeerId, value: &HostingConsentV1) -> Resu
         || (value.enabled && !(MIN_HEAP_MIB..=MAX_HEAP_MIB).contains(&value.heap_mib))
     {
         bail!("invalid hosting consent or heap budget; hosting disabled");
+    }
+    if let Some(cpu) = value.cpu_millicores {
+        if !value.enabled {
+            bail!("player-only consent cannot contain a positive CPU budget");
+        }
+        host_memory_cap::validate_cpu_request(cpu)?;
     }
     if value.revision == 0 {
         bail!("missing hosting consent revision; hosting disabled");
@@ -130,7 +251,7 @@ pub fn load_consent(paths: &DataPaths, world: WorldId) -> Result<Option<HostingC
         .with_context(|| format!("invalid local hosting consent {}; refusing hosting", path.display()))?;
     // Replacing or repairing a local identity must never silently reenable
     // consent granted to a different cryptographic peer.
-    let peer = PeerIdentity::load_or_create(paths)?.peer_id();
+    let peer = PeerIdentity::load_existing(paths)?.peer_id();
     verify_record(world, peer, &consent)?;
     Ok(Some(consent))
 }
@@ -139,23 +260,57 @@ pub fn load_consent(paths: &DataPaths, world: WorldId) -> Result<Option<HostingC
 /// creation, joining, daemon startup, or runtime setup calls this automatically.
 /// Choosing zero explicitly revokes permission and invalidates in-flight admissions.
 pub fn set_contribution(paths: &DataPaths, world: WorldId, heap_mib: u64) -> Result<HostingConsentV1> {
+    set_contribution_with_cpu(paths, world, heap_mib, None)
+}
+
+/// Explicit CPU and heap update. The desired preference can be persisted
+/// when enforcement is unavailable; admission will then refuse hosting.
+pub fn set_contribution_with_cpu(
+    paths: &DataPaths,
+    world: WorldId,
+    heap_mib: u64,
+    cpu: Option<u64>,
+) -> Result<HostingConsentV1> {
+    if let Some(cpu) = cpu {
+        if heap_mib == 0 {
+            anyhow::ensure!(cpu == 0, "player-only must select zero CPU");
+        } else {
+            host_memory_cap::validate_cpu_request(cpu)?;
+        }
+    }
     if heap_mib != 0 {
-        // The user's durable preference may be configured while other apps
-        // are consuming RAM. Check the hard physical limit now; every actual
-        // launch still checks CURRENT available headroom under admission lock.
+        let _profile = hosting_profile_guard(paths)?;
         let memory = memory_snapshot()?;
         check_budget(
             heap_mib,
             AvailableMemory { physical_mib: memory.physical_mib, available_mib: memory.physical_mib },
         )?;
     }
-    persist_contribution(paths, world, heap_mib)
+    persist_contribution_with_cpu(paths, world, heap_mib, cpu)
 }
 
+#[cfg(test)]
 fn persist_contribution(paths: &DataPaths, world: WorldId, heap_mib: u64) -> Result<HostingConsentV1> {
+    persist_contribution_with_cpu(paths, world, heap_mib, None)
+}
+
+fn persist_contribution_with_cpu(
+    paths: &DataPaths,
+    world: WorldId,
+    heap_mib: u64,
+    cpu: Option<u64>,
+) -> Result<HostingConsentV1> {
     let lock = open_lock(&control_path(paths).join("hosting-consent-write.lock"))?;
     lock.lock_exclusive().context("cannot serialize hosting consent updates")?;
+    let _profile = if heap_mib != 0 { Some(hosting_profile_guard(paths)?) } else { None };
     let previous = load_consent(paths, world)?;
+    // An older caller that omits the new CPU field may change the heap,
+    // but cannot silently widen an already-selected CPU limit.
+    let cpu_millicores =
+        if heap_mib == 0 { None } else { cpu.or_else(|| previous.as_ref().and_then(|v| v.cpu_millicores)) };
+    if let Some(cpu) = cpu_millicores {
+        host_memory_cap::validate_cpu_request(cpu)?;
+    }
     let now_nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let next_revision = previous
         .map_or(0, |record| record.revision)
@@ -168,6 +323,7 @@ fn persist_contribution(paths: &DataPaths, world: WorldId, heap_mib: u64) -> Res
         peer_id: PeerIdentity::load_or_create(paths)?.peer_id(),
         enabled: heap_mib != 0,
         heap_mib,
+        cpu_millicores,
         revision: current,
     };
     // Invalidate stale runtime/candidate reports BEFORE the consent revision
@@ -184,7 +340,7 @@ fn persist_contribution(paths: &DataPaths, world: WorldId, heap_mib: u64) -> Res
 
 fn atomic_write(path: &Path, value: &HostingConsentV1) -> Result<()> {
     let dir = path.parent().context("hosting consent path has no parent")?;
-    fs::create_dir_all(dir)?;
+    create_private_dir_all(dir)?;
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), value.revision));
     let result = (|| -> Result<()> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -247,13 +403,38 @@ pub fn check_budget(heap_mib: u64, memory: AvailableMemory) -> Result<()> {
 }
 
 pub fn require_contribution(paths: &DataPaths, world: WorldId) -> Result<HostingConsentV1> {
+    let _profile = hosting_profile_guard(paths)?;
     let record =
         load_consent(paths, world)?.context("hosting consent is absent; this device is player-only (0 MiB)")?;
     if !record.enabled {
         bail!("hosting consent was withdrawn; this device is player-only (0 MiB)");
     }
+    if crate::migration::shutdown_checkpoint_pending(paths, world)? {
+        bail!("previous local shutdown checkpoint is unconfirmed; hosting denied");
+    }
+    host_memory_cap::validate_configuration()?;
+    host_memory_cap::require_cpu_configuration(record.cpu_millicores)?;
     check_budget(record.heap_mib, memory_snapshot()?)?;
     Ok(record)
+}
+
+/// New CPU-limited consent requires an observed matching process admission.
+/// Legacy heap-only consent still follows the existing runtime proof path.
+pub fn verify_live_cpu_consent(paths: &DataPaths, world: WorldId, consent: &HostingConsentV1) -> Result<()> {
+    if let Some(cpu) = consent.cpu_millicores {
+        match runtime_process_guard::observed_cpu(paths, world)? {
+            Some(ProcessCpuReport::LinuxCgroupActive {
+                limit_millicores,
+                admitted_heap_mib,
+                admitted_consent_revision,
+                ..
+            }) if limit_millicores == cpu
+                && admitted_heap_mib == consent.heap_mib
+                && admitted_consent_revision == consent.revision.to_string() => {}
+            _ => bail!("live CPU and memory admission does not match current resource consent"),
+        }
+    }
+    Ok(())
 }
 
 /// Acquires the capacity lock BEFORE rereading consent/memory and before any
@@ -268,8 +449,9 @@ pub fn admit(paths: &DataPaths, world: WorldId) -> Result<HostingAdmission> {
     // but Java can survive as an orphan with an unconsumed heap reservation.
     // Protect *all worlds* in this data root, not just the new world's slot.
     runtime_process_guard::refuse_unaccounted_runtimes(paths)?;
+    let machine_reservation = MachineHostingReservation::acquire()?;
     let consent = require_contribution(paths, world)?;
-    Ok(HostingAdmission { _exclusive_memory_lock: lock, consent })
+    Ok(HostingAdmission { _exclusive_memory_lock: lock, machine_reservation, consent })
 }
 
 /// Recheck persisted consent and free headroom immediately before spawn,
@@ -279,10 +461,16 @@ pub fn revalidate_admission(paths: &DataPaths, world: WorldId, admission: &Hosti
 }
 
 fn revalidate_contribution(paths: &DataPaths, world: WorldId, expected: &HostingConsentV1) -> Result<()> {
+    let _profile = hosting_profile_guard(paths)?;
     let current = load_consent(paths, world)?.context("hosting consent disappeared before the operation")?;
     if !current.enabled || current != *expected {
-        bail!("hosting consent or heap changed; hosting operation denied");
+        bail!("hosting consent or resource budget changed; hosting operation denied");
     }
+    if crate::migration::shutdown_checkpoint_pending(paths, world)? {
+        bail!("previous local shutdown checkpoint is unconfirmed; hosting denied");
+    }
+    host_memory_cap::validate_configuration()?;
+    host_memory_cap::require_cpu_configuration(current.cpu_millicores)?;
     check_budget(current.heap_mib, memory_snapshot()?)
 }
 
@@ -341,6 +529,43 @@ pub fn runtime_withdrawal(paths: &DataPaths, world: WorldId, admitted: &HostingC
     Ok(None)
 }
 
+/// A denial-only lifecycle observation, not a signed sleep/transfer proof.
+fn local_checkpoint_state(paths: &DataPaths, world: WorldId, consented: bool) -> LocalCheckpointState {
+    use crate::migration::{self, MigrationPhase};
+    use LocalCheckpointState::*;
+    let pending = match migration::shutdown_checkpoint_pending(paths, world) {
+        Ok(pending) => pending,
+        Err(_) => return CheckpointBlocked,
+    };
+    if !pending && consented {
+        return NoPendingCheckpoint;
+    }
+    let live = match runtime_process_guard::runtime_present(paths, world) {
+        Ok(live) => live,
+        Err(_) => return CheckpointBlocked,
+    };
+    if !pending && !live {
+        return NoPendingCheckpoint;
+    }
+    match migration::load_migration_status(paths, world) {
+        Ok(status)
+            if status.world_id == world.to_string()
+                && matches!(
+                    status.phase,
+                    MigrationPhase::Blocked | MigrationPhase::Failed | MigrationPhase::Superseded
+                ) =>
+        {
+            CheckpointBlocked
+        }
+        Ok(status)
+            if status.world_id == world.to_string() && (live || status.phase == MigrationPhase::Checkpointing) =>
+        {
+            StoppingAtCheckpoint
+        }
+        _ => CheckpointBlocked,
+    }
+}
+
 /// A coherent native IPC view. Lock out concurrent contribution updates while
 /// reading the revision, consent, and sampled eligibility. The revision is a
 /// decimal string because nanosecond-based u64 values exceed JS safe integers.
@@ -357,14 +582,73 @@ pub fn contribution_readiness(paths: &DataPaths, world: WorldId) -> Result<Contr
         Ok(mem) => (Some(mem.physical_mib), Some(mem.available_mib)),
         Err(_) => (None, None),
     };
-    let (may_host_now, reason) = if heap == 0 {
+    let process_memory = match runtime_process_guard::observed_memory(paths, world)
+        .and_then(|observed| observed.map_or_else(|| host_memory_cap::configured_report(heap), Ok))
+    {
+        Ok(report) => report,
+        Err(error) => {
+            tracing::warn!(%error, "could not verify local hosting memory enforcement");
+            ProcessMemoryReport::Unavailable { detail: "Cannot verify the configured memory controller or recorded runtime; inspect local diagnostics before retrying".into() }
+        }
+    };
+    let cpu = consent.as_ref().and_then(|v| v.cpu_millicores);
+    let cpu_capacity_millicores = host_memory_cap::cpu_capacity_millicores().ok();
+    let process_cpu = match runtime_process_guard::observed_cpu(paths, world)
+        .and_then(|observed| observed.map_or_else(|| host_memory_cap::configured_cpu_report(cpu), Ok))
+    {
+        Ok(report) => report,
+        Err(error) => {
+            tracing::warn!(%error, "could not verify local CPU enforcement");
+            ProcessCpuReport::Unavailable {
+                detail: "Requested CPU enforcement or recorded runtime cannot be verified; hosting blocked".into(),
+            }
+        }
+    };
+    let checkpoint_state = local_checkpoint_state(paths, world, heap != 0);
+    let (may_host_now, reason) = if checkpoint_state == LocalCheckpointState::CheckpointBlocked {
+        (false, "Unconfirmed local checkpoint; retain the runtime and review Diagnostics".into())
+    } else if checkpoint_state == LocalCheckpointState::StoppingAtCheckpoint {
+        (false, "Stopping at checkpoint; local hosting is not eligible until completion".into())
+    } else if let ProcessMemoryReport::Unavailable { detail } = &process_memory {
+        (false, format!("hosting memory enforcement cannot be verified: {detail}"))
+    } else if let ProcessCpuReport::Unavailable { detail } = &process_cpu {
+        (false, detail.clone())
+    } else if let ProcessCpuReport::LinuxCgroupReserved { .. } = &process_cpu {
+        (false, "A local CPU/memory admission is prepared; no active JVM is verified and no additional admission is available".into())
+    } else if let ProcessCpuReport::LinuxCgroupActive {
+        limit_millicores,
+        admitted_heap_mib,
+        admitted_consent_revision,
+        ..
+    } = &process_cpu
+    {
+        // Live reservation is not a new admission. Revised limits take
+        // effect only after the old managed process completes its stop.
+        (
+            false,
+            if Some(*limit_millicores) == cpu
+                && *admitted_heap_mib == heap
+                && Some(admitted_consent_revision) == consent_revision.as_ref()
+            {
+                "An admitted local runtime is already active; no additional hosting reservation".into()
+            } else {
+                "Previous resource admission is still active; waiting for safe checkpoint and stop".into()
+            },
+        )
+    } else if cpu.is_some() && matches!(runtime_process_guard::runtime_present(paths, world), Ok(true) | Err(_)) {
+        (false, "Previous runtime ownership is not resolved; new resource admission denied".into())
+    } else if cpu.is_some() && matches!(process_cpu, ProcessCpuReport::Unspecified {}) {
+        (false, "Previous heap-only runtime must stop before the new CPU limit can be admitted".into())
+    } else if let Err(error) = hosting_profile_guard(paths) {
+        (false, error.to_string())
+    } else if heap == 0 {
         (false, "Player-only; no Minecraft hosting consent".to_string())
     } else {
         match memory {
             Ok(mem) => match check_budget(heap, mem) {
                 Ok(()) => (
                     true,
-                    "Consented and passes current conservative memory admission; must be rechecked at launch".into(),
+                    "Consented and passes current resource preflight; not reserved, must be rechecked at launch".into(),
                 ),
                 Err(error) => (false, error.to_string()),
             },
@@ -375,6 +659,9 @@ pub fn contribution_readiness(paths: &DataPaths, world: WorldId) -> Result<Contr
         world_id: world.to_string(),
         consented: heap != 0,
         selected_heap_mib: heap,
+        selected_cpu_millicores: cpu,
+        cpu_capacity_millicores,
+        process_cpu,
         physical_mib,
         available_mib,
         estimated_native_overhead_mib: estimated_native_overhead_mib(heap),
@@ -384,12 +671,14 @@ pub fn contribution_readiness(paths: &DataPaths, world: WorldId) -> Result<Contr
         may_host_now,
         reason,
         hard_process_memory_cap_guaranteed: false,
+        process_memory,
+        checkpoint_state,
         consent_revision,
     })
 }
 
 #[cfg(target_os = "linux")]
-fn require_visible_cgroup_v2_mount(mountinfo: &str) -> Result<()> {
+pub(crate) fn require_visible_cgroup_v2_mount(mountinfo: &str) -> Result<()> {
     // Bind mounts of a nested cgroup may hide ancestor limits. Do not use
     // /proc/meminfo as an authority in an opaque mount layout.
     for line in mountinfo.lines() {
@@ -807,6 +1096,7 @@ mod tests {
             peer_id,
             enabled: false,
             heap_mib: 0,
+            cpu_millicores: None,
             revision: u64::MAX,
         };
         atomic_write(&prefs_path(&paths, world), &previous).unwrap();
@@ -827,6 +1117,7 @@ mod tests {
             peer_id: PeerId([0xFF; 32]),
             enabled: true,
             heap_mib: 512,
+            cpu_millicores: None,
             revision: 1,
         };
         assert_ne!(consent.peer_id, current_peer);
@@ -848,6 +1139,38 @@ mod tests {
         assert!(admit(&paths, world).is_err());
     }
     #[test]
+    fn explicit_cpu_preference_is_revision_bound_and_legacy_heap_update_cannot_widen_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_root(temp.path().join("data"));
+        let world = WorldId([81; 32]);
+        let legacy = persist_contribution(&paths, world, 512).unwrap();
+        assert!(legacy.cpu_millicores.is_none());
+        assert!(!serde_json::to_value(&legacy).unwrap().as_object().unwrap().contains_key("cpu_millicores"));
+        let first = persist_contribution_with_cpu(&paths, world, 4096, Some(1000)).unwrap();
+        assert_eq!(first.cpu_millicores, Some(1000));
+        assert!(verify_live_cpu_consent(&paths, world, &first).is_err());
+        let second = persist_contribution_with_cpu(&paths, world, 4096, Some(500)).unwrap();
+        assert!(second.revision > first.revision);
+        assert!(runtime_withdrawal(&paths, world, &first).unwrap().is_some());
+        let called = std::cell::Cell::new(false);
+        assert!(with_consent_guarded_operation(&paths, world, &first, || {
+            called.set(true);
+            Ok(())
+        })
+        .is_err());
+        assert!(!called.get());
+        let preserved = persist_contribution(&paths, world, 512).unwrap();
+        assert_eq!(preserved.cpu_millicores, Some(500));
+        let before = fs::read(prefs_path(&paths, world)).unwrap();
+        assert!(set_contribution_with_cpu(&paths, world, 0, Some(500)).is_err());
+        assert!(set_contribution_with_cpu(&paths, world, 512, Some(0)).is_err());
+        assert_eq!(fs::read(prefs_path(&paths, world)).unwrap(), before);
+        let revoked = set_contribution_with_cpu(&paths, world, 0, Some(0)).unwrap();
+        assert!(!revoked.enabled && revoked.cpu_millicores.is_none() && revoked.revision > preserved.revision);
+        assert!(require_contribution(&paths, world).is_err());
+    }
+
+    #[test]
     fn opt_out_invalidates_an_active_admission_generation() {
         let temp = tempfile::tempdir().unwrap();
         let paths = DataPaths::from_root(temp.path().join("data"));
@@ -856,12 +1179,13 @@ mod tests {
         let first = persist_contribution(&paths, world, 512).unwrap();
         let lock = open_lock(&control_path(&paths).join("hosting-active-memory.lock")).unwrap();
         lock.try_lock_exclusive().unwrap();
-        let admission = HostingAdmission { _exclusive_memory_lock: lock, consent: first.clone() };
+        let admission =
+            HostingAdmission { _exclusive_memory_lock: lock, machine_reservation: None, consent: first.clone() };
         assert_eq!(first, *admission.consent());
         set_contribution(&paths, world, 0).unwrap();
         assert!(with_consent_guarded_spawn(&paths, world, &admission, || Ok(())).is_err());
         let error = revalidate_admission(&paths, world, &admission).unwrap_err();
-        assert!(error.to_string().contains("hosting consent or heap changed"));
+        assert!(error.to_string().contains("hosting consent or resource budget changed"));
         assert!(runtime_withdrawal(&paths, world, admission.consent()).unwrap().is_some());
         drop(admission);
         assert!(admit(&paths, world).is_err());
@@ -874,7 +1198,8 @@ mod tests {
         let first = persist_contribution(&paths, world, 512).unwrap();
         let lock = open_lock(&control_path(&paths).join("hosting-active-memory.lock")).unwrap();
         lock.try_lock_exclusive().unwrap();
-        let admission = HostingAdmission { _exclusive_memory_lock: lock, consent: first.clone() };
+        let admission =
+            HostingAdmission { _exclusive_memory_lock: lock, machine_reservation: None, consent: first.clone() };
 
         let revoked = set_contribution(&paths, world, 0).unwrap();
         let reauthorized = persist_contribution(&paths, world, 512).unwrap();
@@ -889,7 +1214,7 @@ mod tests {
             transition_ran.set(true);
             Ok(())
         });
-        assert!(result.unwrap_err().to_string().contains("hosting consent or heap changed"));
+        assert!(result.unwrap_err().to_string().contains("hosting consent or resource budget changed"));
         assert!(!transition_ran.get());
     }
 
@@ -907,8 +1232,61 @@ mod tests {
             fs::write(&marker, b"committed")?;
             Ok(())
         });
-        assert!(result.unwrap_err().to_string().contains("hosting consent or heap changed"));
+        assert!(result.unwrap_err().to_string().contains("hosting consent or resource budget changed"));
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn replica_only_profile_denies_hosting_without_changing_old_consent() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_root(temp.path().join("data"));
+        let world = WorldId([71; 32]);
+        let consent = persist_contribution(&paths, world, 512).unwrap();
+        let profile = begin_replica_only(&paths).unwrap();
+        assert_eq!(load_consent(&paths, world).unwrap(), Some(consent.clone()));
+        assert!(hosting_profile_guard(&paths).is_err());
+        assert!(require_contribution(&paths, world).unwrap_err().to_string().contains("replica-only"));
+        assert!(admit(&paths, world).is_err());
+        assert!(persist_contribution(&paths, world, 1024).is_err());
+        let ran = std::cell::Cell::new(false);
+        assert!(with_consent_guarded_operation(&paths, world, &consent, || {
+            ran.set(true);
+            Ok(())
+        })
+        .is_err());
+        assert!(!ran.get());
+        let status = contribution_readiness(&paths, world).unwrap();
+        assert!(!status.may_host_now);
+        assert!(status.reason.contains("replica-only"));
+        assert!(begin_replica_only(&paths).is_err());
+        assert_eq!(load_consent(&paths, world).unwrap(), Some(consent));
+        let revoked = set_contribution(&paths, world, 0).unwrap();
+        assert!(!revoked.enabled);
+        drop(profile);
+        assert!(hosting_profile_guard(&paths).is_ok());
+        assert_eq!(load_consent(&paths, world).unwrap(), Some(revoked));
+        assert!(begin_replica_only(&paths).is_ok());
+    }
+
+    #[test]
+    fn replica_only_profile_rejects_active_or_ambiguous_runtime_ownership() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_root(temp.path().join("data"));
+        let memory_lock = open_lock(&control_path(&paths).join("hosting-active-memory.lock")).unwrap();
+        memory_lock.try_lock_exclusive().unwrap();
+        assert!(begin_replica_only(&paths).is_err());
+        drop(memory_lock);
+        let shared = hosting_profile_guard(&paths).unwrap();
+        assert!(begin_replica_only(&paths).is_err());
+        drop(shared);
+        let world = WorldId([72; 32]);
+        let record = control_path(&paths).join(world.to_hex()).join("runtime-process.json");
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        fs::write(&record, b"ambiguous runtime record").unwrap();
+        assert!(begin_replica_only(&paths).is_err());
+        assert!(record.exists());
+        fs::remove_file(record).unwrap();
+        assert!(begin_replica_only(&paths).is_ok());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// Candidate-only companion to PR #88's byte-for-byte preserved bootstrap.js.
+// Candidate-only companion to the shared PR #88 startup watchdog.
 // No Svelte import or native IPC is required for this code to execute.
 (() => {
   const byId = (id) => document.getElementById(id);

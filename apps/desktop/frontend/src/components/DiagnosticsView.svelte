@@ -44,6 +44,9 @@
 
   async function changeNetworking(action: 'start' | 'stop') {
     if (serviceBusy) return;
+    // A new attempt supersedes the previous outcome, including validation errors.
+    serviceMessage = '';
+    serviceError = '';
     if (typeof window.__swarmcraftAfterSvelteNetworkingChange !== 'function') {
       serviceError = 'Desktop initialization has not finished. Retry after setup.';
       return;
@@ -55,8 +58,6 @@
       return;
     }
     serviceBusy = true;
-    serviceMessage = '';
-    serviceError = '';
     let nativeAccepted = false;
     try {
       if (action === 'stop') {
@@ -70,19 +71,22 @@
         nativeAccepted = true;
         networkStatusUnverified = false;
         connectivityController.invalidate();
-        serviceMessage = 'Networking started. Native connectivity may still be unavailable.';
         await boundedService(() => window.__swarmcraftAfterSvelteNetworkingChange!('started'));
         await connectivityController.refresh();
+        // A native PID acknowledgment is not proof of a usable peer path.
+        // The connectivity controller can separately report diagnostics unavailable.
+        serviceMessage = 'Networking started. Native connectivity may still be unavailable.';
       } else {
         await boundedService(() => nativeBridge().invoke('stop_daemon', {}));
         nativeAccepted = true;
         connectivityController.invalidate(
           'Networking was stopped on this device. Previously reported paths may no longer be available.',
         );
-        serviceMessage = 'Desktop networking stopped. Replication and migration supervision may be interrupted.';
         await window.__swarmcraftAfterSvelteNetworkingChange('stopped');
+        serviceMessage = 'Desktop networking stopped. Replication and migration supervision may be interrupted.';
       }
     } catch {
+      serviceMessage = '';
       networkStatusUnverified = true;
       try { await window.__swarmcraftAfterSvelteNetworkingChange('unknown'); } catch { /* keep unknown */ }
       // A side effect may have completed even when its IPC acknowledgment,
@@ -140,6 +144,10 @@
               </div>
             </div>
 
+            <div class="compact-actions support-diagnostic-link">
+              <button id="openSupportHistory" class="button button-secondary button-small" type="button">Support history and redacted report</button>
+            </div>
+
             <section id="diagnosticWorldContext" class="diagnostic-world-context" aria-live="polite">
               <div class="context-copy">
                 <span class="context-label">Selected world</span>
@@ -170,6 +178,12 @@
                 <p id="networkServiceNotice" class="helper" role="status" aria-live="polite" hidden={!serviceMessage}>{serviceMessage}</p>
                 <p id="networkServiceError" class="form-error" role="alert" hidden={!serviceError}>{serviceError}</p>
                 <p class="helper">Relay transport can provide connectivity, but it does not make a peer the canonical host.</p>
+                <h4>Selected world connection</h4>
+                <pre id="routeDiagnosis" class="diagnostic-output" aria-live="polite">Current connection not yet checked.</pre>
+                <div class="compact-actions">
+                  <button id="retryRouteDiagnosis" class="button button-secondary world-required" type="button">Retry world connection</button>
+                  <button id="copyRouteDiagnosis" class="button button-subtle world-required" type="button">Copy safe diagnosis</button>
+                </div>
               </section>
 
               <section class="diagnostic-section" id="localNodeSection">
@@ -223,8 +237,14 @@
 
               <section class="diagnostic-section diagnostic-wide" id="recoverySection">
                 <div class="section-title-row">
-                  <div><h3>Export and recovery</h3><p>Copy verified state or recover a specific snapshot into a destination.</p></div>
+                  <div><h3>Export and recovery</h3><p>Inspect exact signed checkpoints and preserved branch evidence.</p></div>
                 </div>
+                <div class="compact-actions">
+                  <button id="openRecoveryCopy" class="button button-primary world-required" type="button">Review checkpoints and conflicts</button>
+                </div>
+                <p class="helper">Export a selected checkpoint or create a new private world. The original and all unresolved conflicts stay intact.</p>
+                <details>
+                  <summary>Basic file export</summary>
                 <div class="field-grid">
                   <div class="field field-wide">
                     <label for="destination">Destination</label>
@@ -239,6 +259,8 @@
                   <button id="exportWorld" class="button button-secondary world-required" type="button">Export latest</button>
                   <button id="recoverWorld" class="button button-warning world-required" type="button">Recover snapshot</button>
                 </div>
+                </details>
+                <div id="recoveryCopyNotice" class="inline-notice" role="status" aria-live="polite" hidden></div>
               </section>
             </div>
           </div>

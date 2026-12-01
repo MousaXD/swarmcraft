@@ -4,9 +4,22 @@ mod admission;
 pub mod authority_capability;
 mod diagnostics;
 mod discovery;
+mod game_durable_path;
+pub mod game_port_registry;
+pub mod game_route;
+pub mod game_route_control;
+pub mod game_route_host;
+pub mod game_route_host_controller;
+pub mod game_route_host_service;
+pub mod game_route_resolver;
+pub mod game_stream_replay;
+pub mod game_transport;
+pub mod infrastructure;
 mod invite_connectivity;
 mod node;
 mod transport;
+pub mod v2_action_nonce_book;
+pub mod v2_challenge_book;
 pub mod wire;
 
 pub use diagnostics::{
@@ -25,12 +38,12 @@ pub use invite_connectivity::{
 pub use libp2p::request_response::ResponseChannel;
 pub use libp2p::PeerId as TransportPeerId;
 pub use node::{NetworkEvent, SwarmNode, BOOTSTRAP_ENV, RELAY_ENV, WIRE_PROTOCOL};
-pub use transport::{generate_transport_key, load_or_create_transport_key};
+pub use transport::{generate_transport_key, load_or_create_transport_key, read_transport_peer_id};
 pub use wire::{
-    BlobResumeV1, HostCapabilityV1, HostRuntimeReadinessV1, PeerHelloProofV1, ReplicaAckV1, ServerModsReadinessV1,
-    WireLimitError, WireRequest, WireResponse, MAX_BLOB_CHUNK, MAX_DISCOVERY_ANNOUNCEMENT_BYTES,
+    BlobResumeV1, HostCapabilityV1, HostRuntimeReadinessV1, PeerHelloProofV1, ReplicaAckV1, ReplicaPullTargetV1,
+    ServerModsReadinessV1, WireLimitError, WireRequest, WireResponse, MAX_BLOB_CHUNK, MAX_DISCOVERY_ANNOUNCEMENT_BYTES,
     MAX_DISCOVERY_QUERY_BYTES, MAX_DISCOVERY_RESULTS, MAX_DISCOVERY_TAGS, MAX_MEMBERSHIP_VOTES, MAX_MISSING_BLOBS,
-    MAX_RECOVERY_VOTES, MAX_WORLD_ARTIFACTS, MAX_WORLD_MEMBERS,
+    MAX_RECOVERY_VOTES, MAX_WORLD_ARTIFACTS, MAX_WORLD_MEMBERS, REPLICA_PULL_CAPABILITY,
 };
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -142,12 +155,12 @@ pub fn verify_peer_hello_proof(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use rand_core::OsRng;
+    use getrandom::{rand_core::UnwrapErr, SysRng};
     use std::time::Duration;
     use tokio::time::timeout;
 
     fn signed_hello() -> (PeerHelloV1, SigningKey) {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let public_key = key.verifying_key().to_bytes();
         let mut hello = PeerHelloV1 {
             peer_id: peer_id_from_public_key(&public_key),

@@ -14,11 +14,17 @@ pub use hosting_policy::*;
 mod hosting_realm_v2;
 pub use hosting_realm_v2::*;
 
+mod hosting_migration_quorum_v2;
+pub use hosting_migration_quorum_v2::*;
+
 mod v2;
 pub use v2::*;
 
 mod discovery;
 pub use discovery::*;
+
+mod historical_replay;
+pub use historical_replay::*;
 
 mod semantics;
 
@@ -122,3 +128,18 @@ impl SleepRecordV1 {
         Ok(bytes)
     }
 }
+
+mod ownerless;
+pub use ownerless::*;
+
+mod ownerless_authority;
+pub use ownerless_authority::*;
+
+mod ownerless_participation;
+pub use ownerless_participation::*;
+
+mod ownerless_observation;
+pub use ownerless_observation::*;
+
+mod exclusive_turn;
+pub use exclusive_turn::*;

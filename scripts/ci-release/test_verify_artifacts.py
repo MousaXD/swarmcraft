@@ -9,6 +9,9 @@ from pathlib import Path
 import tempfile
 import tomllib
 import unittest
+import zipfile
+
+from release_test_fixtures import make_debian
 
 MODULE = Path(__file__).with_name("verify_artifacts.py")
 spec = importlib.util.spec_from_file_location("verify_artifacts", MODULE)
@@ -45,15 +48,33 @@ class PublicationBoundaryTest(unittest.TestCase):
                 packages.append(f"SwarmCraft_{VERSION}_amd64.AppImage")
             for name in packages:
                 data = f"fixture:{platform}:{name}".encode()
-                (dest / name).write_bytes(data)
-                digest = hashlib.sha256(data).hexdigest()
+                if name.endswith(".deb"):
+                    make_debian(dest / name, VERSION)
+                elif platform == "fabric":
+                    with zipfile.ZipFile(dest / name, "w") as jar:
+                        jar.writestr("fabric.mod.json", json.dumps(
+                            {"id": "swarmcraft", "version": VERSION, "environment": "server"}))
+                else:
+                    (dest / name).write_bytes(data)
+                digest = verify_artifacts.sha256_file(dest / name)
                 # Both original artifact-manifest conventions are supported.
                 target = f"dist/{name}" if platform != "windows" else name
                 (dest / f"{name}.sha256").write_text(f"{digest}  {target}\n")
             if channel == "production":
                 status = verify_artifacts.expected_status_file(platform)
                 if status:
-                    (dest / status).write_text("Test-only status declaration\n")
+                    if platform in verify_artifacts.NATIVE_CHECKS:
+                        package = dest / packages[0]
+                        receipt = {
+                            "schema": "swarmcraft-native-signing-v1", "commit": SHA,
+                            "platform": platform, "file": package.name,
+                            "bytes": package.stat().st_size, "sha256": verify_artifacts.sha256_file(package),
+                            "checks": verify_artifacts.NATIVE_CHECKS[platform],
+                            "identity": "A" * (40 if platform == "windows" else 10),
+                        }
+                        (dest / status).write_text(json.dumps(receipt))
+                    else:
+                        (dest / status).write_text("Checksum-protected Linux release package.\n")
 
     def verify(self, channel="preview"):
         return verify_artifacts.verify(self.source, self.out, channel, SHA, VERSION)
@@ -126,6 +147,74 @@ class PublicationBoundaryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "package version differs"):
             verify_artifacts.verify(self.source, self.out, "preview", SHA, "999.999.999")
 
+    def test_debian_internal_identity_required_in_both_channels(self):
+        for channel in ("preview", "production"):
+            self.source = self.base / channel
+            self.make_artifacts(channel)
+            folder = self.source / verify_artifacts.expected_groups(channel, SHA)["linux"]
+            package = folder / PACKAGES["linux"][0]
+            for version, fields in (
+                ("0.0.0", {}),
+                (VERSION, {"identity": "other-package"}),
+                (VERSION, {"architecture": "arm64"}),
+            ):
+                with self.subTest(channel=channel, version=version, fields=fields):
+                    make_debian(package, version, **fields)
+                    package.with_name(package.name + ".sha256").write_text(
+                        f"{verify_artifacts.sha256_file(package)}  {package.name}\n")
+                    with self.assertRaisesRegex(ValueError, "Debian package identity/version/architecture"):
+                        self.verify(channel)
+                    self.assertFalse(self.out.exists())
+
+    def test_invalid_debian_archive_with_valid_checksum_is_rejected(self):
+        self.make_artifacts()
+        folder = self.source / verify_artifacts.expected_groups("preview", SHA)["linux"]
+        package = folder / PACKAGES["linux"][0]
+        package.write_bytes(b"not a Debian archive")
+        package.with_name(package.name + ".sha256").write_text(
+            f"{verify_artifacts.sha256_file(package)}  {package.name}\n")
+        with self.assertRaisesRegex(ValueError, "cannot read Debian package metadata"):
+            self.verify()
+        self.assertFalse(self.out.exists())
+
+    def test_version_substring_and_wrong_platform_names_are_rejected(self):
+        for platform, wrong in (
+            ("linux", f"SwarmCraft_1{VERSION}_amd64.deb"),
+            ("windows", f"SwarmCraft_{VERSION}_arm64-setup.exe"),
+            ("macos-arm64", f"SwarmCraft_{VERSION}_arm64_x86_64.dmg"),
+        ):
+            with self.subTest(platform=platform):
+                self.make_artifacts()
+                folder = self.source / verify_artifacts.expected_groups("preview", SHA)[platform]
+                original = folder / PACKAGES[platform][0]
+                original.rename(folder / wrong)
+                (folder / (original.name + ".sha256")).unlink()
+                sidecar = folder / (wrong + ".sha256")
+                sidecar.write_text(f"{verify_artifacts.sha256_file(folder / wrong)}  {wrong}\n")
+                with self.assertRaisesRegex(ValueError, "canonical filename"):
+                    self.verify()
+                self.assertFalse(self.out.exists())
+                (folder / wrong).unlink()
+                sidecar.unlink()
+
+    def test_fabric_metadata_mismatch_with_valid_checksum_is_rejected(self):
+        for metadata in (
+            {"id": "swarmcraft", "version": "0.0.0", "environment": "server"},
+            {"id": "another-mod", "version": VERSION, "environment": "server"},
+            {"id": "swarmcraft", "version": VERSION, "environment": "client"},
+        ):
+            with self.subTest(metadata=metadata):
+                self.make_artifacts()
+                folder = self.source / verify_artifacts.expected_groups("preview", SHA)["fabric"]
+                package = folder / PACKAGES["fabric"][0]
+                with zipfile.ZipFile(package, "w") as jar:
+                    jar.writestr("fabric.mod.json", json.dumps(metadata))
+                package.with_name(package.name + ".sha256").write_text(
+                    f"{verify_artifacts.sha256_file(package)}  {package.name}\n")
+                with self.assertRaisesRegex(ValueError, "Fabric version or identity mismatch"):
+                    self.verify()
+                self.assertFalse(self.out.exists())
+
     def test_macos_architecture_must_match_its_artifact_group(self):
         self.make_artifacts()
         arm = self.source / verify_artifacts.expected_groups("preview", SHA)["macos-arm64"]
@@ -141,8 +230,39 @@ class PublicationBoundaryTest(unittest.TestCase):
     def test_missing_production_signing_status_is_fatal(self):
         self.make_artifacts("production")
         folder = self.source / verify_artifacts.expected_groups("production", SHA)["windows"]
-        (folder / "SIGNING_STATUS_WINDOWS.txt").unlink()
+        (folder / verify_artifacts.expected_status_file("windows")).unlink()
         with self.assertRaisesRegex(ValueError, "missing/unknown"):
+            self.verify("production")
+
+    def test_production_receipt_must_match_exact_bytes_commit_platform_and_checks(self):
+        for field, value in (
+            ("sha256", "b" * 64), ("commit", "b" * 40), ("file", "other.exe"),
+            ("bytes", 123), ("platform", "macos-arm64"), ("checks", []), ("identity", ""),
+        ):
+            with self.subTest(field=field):
+                self.make_artifacts("production")
+                folder = self.source / verify_artifacts.expected_groups("production", SHA)["windows"]
+                path = folder / verify_artifacts.expected_status_file("windows")
+                record = json.loads(path.read_text())
+                record[field] = value
+                path.write_text(json.dumps(record))
+                with self.assertRaises(ValueError):
+                    self.verify("production")
+                self.assertFalse(self.out.exists())
+
+    def test_plaintext_signing_status_cannot_substitute_for_native_receipt(self):
+        self.make_artifacts("production")
+        folder = self.source / verify_artifacts.expected_groups("production", SHA)["macos-arm64"]
+        (folder / verify_artifacts.expected_status_file("macos-arm64")).write_text("Signed and notarized")
+        with self.assertRaises(ValueError):
+            self.verify("production")
+
+    def test_duplicate_receipt_fields_fail_closed(self):
+        self.make_artifacts("production")
+        folder = self.source / verify_artifacts.expected_groups("production", SHA)["macos-arm64"]
+        path = folder / verify_artifacts.expected_status_file("macos-arm64")
+        path.write_text(path.read_text()[:-1] + ', "commit": "' + SHA + '"}')
+        with self.assertRaisesRegex(ValueError, "duplicate"):
             self.verify("production")
 
     def test_symlink_package_is_rejected(self):

@@ -24,6 +24,8 @@ declare global {
       select(world: string): Promise<void>;
       clear(): void;
     };
+    /** Revokes visible proof during local consent or signed transfer updates. Never grants authority. */
+    __swarmcraftInvalidateTransientSafety?: (world: string) => void;
     __swarmcraftSvelteWorlds?: {
       refresh(): Promise<import('./lib/world-list-state').NativeWorldEntry[]>;
       setSelected(id: string): void;
@@ -37,6 +39,8 @@ declare global {
     __swarmcraftAfterSvelteLeave?: () => Promise<void>;
     __swarmcraftResetSvelteInvite?: () => void;
     __swarmcraftAfterSvelteImport?: (worldId: string) => Promise<void>;
+    __swarmcraftTakeImportReview?: (request: import('./lib/world-actions').NativeImportRequest) => string;
+    __swarmcraftRefreshImportReview?: () => void;
     __swarmcraftAfterSvelteJoin?: (worldId: string) => Promise<void>;
     __swarmcraftAfterSvelteCreate?: (worldId: string) => Promise<void>;
     __swarmcraftSvelteActivity?: {

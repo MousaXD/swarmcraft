@@ -7,7 +7,7 @@ const source = async (name) => readFile(new URL(name, import.meta.url), 'utf8');
 const ids = (value) => [...value.matchAll(/\bid=["']([^"']+)["']/g)].map((match) => match[1]);
 const componentNames = [
   'Sidebar', 'Topbar', 'WorldsView', 'CreateWorldView', 'ImportWorldView',
-  'JoinWorldView', 'ActivityView', 'DiagnosticsView', 'Dialogs', 'Workspace',
+  'JoinWorldView', 'DiscoveryView', 'FriendsView', 'ActivityView', 'DiagnosticsView', 'Dialogs', 'Workspace',
   'HostingContributionPanel',
 ];
 
@@ -27,20 +27,22 @@ test('Svelte component split retains every legacy DOM binding and every view', a
   assert.deepEqual(
     additional,
     [
-      'hostingContributionConfirm', 'hostingContributionError', 'hostingContributionForm',
-      'hostingContributionHeap', 'hostingContributionNotice', 'hostingContributionOptIn',
-      'hostingContributionPanel', 'hostingContributionReason', 'hostingContributionRefresh',
-      'hostingContributionStatus', 'hostingContributionTitle', 'hostingContributionWithdraw',
+      // Candidate has its own route entry in addition to the shared journey.
+      // Distinct identifiers prevent native AX from reading one button twice.
+      'candidateReconnect', 'candidateRouteState',
       'networkServiceError', 'networkServiceNotice', 'refreshNativeConnectivity',
     ],
     'Every new Svelte-only control must be explicitly reviewed; legacy IDs cannot silently disappear',
   );
-  assert.deepEqual(
-    expected.filter(id => !actualIds.has(id)),
-    [],
-    'Every existing native/UI binding must survive Svelte migration',
-  );
-  for (const view of ['worlds', 'create', 'import', 'join', 'activity', 'diagnostics']) {
+  // These two legacy HTML elements are created by the existing shared
+  // game-route controller in Svelte. Require the exact same native IDs.
+  const dynamicRouteIds = ['handoffReconnect', 'handoffRouteAddress'];
+  assert.deepEqual(expected.filter(id => !actualIds.has(id)).sort(), dynamicRouteIds,
+    'Every other existing native/UI binding must survive Svelte migration');
+  const route = await source('../../src/game-route-status.js');
+  assert.match(route, /address\.id = 'handoffRouteAddress'/);
+  assert.match(route, /button\.id = 'handoffReconnect'/);
+  for (const view of ['worlds', 'create', 'import', 'discover', 'join', 'friends', 'activity', 'diagnostics']) {
     assert.ok(parts.join('\n').includes('data-view-panel="' + view + '"'), 'Missing view ' + view);
   }
   assert.ok(app.includes('onMount(() => {'));
@@ -50,7 +52,7 @@ test('Svelte component split retains every legacy DOM binding and every view', a
   }
 });
 
-test('PR 88 native startup watchdog stays byte-for-byte intact', async () => {
+test('shipping and candidate use byte-for-byte identical startup watchdogs', async () => {
   assert.equal(await source('../public/bootstrap.js'), await source('../../src/bootstrap.js'));
 });
 
@@ -75,11 +77,27 @@ test('typed frontend IPC table exactly matches every Rust Tauri-registered comma
   const table = bridge.match(/export interface NativeCommandTable \{([\s\S]*?)\n\}/);
   assert.ok(table, 'Native command table must be present');
   const typed = [...table[1].matchAll(/^\s+([a-z_]+): \{ args:/gm)].map(x => x[1]);
-  assert.equal(commands.length, 63, 'A Rust registry addition requires deliberate typed contract review');
+  assert.equal(commands.length, 96, 'A Rust registry addition requires deliberate typed contract review');
+  assert.ok(commands.includes('world_mods_acquire'));
+  assert.ok(commands.includes('client_profile'));
+  assert.ok(commands.includes('pick_import_folder'));
+  assert.ok(commands.includes('preview_import_world'));
+  assert.ok(commands.includes('inspect_invite'));
+  assert.ok(commands.includes('revoke_invite'));
+  assert.ok(commands.includes('recover_copy'));
+  assert.match(bridge, /recover_copy:\s*\{\s*args:\s*\{\s*world:\s*string;\s*checkpoint:\s*string;\s*confirmNewIdentity:\s*boolean;\s*acknowledgedConflicts\?:\s*string\s*\};\s*result:\s*string\s*\}/);
+  assert.ok(commands.includes('start_automatic_transfer'));
+  assert.match(bridge, /start_automatic_transfer:\s*\{\s*args:\s*\{\s*world:\s*string;\s*target:\s*string;\s*sourceEpoch:\s*number\s*\};\s*result:\s*string\s*\}/);
+  assert.ok(commands.includes('transfer_progress'));
+  assert.match(bridge, /transfer_progress:\s*\{\s*args:\s*\{\s*world:\s*string\s*\};\s*result:\s*string\s*\}/);
+  assert.ok(commands.includes('game_route_select'));
+  assert.match(bridge, /game_route_select:\s*\{\s*args:\s*\{\s*world:\s*string\s*\};\s*result:\s*string\s*\}/);
+  assert.ok(commands.includes('game_route_status'));
+  assert.match(bridge, /game_route_status:\s*\{\s*args:\s*\{\s*world:\s*string\s*\};\s*result:\s*NativeGameRouteStatus\s*\}/);
   assert.ok(commands.includes('hosting_contribution_get'));
   assert.ok(commands.includes('hosting_contribution_set'));
   assert.match(bridge, /hosting_contribution_get:\s*\{\s*args:\s*\{\s*world:\s*string\s*\}/);
-  assert.match(bridge, /hosting_contribution_set:\s*\{\s*args:\s*\{\s*world:\s*string;\s*heapMib:\s*number\s*\}/);
+  assert.match(bridge, /hosting_contribution_set:\s*\{\s*args:\s*\{\s*world:\s*string;\s*heapMib:\s*number;\s*cpuMillicores\?:\s*number\s*\}/);
   assert.deepEqual(new Set(typed), new Set(commands));
   assert.equal(new Set(typed).size, typed.length, 'No duplicate command definitions');
 });
@@ -117,12 +135,13 @@ test('native responsiveness guards prevent horizontal scrollers and min-window r
   const [styles, player, workflow] = await Promise.all([
     source('../../src/style.css'),
     source('../../src/player-experience.css'),
-    source('../../../../.github/workflows/svelte-candidate-native-gui.yml'),
+    source('../scripts/local-native-acceptance.sh'),
   ]);
   assert.ok(styles.includes('overflow-x: hidden;'), 'world-detail must not force page-width overflow');
   assert.ok(player.includes('overflow-wrap: anywhere;'), 'paths and IDs must be allowed to wrap');
   assert.match(player, /flex-wrap: wrap;/);
   assert.ok(workflow.includes('visual-window-acceptance.py'));
+  assert.ok(workflow.includes('visual-window-acceptance.py 240 positive'), 'visual acceptance must reuse the isolated positive profile');
 });
 
 test('candidate Diagnostics navigation is visible despite the legacy wizard rule', async () => {
@@ -218,12 +237,12 @@ test('Svelte Import World owns native form submission without implicit EULA or d
 test('deliberately broken Svelte entry must retain classic watchdog and use a separate Tauri package override', async () => {
   const [badOverlay, nativeWorkflow] = await Promise.all([
     source('../tauri.candidate.broken.conf.json'),
-    source('../../../../.github/workflows/svelte-candidate-native-gui.yml'),
+    source('../scripts/local-native-acceptance.sh'),
   ]);
   assert.deepEqual(JSON.parse(badOverlay), {build: {frontendDist: '../frontend/broken-dist'}});
   assert.ok(nativeWorkflow.includes('required-entry-deliberately-missing.js'));
   assert.ok(nativeWorkflow.includes('svelte-broken-installed'));
-  assert.ok(nativeWorkflow.includes('svelte-evidence/broken-bootstrap/last-state.json'));
+  assert.ok(nativeWorkflow.includes('$artifacts/broken-bootstrap/last-state.json'));
   assert.ok(nativeWorkflow.includes("state['startup'] == 'failed'"));
   assert.ok(nativeWorkflow.includes("state['retryVisible']"));
 });
@@ -347,7 +366,7 @@ test('Svelte invite dialog owns signed creation without duplicate legacy calls o
 
 test('Svelte World-ID hint never impersonates signed membership or issues duplicate legacy actions', async () => {
   const [join, app, root] = await Promise.all([
-    source('../src/components/JoinWorldView.svelte'),
+    source('../src/components/DiscoveryView.svelte'),
     source('../../src/app.js'),
     source('../src/App.svelte'),
   ]);
@@ -367,9 +386,9 @@ test('World ID lookup preserves actual Rust signed discovery and capture-phase l
     source('../scripts/visual-window-acceptance.py'),
   ]);
   assert.ok(controller.includes('window.__swarmcraftSvelteDiscoveryOwned === true) return'));
-  assert.ok(controller.includes("await call('discovery_resolve', { world })"), 'Shipping lookup is retained');
+  assert.ok(controller.includes("call('discovery_resolve', { world })"), 'Shipping lookup is retained');
   assert.ok(discovery.includes("nativeBridge().invoke('discovery_resolve', { world })"), 'Svelte performs a real lookup');
-  assert.ok(script.includes('app.click("#joinPanel details.task-secondary summary")'));
+  assert.ok(script.includes('app.click("#discoverPanel details.task-secondary summary")'));
 });
 
 test('Svelte signed Leave World remains a deliberate confirmation and never double-invokes Rust', async () => {
@@ -436,7 +455,7 @@ test('Svelte identity diagnostics use genuine typed Rust IPC without duplicate l
 test('native visual failures emit only stage, class and allowlisted UI observations', async () => {
   const [script, workflow, regression] = await Promise.all([
     source('../scripts/visual-window-acceptance.py'),
-    source('../../../../.github/workflows/svelte-candidate-native-gui.yml'),
+    source('../scripts/local-native-acceptance.sh'),
     source('../scripts/test_visual_failure_evidence.py'),
   ]);
   assert.ok(script.includes("'failure.json'"));
@@ -560,6 +579,20 @@ test('Svelte native daemon start/stop are explicit commands with no legacy dupli
   assert.ok(view.includes("window.__swarmcraftAfterSvelteNetworkingChange('stopped')"));
   assert.ok(view.includes("boundedService(() => window.__swarmcraftAfterSvelteNetworkingChange!('started'))"),
     'Legacy view reconciliation must also be bounded after a real native start');
+  const change = view.slice(view.indexOf('async function changeNetworking('), view.indexOf('async function startNetworking('));
+  for (const [before, after, message] of [
+    ["serviceMessage = '';", "typeof window.__swarmcraftAfterSvelteNetworkingChange",
+      'A new attempt must clear the previous success even before input validation'],
+    ["await connectivityController.refresh();", "serviceMessage = 'Networking started.",
+      'Start success must follow reconciliation'],
+    ["await window.__swarmcraftAfterSvelteNetworkingChange('stopped')", "serviceMessage = 'Desktop networking stopped.",
+      'Stop success must follow reconciliation'],
+  ]) {
+    assert.ok(change.includes(before) && change.includes(after) &&
+      change.indexOf(before) < change.indexOf(after), message);
+  }
+  assert.match(change, /\} catch \{\s*serviceMessage = '';/,
+    'A failed reconciliation must not retain a success notice');
   assert.ok(view.includes('connectivityController.invalidate('));
   assert.ok(root.includes('window.__swarmcraftSvelteNetworkingOwned = true;'));
   assert.ok(root.includes('window.__swarmcraftSvelteNetworkingOwned = previousNetworkingOwner;'));
@@ -685,6 +718,7 @@ test('Svelte host-readiness is native Rust-only, bounded, and cannot invent a sa
   assert.ok(view.includes("nativeBridge().invoke('host_readiness', { world })"));
   assert.ok(bridge.includes("host_readiness: { args: { world: string }; result: string }"));
   assert.ok(view.includes('data-native-readiness-phase={$readinessState.phase}'));
+  assert.ok(view.includes('data-native-readiness-world={$readinessState.world}'));
   assert.ok(view.includes('data-native-readiness-verified-count={$readinessState.verifiedReadCount}'));
   assert.ok(view.includes('{$readinessState.title}'));
   assert.ok(view.includes('{$readinessState.detail}'));
@@ -704,7 +738,23 @@ test('Svelte host-readiness is native Rust-only, bounded, and cannot invent a sa
     'Never expose arbitrary Rust errors, private peer addresses or paths');
   assert.ok(native.includes("mark_stage('native-svelte-host-readiness')"));
   assert.ok(native.includes('readinessNativeConfirmed:'));
+  assert.ok(native.includes('panel.dataset.nativeReadinessWorld === world'));
   assert.ok(native.includes('readinessNoFalseGreen:'));
   assert.ok(native.includes("'readinessNativeConfirmed'"));
   assert.ok(native.includes("'readinessNoFalseGreen'"));
+});
+
+test('both frontends display the same Rust role facts without creating a role grant', async () => {
+  const [legacy, candidate, controller, cli] = await Promise.all([
+    source('../../src/index.html'), source('../src/components/WorldsView.svelte'),
+    source('../../src/app.js'), source('../../../../crates/swarm-cli/src/main.rs'),
+  ]);
+  const fields = text => [...text.matchAll(/data-local-role-field="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(fields(candidate), fields(legacy));
+  assert.equal(fields(legacy).length, 9);
+  for (const field of fields(legacy)) {
+    assert.ok(candidate.includes("selectedEntry?.status['" + field + "'] || 'Not verified'"));
+    assert.ok(cli.includes(field));
+  }
+  assert.ok(controller.includes("field.textContent = world.status[field.dataset.localRoleField] || 'Not verified'"));
 });

@@ -4,10 +4,13 @@ use futures::StreamExt;
 use libp2p::{
     connection_limits, identify,
     identity::Keypair,
-    kad::{self, store::MemoryStore},
+    kad::{
+        self,
+        store::{MemoryStore, MemoryStoreConfig, RecordStore},
+    },
     mdns, noise, ping,
     request_response::{self, cbor, ProtocolSupport},
-    swarm::{dial_opts::DialOpts, ConnectionId, NetworkBehaviour, SwarmEvent},
+    swarm::{behaviour::toggle::Toggle, dial_opts::DialOpts, ConnectionId, NetworkBehaviour, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId as TransportPeerId, StreamProtocol, Swarm, SwarmBuilder,
 };
 use rand_core::{OsRng, RngCore};
@@ -22,7 +25,6 @@ use tracing::{debug, warn};
 use crate::{
     admission::{
         application_connection_allowed, auth_challenge_expired, discovery_connection_limits, AdmissionController,
-        AUTH_CHALLENGE_TIMEOUT,
     },
     build_peer_hello_proof, verify_peer_hello, verify_peer_hello_proof, WireRequest, WireResponse, BOOTSTRAP_ENV,
 };
@@ -31,6 +33,28 @@ pub const DISCOVERY_WIRE_PROTOCOL: &str = "/swarmcraft/discovery/1";
 const PUBLIC_DIRECTORY_KEY: &[u8] = b"swarmcraft/discovery/public/v1";
 const WORLD_KEY_PREFIX: &[u8] = b"swarmcraft/discovery/world/v1\0";
 const FRIEND_KEY_PREFIX: &[u8] = b"swarmcraft/discovery/friend/v2\0";
+// A peer can settle its duplicate connections after our first challenge
+// arrives. Retry with a fresh nonce, inside the original ten-second
+// authentication deadline and below the unauthenticated request budget.
+const AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_AUTH_CHALLENGE_ATTEMPTS: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct PendingDiscoveryChallenge {
+    connection: ConnectionId,
+    nonce: [u8; 32],
+    started: Instant,
+    last_sent: Instant,
+    attempts: u8,
+}
+
+impl PendingDiscoveryChallenge {
+    fn retry_due(&self, now: Instant) -> bool {
+        !auth_challenge_expired(self.started, now)
+            && self.attempts < MAX_AUTH_CHALLENGE_ATTEMPTS
+            && now.saturating_duration_since(self.last_sent) >= AUTH_RETRY_INTERVAL
+    }
+}
 
 // libp2p-swarm-derive 0.36.0 emits unreachable code for an uninhabited
 // connection_limits event on Rust 1.100. Only the generated behaviour lives
@@ -42,12 +66,15 @@ mod generated_behaviour {
 
     #[derive(NetworkBehaviour)]
     pub(super) struct DiscoveryBehaviour {
+        // Derived behaviours admit connections in declaration order. The
+        // limits gate must run before request-response preloads its handler;
+        // otherwise a rejected duplicate leaves phantom connection state.
+        pub(super) limits: connection_limits::Behaviour,
         pub(super) request_response: cbor::Behaviour<WireRequest, WireResponse>,
-        pub(super) mdns: mdns::tokio::Behaviour,
+        pub(super) mdns: Toggle<mdns::tokio::Behaviour>,
         pub(super) identify: identify::Behaviour,
         pub(super) ping: ping::Behaviour,
         pub(super) kad: kad::Behaviour<MemoryStore>,
-        pub(super) limits: connection_limits::Behaviour,
     }
 }
 use generated_behaviour::{DiscoveryBehaviour, DiscoveryBehaviourEvent};
@@ -106,17 +133,35 @@ pub struct DiscoveryNode {
     local_hello: PeerHelloV1,
     application_signing_key: SigningKey,
     authenticated: HashMap<TransportPeerId, (PeerId, ConnectionId)>,
-    pending_challenges: HashMap<TransportPeerId, (ConnectionId, [u8; 32], Instant)>,
+    pending_challenges: HashMap<TransportPeerId, PendingDiscoveryChallenge>,
     active_connections: HashMap<TransportPeerId, ConnectionId>,
     established_connections: HashMap<TransportPeerId, HashSet<ConnectionId>>,
     connection_directions: HashMap<TransportPeerId, HashMap<ConnectionId, bool>>,
     connection_counts: HashMap<TransportPeerId, usize>,
     pending_dials: HashSet<TransportPeerId>,
     admission: AdmissionController,
+    locator_only: bool,
 }
 
 impl DiscoveryNode {
     pub fn new(transport_key: Keypair, local_hello: PeerHelloV1, application_signing_key: SigningKey) -> Result<Self> {
+        Self::with_mode(transport_key, local_hello, application_signing_key, false)
+    }
+
+    pub(crate) fn new_locator(
+        transport_key: Keypair,
+        local_hello: PeerHelloV1,
+        application_signing_key: SigningKey,
+    ) -> Result<Self> {
+        Self::with_mode(transport_key, local_hello, application_signing_key, true)
+    }
+
+    fn with_mode(
+        transport_key: Keypair,
+        local_hello: PeerHelloV1,
+        application_signing_key: SigningKey,
+        locator_only: bool,
+    ) -> Result<Self> {
         verify_peer_hello(&local_hello).context("local discovery PeerHello must be valid")?;
         let local_peer = transport_key.public().to_peer_id();
         let self_test =
@@ -129,13 +174,47 @@ impl DiscoveryNode {
                 .with_request_timeout(Duration::from_secs(15))
                 .with_max_concurrent_streams(64),
         );
-        let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer)
-            .context("failed to initialize discovery mDNS")?;
+        let mdns_enabled = if locator_only {
+            false
+        } else {
+            match env::var("SWARMCRAFT_DISCOVERY_MDNS").as_deref() {
+                Ok("0") => false,
+                Ok("1") | Err(env::VarError::NotPresent) => true,
+                _ => return Err(anyhow!("SWARMCRAFT_DISCOVERY_MDNS must be 0 or 1")),
+            }
+        };
+        let mdns = if !mdns_enabled {
+            None
+        } else {
+            Some(
+                mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer)
+                    .context("failed to initialize discovery mDNS")?,
+            )
+        };
         let identify =
             identify::Behaviour::new(identify::Config::new(DISCOVERY_WIRE_PROTOCOL.to_owned(), transport_key.public()));
         let mut kad_config = kad::Config::default();
         kad_config.set_query_timeout(Duration::from_secs(15));
-        let mut kad = kad::Behaviour::with_config(local_peer, MemoryStore::new(local_peer), kad_config);
+        // Locator entries expire after ten minutes. Republish bounded
+        // provider hints periodically even when the local signed world
+        // configuration has not changed (including after locator restart).
+        kad_config.set_provider_publication_interval(Some(Duration::from_secs(60)));
+        let store = if locator_only {
+            kad_config.set_record_filtering(kad::StoreInserts::FilterBoth);
+            kad_config.set_provider_record_ttl(Some(Duration::from_secs(10 * 60)));
+            MemoryStore::with_config(
+                local_peer,
+                MemoryStoreConfig {
+                    max_records: 0,
+                    max_value_bytes: 0,
+                    max_providers_per_key: 20,
+                    max_provided_keys: 1024,
+                },
+            )
+        } else {
+            MemoryStore::new(local_peer)
+        };
+        let mut kad = kad::Behaviour::with_config(local_peer, store, kad_config);
         kad.set_mode(Some(kad::Mode::Server));
 
         let swarm = SwarmBuilder::with_existing_identity(transport_key)
@@ -145,7 +224,7 @@ impl DiscoveryNode {
             .with_dns()?
             .with_behaviour(move |_| DiscoveryBehaviour {
                 request_response,
-                mdns,
+                mdns: Toggle::from(mdns),
                 identify,
                 ping: ping::Behaviour::default(),
                 kad,
@@ -165,9 +244,32 @@ impl DiscoveryNode {
             connection_counts: HashMap::new(),
             pending_dials: HashSet::new(),
             admission: AdmissionController::new(),
+            locator_only,
         };
-        node.configure_from_environment()?;
+        if !locator_only {
+            node.configure_from_environment()?;
+        }
         Ok(node)
+    }
+
+    pub(crate) fn add_locator_external_address(&mut self, address: Multiaddr) -> Result<()> {
+        if !self.locator_only {
+            return Err(anyhow!("explicit locator advertisement requires locator-only service"));
+        }
+        self.swarm.add_external_address(address);
+        Ok(())
+    }
+
+    /// Publish the address of an actual bound listener for explicit
+    /// discovery providers. Only locators, never game routes or authority.
+    pub fn advertise_local_listener(&mut self, address: Multiaddr) -> Result<Multiaddr> {
+        crate::infrastructure::validate_endpoint(&address, false, false)?;
+        if !self.swarm.listeners().any(|listener| listener == &address) {
+            return Err(anyhow!("discovery address is not an active local listener"));
+        }
+        let address = address.with(libp2p::multiaddr::Protocol::P2p(self.local_transport_peer_id()));
+        self.swarm.add_external_address(address.clone());
+        Ok(address)
     }
 
     pub fn local_transport_peer_id(&self) -> TransportPeerId {
@@ -333,14 +435,17 @@ impl DiscoveryNode {
 
     pub async fn next_event(&mut self) -> Result<DiscoveryNetworkEvent> {
         loop {
-            self.expire_stale_auth_challenges();
-            let event = match tokio::time::timeout(AUTH_CHALLENGE_TIMEOUT, self.swarm.select_next_some()).await {
+            self.drive_auth_challenges();
+            let event = match tokio::time::timeout(AUTH_RETRY_INTERVAL, self.swarm.select_next_some()).await {
                 Ok(event) => event,
                 Err(_) => continue,
             };
-            self.expire_stale_auth_challenges();
+            self.drive_auth_challenges();
             match event {
                 SwarmEvent::NewListenAddr { address, .. } => return Ok(DiscoveryNetworkEvent::Listening { address }),
+                SwarmEvent::ListenerError { .. } | SwarmEvent::ListenerClosed { .. } if self.locator_only => {
+                    return Err(anyhow!("locator listener stopped"));
+                }
                 SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
                     self.pending_dials.remove(&peer_id);
                     let connection_is_dialer = endpoint.is_dialer();
@@ -407,7 +512,7 @@ impl DiscoveryNode {
                                 if self
                                     .pending_challenges
                                     .get(&peer_id)
-                                    .is_some_and(|(challenge_connection, _, _)| *challenge_connection == active)
+                                    .is_some_and(|challenge| challenge.connection == active)
                                 {
                                     self.pending_challenges.remove(&peer_id);
                                 }
@@ -470,7 +575,7 @@ impl DiscoveryNode {
                     if self
                         .pending_challenges
                         .get(&peer_id)
-                        .is_some_and(|(challenge_connection, _, _)| *challenge_connection == connection_id)
+                        .is_some_and(|challenge| challenge.connection == connection_id)
                     {
                         self.pending_challenges.remove(&peer_id);
                     }
@@ -629,9 +734,7 @@ impl DiscoveryNode {
                                         .send_request(&peer, WireRequest::HelloProof(Box::new(proof)));
                                 }
                                 WireRequest::HelloProof(proof) => {
-                                    let Some((challenge_connection, expected_challenge, _issued_at)) =
-                                        self.pending_challenges.remove(&peer)
-                                    else {
+                                    let Some(challenge) = self.pending_challenges.get(&peer).copied() else {
                                         let _ = self.respond(
                                             channel,
                                             WireResponse::Error {
@@ -641,7 +744,9 @@ impl DiscoveryNode {
                                         );
                                         continue;
                                     };
-                                    if challenge_connection != connection_id
+                                    if challenge.connection != connection_id
+                                        || proof.challenge != challenge.nonce
+                                        || auth_challenge_expired(challenge.started, Instant::now())
                                         || self
                                             .active_connections
                                             .get(&peer)
@@ -659,11 +764,12 @@ impl DiscoveryNode {
                                     }
                                     match verify_peer_hello_proof(
                                         &proof,
-                                        expected_challenge,
+                                        challenge.nonce,
                                         &peer,
                                         self.swarm.local_peer_id(),
                                     ) {
                                         Ok(()) => {
+                                            self.pending_challenges.remove(&peer);
                                             self.authenticated.insert(peer, (proof.hello.peer_id, connection_id));
                                             if let Err(error) = self.respond(
                                                 channel,
@@ -766,6 +872,18 @@ impl DiscoveryNode {
                     }
                     _ => {}
                 },
+                SwarmEvent::Behaviour(DiscoveryBehaviourEvent::Kad(kad::Event::InboundRequest {
+                    request: kad::InboundRequest::AddProvider { record: Some(record) },
+                })) if self.locator_only => {
+                    // DHT provider claims are untrusted locator hints only.
+                    // Actual signed announcement and quorum are checked by clients.
+                    if locator_provider_key(record.key.as_ref())
+                        && record.addresses.len() <= 8
+                        && record.addresses.iter().all(|address| address.to_vec().len() <= 512)
+                    {
+                        let _ = self.swarm.behaviour_mut().kad.store_mut().add_provider(record);
+                    }
+                }
                 SwarmEvent::Behaviour(DiscoveryBehaviourEvent::Ping(_))
                 | SwarmEvent::Behaviour(DiscoveryBehaviourEvent::Identify(_))
                 | SwarmEvent::Behaviour(DiscoveryBehaviourEvent::Kad(_)) => {}
@@ -787,10 +905,7 @@ impl DiscoveryNode {
             .authenticated
             .get(&peer)
             .is_some_and(|(_, authenticated_connection)| *authenticated_connection == connection_id)
-            || self
-                .pending_challenges
-                .get(&peer)
-                .is_some_and(|(challenge_connection, _, _)| *challenge_connection == connection_id)
+            || self.pending_challenges.get(&peer).is_some_and(|challenge| challenge.connection == connection_id)
         {
             return Ok(());
         }
@@ -801,18 +916,28 @@ impl DiscoveryNode {
         let mut challenge = [0_u8; 32];
         OsRng.fill_bytes(&mut challenge);
         self.authenticated.remove(&peer);
-        self.pending_challenges.insert(peer, (connection_id, challenge, Instant::now()));
+        let now = Instant::now();
+        self.pending_challenges.insert(
+            peer,
+            PendingDiscoveryChallenge {
+                connection: connection_id,
+                nonce: challenge,
+                started: now,
+                last_sent: now,
+                attempts: 1,
+            },
+        );
         self.swarm.behaviour_mut().request_response.send_request(&peer, WireRequest::HelloChallenge { challenge });
         Ok(())
     }
 
-    fn expire_stale_auth_challenges(&mut self) {
+    fn drive_auth_challenges(&mut self) {
         let now = Instant::now();
         let stale = self
             .pending_challenges
             .iter()
-            .filter_map(|(peer, (connection_id, _, issued_at))| {
-                auth_challenge_expired(*issued_at, now).then_some((*peer, *connection_id))
+            .filter_map(|(peer, challenge)| {
+                auth_challenge_expired(challenge.started, now).then_some((*peer, challenge.connection))
             })
             .collect::<Vec<_>>();
         for (peer, connection_id) in stale {
@@ -824,7 +949,30 @@ impl DiscoveryNode {
             let _ = self.swarm.close_connection(connection_id);
             warn!(transport_peer = %peer, %connection_id, "discovery authentication challenge expired; closing silent connection");
         }
+        for (peer, challenge) in &mut self.pending_challenges {
+            if !challenge.retry_due(now)
+                || self.active_connections.get(peer) != Some(&challenge.connection)
+                || self.connection_counts.get(peer).copied() != Some(1)
+            {
+                continue;
+            }
+            // Replaced nonces and wrong-connection proofs never consume the
+            // current challenge. All retries stay inside its original deadline.
+            OsRng.fill_bytes(&mut challenge.nonce);
+            challenge.attempts += 1;
+            challenge.last_sent = now;
+            self.swarm
+                .behaviour_mut()
+                .request_response
+                .send_request(peer, WireRequest::HelloChallenge { challenge: challenge.nonce });
+        }
     }
+}
+
+fn locator_provider_key(key: &[u8]) -> bool {
+    key == PUBLIC_DIRECTORY_KEY
+        || (key.starts_with(WORLD_KEY_PREFIX) && key.len() == WORLD_KEY_PREFIX.len() + 32)
+        || (key.starts_with(FRIEND_KEY_PREFIX) && key.len() == FRIEND_KEY_PREFIX.len() + 64)
 }
 
 pub fn public_directory_key() -> kad::RecordKey {
@@ -872,8 +1020,8 @@ fn transport_peer_from_address(address: &Multiaddr) -> Option<TransportPeerId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
+    use ed25519_dalek::{Signer, SigningKey};
+    use getrandom::{rand_core::UnwrapErr, SysRng};
     use swarm_protocol::{peer_id_from_public_key, PeerHelloV1};
 
     #[test]
@@ -899,6 +1047,57 @@ mod tests {
             nonce: [0; 32],
             signature: vec![0; 64],
         };
-        assert!(DiscoveryNode::new(Keypair::generate_ed25519(), hello, SigningKey::generate(&mut OsRng)).is_err());
+        assert!(DiscoveryNode::new(Keypair::generate_ed25519(), hello, SigningKey::generate(&mut UnwrapErr(SysRng)))
+            .is_err());
+    }
+
+    #[test]
+    fn discovery_auth_retries_are_bounded_by_original_deadline() {
+        let started = Instant::now();
+        let mut challenge = PendingDiscoveryChallenge {
+            connection: ConnectionId::new_unchecked(7),
+            nonce: [1; 32],
+            started,
+            last_sent: started,
+            attempts: 1,
+        };
+        assert!(!challenge.retry_due(started));
+        assert!(challenge.retry_due(started + AUTH_RETRY_INTERVAL));
+        challenge.last_sent = started + AUTH_RETRY_INTERVAL;
+        challenge.attempts += 1;
+        assert!(!challenge.retry_due(challenge.last_sent));
+        assert!(challenge.retry_due(started + AUTH_RETRY_INTERVAL * 2));
+        challenge.attempts = MAX_AUTH_CHALLENGE_ATTEMPTS;
+        assert!(!challenge.retry_due(started + AUTH_RETRY_INTERVAL * 3));
+        challenge.attempts = 1;
+        assert!(!challenge.retry_due(started + crate::admission::AUTH_CHALLENGE_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn denied_connection_does_not_preload_request_response_state() {
+        let key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let public_key = key.verifying_key().to_bytes();
+        let mut hello = PeerHelloV1 {
+            peer_id: peer_id_from_public_key(&public_key),
+            public_key,
+            protocol_versions: vec![PROTOCOL_VERSION],
+            capabilities: vec!["discovery-v1".into()],
+            nonce: [0; 32],
+            signature: Vec::new(),
+        };
+        hello.signature = key.sign(&hello.signing_bytes().unwrap()).to_bytes().to_vec();
+        let mut node = DiscoveryNode::new(Keypair::generate_ed25519(), hello, key).unwrap();
+        let behaviour = node.swarm.behaviour_mut();
+        // Force admission denial deterministically, without needing to race
+        // several real duplicate connections against the QUIC event loop.
+        behaviour.limits = connection_limits::Behaviour::new(
+            connection_limits::ConnectionLimits::default().with_max_established_per_peer(Some(0)),
+        );
+        let remote = Keypair::generate_ed25519().public().to_peer_id();
+        let address: Multiaddr = "/ip4/127.0.0.1/udp/40000/quic-v1".parse().unwrap();
+        assert!(behaviour
+            .handle_established_inbound_connection(ConnectionId::new_unchecked(1), remote, &address, &address)
+            .is_err());
+        assert!(!behaviour.request_response.is_connected(&remote));
     }
 }
