@@ -717,7 +717,20 @@ fn copy_verified_blob(
 ) -> Result<(), StorageError> {
     let destination = blob_path(canonical, world, blob);
     if canonical_file_exists(&destination)? {
-        return canonical.verify_blob_streaming(world, blob);
+        // A previous streaming rename can have succeeded before its
+        // directory synchronization failed. A readable, matching payload
+        // is not yet a durable prerequisite for a canonical manifest.
+        // Re-confirm the bytes and namespace without allocating the blob
+        // in memory, rewriting it or requiring more quota.
+        canonical.verify_blob_streaming(world, blob)?;
+        #[cfg(windows)]
+        let file = fs::OpenOptions::new().write(true).open(&destination);
+        #[cfg(not(windows))]
+        let file = fs::File::open(&destination);
+        file.and_then(|file| file.sync_all()).map_err(|error| io_error(&destination, error))?;
+        let parent = destination.parent().ok_or(StorageError::WorldMetadataMismatch)?;
+        crate::transaction::sync_parent(parent)?;
+        return crate::transaction::sync_parent(&canonical.world_dir(world));
     }
     let source = blob_path(isolated, world, blob);
     if !canonical_file_exists(&source)? {
@@ -739,10 +752,65 @@ fn copy_verified_blob(
         output.sync_all().map_err(|error| io_error(&temporary, error))?;
         drop(output);
         durable_rename_new(&temporary, &destination)?;
+        crate::transaction::sync_parent(&canonical.world_dir(world))?;
         canonical.verify_blob_streaming(world, blob)
     })();
     if result.is_err() {
         let _ = durable_remove(&temporary);
     }
     result
+}
+
+#[cfg(test)]
+mod blob_durability_tests {
+    use super::*;
+    use crate::transaction::fail_next_directory_sync_for_test;
+
+    #[test]
+    fn visible_replay_blob_requires_successful_sync_before_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = Storage::open(temp.path().join("canonical")).unwrap();
+        let isolated = Storage::open(temp.path().join("isolated")).unwrap();
+        let world = WorldId([0x42; 32]);
+        let blob = isolated.put_blob(world, b"verified isolated replay bytes").unwrap();
+        let destination = blob_path(&canonical, world, &blob);
+        let directory = destination.parent().unwrap();
+        fs::create_dir_all(directory).unwrap();
+
+        // Inject the failure after the streaming rename is visible.
+        fail_next_directory_sync_for_test(directory);
+        assert!(copy_verified_blob(&canonical, &isolated, world, &blob).is_err());
+        assert!(canonical_file_exists(&destination).unwrap());
+        canonical.verify_blob_streaming(world, &blob).unwrap();
+        let retained = fs::read(&destination).unwrap();
+
+        // Reusing the visible blob must not skip the same sync boundary.
+        fail_next_directory_sync_for_test(directory);
+        assert!(copy_verified_blob(&canonical, &isolated, world, &blob).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), retained);
+
+        // Confirm the enclosing namespace as well as the blob directory.
+        fail_next_directory_sync_for_test(&canonical.world_dir(world));
+        assert!(copy_verified_blob(&canonical, &isolated, world, &blob).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), retained);
+
+        copy_verified_blob(&canonical, &isolated, world, &blob).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), retained);
+        isolated.verify_blob_streaming(world, &blob).unwrap();
+    }
+
+    #[test]
+    fn corrupt_existing_replay_blob_is_not_replaced_by_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = Storage::open(temp.path().join("canonical")).unwrap();
+        let isolated = Storage::open(temp.path().join("isolated")).unwrap();
+        let world = WorldId([0x43; 32]);
+        let blob = isolated.put_blob(world, b"verified replay bytes").unwrap();
+        let destination = blob_path(&canonical, world, &blob);
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::write(&destination, b"corrupt").unwrap();
+        assert!(copy_verified_blob(&canonical, &isolated, world, &blob).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"corrupt");
+        isolated.verify_blob_streaming(world, &blob).unwrap();
+    }
 }
