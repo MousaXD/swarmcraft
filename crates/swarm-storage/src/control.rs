@@ -1,5 +1,8 @@
 use crate::{
-    transaction::{canonical_file_exists, durable_atomic_write, durable_remove, io_error, read_canonical_file},
+    transaction::{
+        canonical_file_exists, durable_atomic_write, durable_remove, durable_write_exact_or_absent, io_error,
+        read_canonical_file,
+    },
     CanonicalSnapshotHeadV1, CanonicalSnapshotRefV1, Storage, StorageError,
 };
 use serde::{Deserialize, Serialize};
@@ -673,14 +676,7 @@ impl Storage {
     /// Serialize immutable historical publication with the existing world
     /// transaction lock. Archive files are never inputs to live control reads.
     pub(crate) fn archive_history_locked(&self, world: WorldId, name: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        let path = self.history_path(world, name)?;
-        if canonical_file_exists(&path)? {
-            if read_canonical_file(&path)? != bytes {
-                return Err(StorageError::WorldMetadataMismatch);
-            }
-            return Ok(());
-        }
-        durable_atomic_write(&path, bytes)
+        durable_write_exact_or_absent(&self.history_path(world, name)?, bytes)
     }
 
     pub(crate) fn read_history_locked(&self, world: WorldId, name: &str) -> Result<Option<Vec<u8>>, StorageError> {
@@ -1184,8 +1180,11 @@ impl Storage {
         // A stable record and exact commit marker survive a crash even if
         // the final membership replaces the admission before the epoch.
         // No retargeting is allowed after this boundary.
-        write_exact_or_absent(&self.control_path(world, FIRST_CONTACT_REPLAY), &postcard::to_allocvec(&staged)?)?;
-        write_exact_or_absent(
+        durable_write_exact_or_absent(
+            &self.control_path(world, FIRST_CONTACT_REPLAY),
+            &postcard::to_allocvec(&staged)?,
+        )?;
+        durable_write_exact_or_absent(
             &self.control_path(world, FIRST_CONTACT_PUBLICATION),
             &postcard::to_allocvec(&staged.commitment()?)?,
         )?;
@@ -1238,11 +1237,14 @@ impl Storage {
         }
         let recovery_path = self.control_path(world, "recovery-certificate.postcard");
         if epoch.mode == EpochMode::Recovery {
-            write_exact_or_absent(&recovery_path, &final_recovery.ok_or(StorageError::WorldMetadataMismatch)?)?;
+            durable_write_exact_or_absent(&recovery_path, &final_recovery.ok_or(StorageError::WorldMetadataMismatch)?)?;
         } else if canonical_file_exists(&recovery_path)? {
             return Err(StorageError::WorldMetadataMismatch);
         }
-        write_exact_or_absent(&self.control_path(world, "world-config.postcard"), &postcard::to_allocvec(config)?)?;
+        durable_write_exact_or_absent(
+            &self.control_path(world, "world-config.postcard"),
+            &postcard::to_allocvec(config)?,
+        )?;
         if let Some(certificate) = proof.membership_certificates.last() {
             durable_atomic_write(
                 &self.control_path(world, "membership-certificate.postcard"),
@@ -1275,16 +1277,6 @@ impl Storage {
     fn control_path(&self, world: WorldId, name: &str) -> PathBuf {
         self.world_dir(world).join("metadata").join(name)
     }
-}
-
-fn write_exact_or_absent(path: &std::path::Path, bytes: &[u8]) -> Result<(), StorageError> {
-    if canonical_file_exists(path)? {
-        if read_canonical_file(path)? != bytes {
-            return Err(StorageError::WorldMetadataMismatch);
-        }
-        return Ok(());
-    }
-    durable_atomic_write(path, bytes)
 }
 
 pub(crate) fn transfer_history_name(record: &AuthorityTransferV1, phase: TransferPhase) -> String {

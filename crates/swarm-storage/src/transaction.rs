@@ -110,6 +110,54 @@ pub(crate) fn durable_atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Stor
     sync_parent(parent)
 }
 
+/// Publish immutable exact bytes under the caller's canonical world lock.
+/// An archive already visible after a failed sync is not yet evidence that
+/// the old live record can be retired. Recheck and synchronize that exact
+/// file and its directory on retry, including the directory's own name.
+/// Never repair conflicting bytes by overwriting historical evidence.
+pub(crate) fn durable_write_exact_or_absent(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    durable_write_exact_or_absent_with_sync(path, bytes, sync_parent)
+}
+
+fn durable_write_exact_or_absent_with_sync(
+    path: &Path,
+    bytes: &[u8],
+    mut sync_directory: impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    let parent = path.parent().ok_or(StorageError::WorldMetadataMismatch)?;
+    match fs::symlink_metadata(parent) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(StorageError::SymlinkUnsupported(parent.to_path_buf()));
+        }
+        Ok(metadata) if !metadata.is_dir() => return Err(StorageError::WorldMetadataMismatch),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(parent, error)),
+    }
+    if canonical_file_exists(path)? {
+        if read_canonical_file(path)? != bytes {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        // A legacy create-once writer may have failed before syncing its
+        // exact contents. Confirm file durability as well as the name.
+        #[cfg(windows)]
+        let file = OpenOptions::new().write(true).open(path);
+        #[cfg(not(windows))]
+        let file = File::open(path);
+        file.and_then(|file| file.sync_all()).map_err(|error| io_error(path, error))?;
+    } else {
+        // The world lock serializes all supported writers of these names.
+        // Stage and sync the complete record before publishing it, rather
+        // than creating an empty/partial canonical history file.
+        durable_atomic_write(path, bytes)?;
+    }
+    sync_directory(parent)?;
+    if let Some(container) = parent.parent().filter(|path| !path.as_os_str().is_empty()) {
+        sync_directory(container)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn durable_create_once(path: &Path, bytes: &[u8]) -> Result<bool, StorageError> {
     let parent = path.parent().ok_or_else(|| StorageError::UnsafeRelativePath(path.to_string_lossy().into_owned()))?;
     fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
@@ -270,6 +318,96 @@ pub(crate) fn sync_parent(parent: &Path) -> Result<(), StorageError> {
 
 pub(crate) fn io_error(path: impl Into<PathBuf>, source: std::io::Error) -> StorageError {
     StorageError::Io { path: path.into(), source }
+}
+
+#[cfg(test)]
+mod immutable_history_tests {
+    use super::*;
+
+    #[test]
+    fn exact_archive_replay_propagates_each_sync_failure_without_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("metadata/history");
+        let path = parent.join("proof.postcard");
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(&path, b"exact historical bytes").unwrap();
+        // Model an interrupted prior archive write that is visible but
+        // has not completed its directory durability barrier.
+        for fail_at in [parent.clone(), parent.parent().unwrap().to_path_buf()] {
+            let mut attempted = Vec::new();
+            let result = durable_write_exact_or_absent_with_sync(&path, b"exact historical bytes", |directory| {
+                attempted.push(directory.to_path_buf());
+                if directory == fail_at {
+                    return Err(io_error(directory, std::io::Error::other("injected directory sync failure")));
+                }
+                sync_parent(directory)
+            });
+            assert!(matches!(result, Err(StorageError::Io { path, .. }) if path == fail_at));
+            assert_eq!(attempted.first(), Some(&parent));
+            assert_eq!(attempted.last(), Some(&fail_at));
+            assert_eq!(fs::read(&path).unwrap(), b"exact historical bytes");
+        }
+        durable_write_exact_or_absent(&path, b"exact historical bytes").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"exact historical bytes");
+    }
+
+    #[test]
+    fn newly_published_archive_sync_failure_is_resumable_without_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("metadata/history");
+        let path = parent.join("proof.postcard");
+        let result = durable_write_exact_or_absent_with_sync(&path, b"complete proof", |directory| {
+            if directory == parent.parent().unwrap() {
+                return Err(io_error(directory, std::io::Error::other("injected new namespace sync failure")));
+            }
+            sync_parent(directory)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"complete proof");
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        durable_write_exact_or_absent(&path, b"complete proof").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete proof");
+    }
+
+    #[test]
+    fn immutable_history_new_and_exact_replay_refuse_conflicting_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("metadata/history/proof.postcard");
+        durable_write_exact_or_absent(&path, b"proof").unwrap();
+        let original = fs::metadata(&path).unwrap();
+        durable_write_exact_or_absent(&path, b"proof").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(original.ino(), fs::metadata(&path).unwrap().ino());
+        }
+        assert_eq!(original.len(), 5);
+        assert!(matches!(durable_write_exact_or_absent(&path, b"conflict"), Err(StorageError::WorldMetadataMismatch)));
+        assert_eq!(fs::read(&path).unwrap(), b"proof");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn immutable_history_refuses_symlinked_namespace_and_entry() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let history = temp.path().join("history");
+        symlink(&outside, &history).unwrap();
+        let entry = history.join("proof.postcard");
+        assert!(matches!(durable_write_exact_or_absent(&entry, b"proof"),
+            Err(StorageError::SymlinkUnsupported(path)) if path == history));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_file(&history).unwrap();
+        fs::create_dir(&history).unwrap();
+        let outside_entry = outside.join("proof.postcard");
+        fs::write(&outside_entry, b"proof").unwrap();
+        symlink(&outside_entry, &entry).unwrap();
+        assert!(matches!(durable_write_exact_or_absent(&entry, b"proof"),
+            Err(StorageError::SymlinkUnsupported(path)) if path == entry));
+        assert_eq!(fs::read(&outside_entry).unwrap(), b"proof");
+    }
 }
 
 #[cfg(all(test, windows))]

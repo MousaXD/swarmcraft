@@ -1,6 +1,6 @@
 use crate::{
     transaction::{
-        canonical_file_exists, durable_atomic_write, durable_create_once, durable_remove, read_canonical_file,
+        canonical_file_exists, durable_atomic_write, durable_remove, durable_write_exact_or_absent, read_canonical_file,
     },
     Storage, StorageError,
 };
@@ -349,10 +349,7 @@ impl Storage {
             .world_dir(world)
             .join("metadata/membership-certificates")
             .join(format!("{:020}.postcard", certificate.proposal.proposed.sequence));
-        if !durable_create_once(&history_path, encoded)? && read_canonical_file(&history_path)? != encoded {
-            return Err(StorageError::WorldMetadataMismatch);
-        }
-        Ok(())
+        durable_write_exact_or_absent(&history_path, encoded)
     }
 
     /// Archive a fully signature/quorum-verified first-contact proof. The

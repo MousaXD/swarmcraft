@@ -303,6 +303,19 @@ not belong to a voter included in the competing certificate. This does not
 authorize a new vote, arbitrary conflict resolution, or takeover without a
 known certificate.
 
+Immutable authority and membership history now uses a shared exact-or-absent
+publication boundary. New archives are staged and synchronized before rename;
+an exact existing record is re-synchronized, including its enclosing directory
+and containing namespace, before a caller may replace or retire live state.
+An existing mismatched record or linked archive namespace is refused, not
+repaired by replacement. This also applies to first-contact publication's
+exact intent and prerequisite records. Membership certificate history no longer
+writes partial records directly to final archive names. The world lock
+serializes supported writers. On Unix the file and directory synchronization
+is explicit; Windows continues to use write-through rename and file flushing,
+not a claimed equivalent directory-fsync guarantee. Actual sudden-power-loss
+and native filesystem behavior remain separate qualification.
+
 Same-value higher-round votes now preserve the exact previous live promise
 in the existing content-addressed recovery-promise history before replacing
 it. The same world transaction holds through archive and replacement.

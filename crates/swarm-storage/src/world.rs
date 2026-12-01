@@ -1,5 +1,7 @@
 use crate::{
-    transaction::{canonical_file_exists, durable_atomic_write, durable_remove, read_canonical_file},
+    transaction::{
+        canonical_file_exists, durable_atomic_write, durable_remove, durable_write_exact_or_absent, read_canonical_file,
+    },
     Storage, StorageError,
 };
 use serde::{Deserialize, Serialize};
@@ -158,23 +160,11 @@ impl Storage {
         let path = self
             .world_protocol_path(record.world_id, &format!("membership-history/{}.postcard", record.record_hash()?));
         let bytes = postcard::to_allocvec(record)?;
-        if canonical_file_exists(&path)? {
-            if read_canonical_file(&path)? != bytes {
-                return Err(StorageError::WorldMetadataMismatch);
-            }
-        } else {
-            durable_atomic_write(&path, &bytes)?;
-        }
+        durable_write_exact_or_absent(&path, &bytes)?;
         // Keep the original signed record across same-voter epoch changes.
         if record.sequence == 0 && record.previous_membership_hash.is_none() {
             let genesis_path = self.world_protocol_path(record.world_id, "membership-genesis.postcard");
-            if canonical_file_exists(&genesis_path)? {
-                if read_canonical_file(&genesis_path)? != bytes {
-                    return Err(StorageError::WorldMetadataMismatch);
-                }
-            } else {
-                durable_atomic_write(&genesis_path, &bytes)?;
-            }
+            durable_write_exact_or_absent(&genesis_path, &bytes)?;
         }
         Ok(())
     }

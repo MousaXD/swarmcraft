@@ -344,11 +344,7 @@ impl Storage {
             return Err(StorageError::WorldMetadataMismatch);
         }
         let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
-        self.archive_history_locked(world, &format!("recovery-promise-{hash}.postcard"), &bytes)?;
-        // A previous attempt may have renamed the archive but failed its
-        // directory sync. Confirm the directory boundary even on exact
-        // archive replay before replacing or retiring the live promise.
-        crate::transaction::sync_parent(&self.control_path_v2(world, "authority-history"))
+        self.archive_history_locked(world, &format!("recovery-promise-{hash}.postcard"), &bytes)
     }
 
     /// WorldConfig authority transition rule:
