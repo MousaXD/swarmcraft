@@ -34,6 +34,9 @@ existing Cargo lock at `/tmp/swarmcraft-sabathon-cargo.lock` if shared.
 For a release, execute all applicable prior gates, not just these examples.
 Never attest unavailable, failed or skipped checks as passing.
 
+Release verification and its Debian fixture tests require `dpkg-deb`
+on the local verification machine.
+
 ```bash
 python3 scripts/check_workflow_policy.py
 python3 scripts/check_release_version.py

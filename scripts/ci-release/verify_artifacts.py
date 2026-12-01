@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tomllib
 import zipfile
 
@@ -51,6 +52,25 @@ def preview_package_names(version: str) -> dict[str, str]:
         "macos-x86_64": f"SwarmCraft_{version}_x86_64.dmg",
         "fabric": f"swarmcraft-fabric-{version}.jar",
     }
+
+
+def verify_debian_metadata(package: Path, version: str) -> None:
+    # Read control metadata only; never install or execute packaged code.
+    try:
+        text = subprocess.check_output(
+            ["dpkg-deb", "-f", str(package.resolve()), "Package", "Version", "Architecture"],
+            encoding="utf-8", timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        reject(f"cannot read Debian package metadata: {error}")
+    fields = {}
+    for line in text.splitlines():
+        name, _, value = line.partition(": ")
+        if name in fields or not value:
+            reject("ambiguous Debian package identity")
+        fields[name] = value
+    if fields != {"Package": "swarm-craft", "Version": version, "Architecture": "amd64"}:
+        reject("Debian package identity/version/architecture mismatch")
 
 
 def verify_fabric_metadata(package: Path, version: str) -> None:
@@ -215,7 +235,9 @@ def verify(source: Path, output: Path, channel: str, commit: str, version: str) 
 
         for package in packages:
             digest = verify_checksum(package, directory / f"{package.name}.sha256")
-            if platform == "fabric":
+            if platform == "linux" and package.suffix == ".deb":
+                verify_debian_metadata(package, version)
+            elif platform == "fabric":
                 verify_fabric_metadata(package, version)
             record = {
                 "platform": platform,

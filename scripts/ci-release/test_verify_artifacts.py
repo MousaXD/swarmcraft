@@ -11,6 +11,8 @@ import tomllib
 import unittest
 import zipfile
 
+from release_test_fixtures import make_debian
+
 MODULE = Path(__file__).with_name("verify_artifacts.py")
 spec = importlib.util.spec_from_file_location("verify_artifacts", MODULE)
 verify_artifacts = importlib.util.module_from_spec(spec)
@@ -46,11 +48,14 @@ class PublicationBoundaryTest(unittest.TestCase):
                 packages.append(f"SwarmCraft_{VERSION}_amd64.AppImage")
             for name in packages:
                 data = f"fixture:{platform}:{name}".encode()
-                (dest / name).write_bytes(data)
-                if platform == "fabric":
+                if name.endswith(".deb"):
+                    make_debian(dest / name, VERSION)
+                elif platform == "fabric":
                     with zipfile.ZipFile(dest / name, "w") as jar:
                         jar.writestr("fabric.mod.json", json.dumps(
                             {"id": "swarmcraft", "version": VERSION, "environment": "server"}))
+                else:
+                    (dest / name).write_bytes(data)
                 digest = verify_artifacts.sha256_file(dest / name)
                 # Both original artifact-manifest conventions are supported.
                 target = f"dist/{name}" if platform != "windows" else name
@@ -141,6 +146,36 @@ class PublicationBoundaryTest(unittest.TestCase):
         self.make_artifacts()
         with self.assertRaisesRegex(ValueError, "package version differs"):
             verify_artifacts.verify(self.source, self.out, "preview", SHA, "999.999.999")
+
+    def test_debian_internal_identity_required_in_both_channels(self):
+        for channel in ("preview", "production"):
+            self.source = self.base / channel
+            self.make_artifacts(channel)
+            folder = self.source / verify_artifacts.expected_groups(channel, SHA)["linux"]
+            package = folder / PACKAGES["linux"][0]
+            for version, fields in (
+                ("0.0.0", {}),
+                (VERSION, {"identity": "other-package"}),
+                (VERSION, {"architecture": "arm64"}),
+            ):
+                with self.subTest(channel=channel, version=version, fields=fields):
+                    make_debian(package, version, **fields)
+                    package.with_name(package.name + ".sha256").write_text(
+                        f"{verify_artifacts.sha256_file(package)}  {package.name}\n")
+                    with self.assertRaisesRegex(ValueError, "Debian package identity/version/architecture"):
+                        self.verify(channel)
+                    self.assertFalse(self.out.exists())
+
+    def test_invalid_debian_archive_with_valid_checksum_is_rejected(self):
+        self.make_artifacts()
+        folder = self.source / verify_artifacts.expected_groups("preview", SHA)["linux"]
+        package = folder / PACKAGES["linux"][0]
+        package.write_bytes(b"not a Debian archive")
+        package.with_name(package.name + ".sha256").write_text(
+            f"{verify_artifacts.sha256_file(package)}  {package.name}\n")
+        with self.assertRaisesRegex(ValueError, "cannot read Debian package metadata"):
+            self.verify()
+        self.assertFalse(self.out.exists())
 
     def test_version_substring_and_wrong_platform_names_are_rejected(self):
         for platform, wrong in (

@@ -48,6 +48,14 @@ staged manifest against the checked-out workspace version, exact source
 artifact groups, canonical package names and the preview-only provenance
 scope. Duplicate JSON fields are rejected rather than silently resolved.
 
+Both preview and production artifact verification, the preview staging
+publisher, and the offline published-preview verifier (including the
+explicit legacy channel) check embedded Debian control metadata using
+`dpkg-deb -f`: package `swarm-craft`, the expected application version,
+and architecture `amd64`. An unreadable archive or unavailable metadata
+tool fails verification. This is a read-only metadata check, not package
+installation or runtime acceptance.
+
 The existing `main-latest` release is retained for legacy clients. To roll back the application, obtain the previous complete snapshot from GitHub Releases, verify the checksums, stop the application and preserve the current profile. Use the current CLI's read-only [profile compatibility and rollback preflight](PROFILE_UPGRADE.md). The historical targets refuse initialized data; never downgrade a live profile or reconnect a copied historical identity. Published historical executables predate this guard, so the operator preflight is mandatory. The historical 0.5.0 release lacks a commit-bound provenance manifest. Preview Windows installers are unsigned and macOS disk images are ad-hoc signed development builds.
 
 ### Versioned `vX.Y.Z`

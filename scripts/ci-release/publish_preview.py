@@ -9,7 +9,7 @@ import re
 import subprocess
 
 from verify_artifacts import (COMMIT, RELEASE_SCOPES, expected_groups, preview_package_names,
-                              sha256_file, unique_object, verify_checksum, verify_fabric_metadata,
+                              sha256_file, unique_object, verify_checksum, verify_debian_metadata, verify_fabric_metadata,
                               workspace_version)
 
 
@@ -72,7 +72,9 @@ def staged_assets(directory: Path, commit: str) -> dict[str, tuple[int, str]]:
         size = files[name].stat().st_size
         if (size, digest) != (package["bytes"], package["sha256"]):
             raise ValueError(f"staged package changed after verification: {name}")
-        if package["platform"] == "fabric":
+        if package["platform"] == "linux":
+            verify_debian_metadata(files[name], version)
+        elif package["platform"] == "fabric":
             verify_fabric_metadata(files[name], version)
         assets[name] = (size, f"sha256:{digest}")
     return assets

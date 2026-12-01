@@ -16,7 +16,7 @@ import re
 import zipfile
 
 from verify_artifacts import (COMMIT, RELEASE_SCOPES, expected_groups, preview_package_names, sha256_file,
-                              verify_checksum, verify_fabric_metadata)
+                              verify_checksum, verify_debian_metadata, verify_fabric_metadata)
 
 
 def require(condition: bool, reason: str) -> None:
@@ -75,7 +75,8 @@ def verify(directory: Path, release: dict, commit: str, version: str, *, legacy:
         require(digest == remote[name]["sha256"], "checksum mismatch")
         evidence.append({"platform": platform, "file": name, **remote[name]})
 
-    # Check the real version in the embedded Fabric metadata, not its filename alone.
+    # Check embedded identity/version, not filenames alone, including legacy downloads.
+    verify_debian_metadata(files[package_names["linux"]], version)
     verify_fabric_metadata(files[package_names["fabric"]], version)
 
     if not legacy:
@@ -99,7 +100,7 @@ def verify(directory: Path, release: dict, commit: str, version: str, *, legacy:
             "legacy_provenance_limitation": "No commit-bound manifest; tag and published bytes only" if legacy else None,
             "asset_count": len(remote), "asset_bytes": sum(r["bytes"] for r in remote.values()),
             "assets": remote, "packages": evidence,
-            "scope": "Downloaded published bytes, GitHub metadata, checksums and Fabric version; not platform signing, installation or downgrade certification"}
+            "scope": "Downloaded published bytes, GitHub metadata, checksums and Debian/Fabric metadata; not platform signing, installation or downgrade certification"}
 
 
 def main():

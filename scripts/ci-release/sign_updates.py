@@ -17,7 +17,7 @@ import tempfile
 import time
 
 from verify_artifacts import (RELEASE_SCOPES, expected_groups, expected_status_file,
-                              preview_package_names, verify_fabric_metadata,
+                              preview_package_names, verify_debian_metadata, verify_fabric_metadata,
                               verify_native_signing_receipt, verify_checksum, unique_object)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -138,15 +138,7 @@ def inventory(args):
         # or maintainer script. Other native checks remain bound to the
         # already reviewed signing receipts.
         if target == "linux-x86_64-deb":
-            fields = {}
-            text = subprocess.check_output(["dpkg-deb", "-f", str(path), "Package", "Version", "Architecture"],
-                                           text=True, timeout=30)
-            for line in text.splitlines():
-                name, _, value = line.partition(": ")
-                require(name not in fields and bool(value), "ambiguous Debian package identity")
-                fields[name] = value
-            require(fields == {"Package": "swarm-craft", "Version": args.expected_version, "Architecture": "amd64"},
-                    "Debian package identity/version/architecture mismatch")
+            verify_debian_metadata(path, args.expected_version)
         if target == "linux-x86_64-appimage":
             with path.open("rb") as file:
                 header = file.read(64)

@@ -4,6 +4,7 @@ import tempfile
 import unittest
 import zipfile
 
+from release_test_fixtures import make_debian
 from verify_artifacts import expected_groups, sha256_file
 from verify_published_preview import packages, verify, strict_json
 
@@ -16,14 +17,16 @@ class PublishedPreviewTests(unittest.TestCase):
         self.temp = self.enterContext(tempfile.TemporaryDirectory())
         self.directory = Path(self.temp)
 
-    def make(self, legacy=False):
+    def make(self, legacy=False, version=VERSION):
         records = []
-        for platform, name in packages(VERSION).items():
+        for platform, name in packages(version).items():
             path = self.directory / name
-            if platform == "fabric":
+            if platform == "linux":
+                make_debian(path, version)
+            elif platform == "fabric":
                 with zipfile.ZipFile(path, "w") as jar:
                     jar.writestr("fabric.mod.json", json.dumps(
-                        {"id": "swarmcraft", "version": VERSION, "environment": "server"}))
+                        {"id": "swarmcraft", "version": version, "environment": "server"}))
             else:
                 path.write_bytes(name.encode())
             digest = sha256_file(path)
@@ -32,7 +35,7 @@ class PublishedPreviewTests(unittest.TestCase):
                             "file": name, "sha256": digest, "bytes": path.stat().st_size})
         if not legacy:
             self.manifest = self.directory / "release-provenance.json"
-            self.manifest.write_text(json.dumps({"commit": SHA, "version": VERSION, "channel": "preview",
+            self.manifest.write_text(json.dumps({"commit": SHA, "version": version, "channel": "preview",
                 "scope": "current-workflow artifact checksums, not a signing attestation", "assets": records}))
         self.release = {"tag_name": "main-latest" if legacy else "main-snapshot-" + SHA,
                         "tag_target": SHA, "draft": False, "prerelease": True}
@@ -49,12 +52,36 @@ class PublishedPreviewTests(unittest.TestCase):
         self.assertTrue(result["source_manifest_verified"])
 
     def test_legacy_is_explicit_and_never_source_attested(self):
-        self.make(legacy=True)
+        self.make(legacy=True, version="0.5.0")
         with self.assertRaises(ValueError):
-            verify(self.directory, self.release, SHA, VERSION)
-        result = verify(self.directory, self.release, SHA, VERSION, legacy=True)
+            verify(self.directory, self.release, SHA, "0.5.0")
+        result = verify(self.directory, self.release, SHA, "0.5.0", legacy=True)
         self.assertEqual(result["asset_count"], 10)
         self.assertFalse(result["source_manifest_verified"])
+
+    def test_wrong_debian_metadata_rejected_with_matching_pinned_manifest(self):
+        self.make()
+        package = self.directory / packages(VERSION)["linux"]
+        make_debian(package, VERSION, architecture="arm64")
+        digest = sha256_file(package)
+        package.with_name(package.name + ".sha256").write_text(f"{digest}  {package.name}\n")
+        manifest = json.loads(self.manifest.read_text())
+        row = next(item for item in manifest["assets"] if item["platform"] == "linux")
+        row.update(sha256=digest, bytes=package.stat().st_size)
+        self.manifest.write_text(json.dumps(manifest))
+        self.refresh()
+        with self.assertRaisesRegex(ValueError, "Debian package identity/version/architecture"):
+            verify(self.directory, self.release, SHA, VERSION)
+
+    def test_wrong_debian_metadata_rejected_in_explicit_legacy(self):
+        self.make(legacy=True, version="0.5.0")
+        package = self.directory / packages("0.5.0")["linux"]
+        make_debian(package, "0.5.1")
+        digest = sha256_file(package)
+        package.with_name(package.name + ".sha256").write_text(f"{digest}  {package.name}\n")
+        self.refresh()
+        with self.assertRaisesRegex(ValueError, "Debian package identity/version/architecture"):
+            verify(self.directory, self.release, SHA, "0.5.0", legacy=True)
 
     def test_remote_digest_checks_all_downloaded_bytes(self):
         self.make()

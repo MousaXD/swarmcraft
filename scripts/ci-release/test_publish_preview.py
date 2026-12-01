@@ -8,6 +8,7 @@ import zipfile
 from unittest.mock import patch
 
 from publish_preview import publish, staged_assets
+from release_test_fixtures import make_debian
 from verify_artifacts import preview_package_names, expected_groups, sha256_file, verify, workspace_version
 
 
@@ -29,7 +30,9 @@ class PreviewPublisherTests(unittest.TestCase):
             directory = source / group
             directory.mkdir(parents=True)
             package = directory / preview_package_names(VERSION)[platform]
-            if platform == "fabric":
+            if platform == "linux":
+                make_debian(package, VERSION)
+            elif platform == "fabric":
                 with zipfile.ZipFile(package, "w") as jar:
                     jar.writestr("fabric.mod.json", json.dumps(
                         {"id": "swarmcraft", "version": VERSION, "environment": "server"}))
@@ -126,6 +129,21 @@ class PreviewPublisherTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "every verified package"):
             self.publish()
         self.assertNotIn(TAG, self.releases)
+
+    def test_wrong_debian_metadata_blocks_remote_mutation(self):
+        provenance = self.staging / "release-provenance.json"
+        manifest = json.loads(provenance.read_text())
+        row = next(item for item in manifest["assets"] if item["platform"] == "linux")
+        package = self.staging / row["file"]
+        make_debian(package, "0.0.0")
+        digest = sha256_file(package)
+        package.with_name(package.name + ".sha256").write_text(f"{digest}  {package.name}\n")
+        row.update(sha256=digest, bytes=package.stat().st_size)
+        provenance.write_text(json.dumps(manifest))
+        with patch("publish_preview.gh") as gh:
+            with self.assertRaisesRegex(ValueError, "Debian package identity/version/architecture"):
+                publish(REPO, COMMIT, self.staging, self.notes)
+            gh.assert_not_called()
 
     def test_existing_wrong_tag_blocks_publication(self):
         self.refs = [{"ref": f"refs/tags/{TAG}", "object": {"type": "commit", "sha": "b" * 40}}]

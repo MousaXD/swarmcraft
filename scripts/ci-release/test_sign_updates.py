@@ -11,6 +11,7 @@ import zipfile
 
 import sign_updates
 import verify_artifacts
+from release_test_fixtures import make_debian
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("dpkg-deb") and shutil.which("openssl"),
                      "requires local Debian archive and OpenSSL tools")
@@ -71,6 +72,13 @@ class UpdateInventoryTest(unittest.TestCase):
                 {"id": "swarmcraft", "version": "0.0.0", "environment": "server"}))
         self.change_asset("fabric", data=jar.read_bytes())
         with self.assertRaisesRegex(ValueError, "Fabric version or identity mismatch"):
+            sign_updates.inventory(self.args)
+
+    def test_wrong_debian_metadata_denied_even_with_matching_checksums(self):
+        package = self.root / "wrong.deb"
+        make_debian(package, self.version, identity="other-package")
+        self.change_asset("linux", data=package.read_bytes())
+        with self.assertRaisesRegex(ValueError, "Debian package identity/version/architecture"):
             sign_updates.inventory(self.args)
 
     def test_wrong_provenance_scope_denied(self):
