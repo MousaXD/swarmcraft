@@ -418,6 +418,12 @@ window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
       : window.__swarmcraftRecoveryWorld
       ? window.__swarmcraftRecoveryWorld + '  Recovery source  snapshots=4'
       : 'No local worlds.';
+    case 'game_route_select':
+      if (window.__swarmcraftGatewayFailures > 0) {
+        window.__swarmcraftGatewayFailures--;
+        throw new Error('Simulated daemon listener not yet ready');
+      }
+      return 'Local gateway selected; live route is not yet verified.';
     case 'game_route_status': return { world_id: args.world, state: 'unavailable', route_verified: false, diagnostic: 'peer_link_unavailable', recent_session: { state: 'stream_admission_failed', age_ms: 100 } };
     case 'world_status':
       if (window.__swarmcraftAccessibilityFixture) return 'Safety: Canonical\nMinecraft: 26.1.2\nLatest snapshot: 1';
@@ -1850,8 +1856,16 @@ const candidateNetworkingScenario = String.raw`(async () => {
   $('advancedNavigation').open = true;
   $('navDiagnostics').click();
   await waitFor(() => !$('diagnosticsView').hidden, 'diagnostics navigation');
+  const selected = $('selectedWorldId').textContent.trim();
+  require(selected.startsWith('scworld:'), 'No selected world for restart test');
+  const previousSelections = calls('game_route_select');
+  window.__swarmcraftGatewayFailures = 1;
   start.click();
   await waitFor(() => !start.disabled && !notice.hidden && error.hidden, 'successful start');
+  const restored = window.__swarmcraftCalls.filter(call => call.command === 'game_route_select').slice(previousSelections);
+  require(restored.length === 2 && restored.every(call => call.args.world === selected),
+    'Restart did not retry and restore only the selected world gateway');
+  require(window.__swarmcraftGatewayFailures === 0, 'Startup retry failure not exercised');
   const before = calls('ensure_daemon_running');
   $('daemonListen').value = '';
   start.click();

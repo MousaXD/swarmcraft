@@ -26,6 +26,7 @@ let gameRouteInFlightWorld = '';
 // World-switch operations must be serialized: a slow selection of world A
 // must never re-open A's gateway after the player has moved to world B.
 let gatewaySelectionQueue = Promise.resolve();
+let gatewaySelectionGeneration = 0;
 let gameRouteState = UNVERIFIED_GAME_ROUTE;
 let latestMigrationState = null;
 let localCheckpointVerification = null;
@@ -477,6 +478,7 @@ function invalidateGameRoute() {
 }
 
 async function refreshGameRoute(world) {
+  if (networkStoppedBySvelte) return;
   const requestedWorldId = world?.id;
   // A fresh signed offer + challenge + independently collected quorum may
   // legitimately take longer than one UI polling interval. Coalesce only
@@ -819,17 +821,29 @@ async function openModsFolder() {
   } catch (_) {}
 }
 
-function queueGameGatewaySelection(world) {
+function queueGameGatewaySelection(world, { startupRetry = false } = {}) {
   if (!world?.id) return gatewaySelectionQueue;
-  // A daemon restart invalidates the old process-owned TCP gateway. Reapply
-  // only the player's CURRENT selection using the same serialized queue as
-  // world switching; this action never represents game-route verification.
+  // A restart invalidates the old process-owned TCP gateway. Serialize
+  // selections, and never revive queued work from a stopped generation.
+  const selection = ++gatewaySelectionGeneration;
+  const networking = connectivityGeneration;
+  const current = () => selection === gatewaySelectionGeneration
+    && networking === connectivityGeneration && !networkStoppedBySvelte
+    && selectedWorldId === world.id;
   gatewaySelectionQueue = gatewaySelectionQueue.catch(() => {}).then(async () => {
-    if (selectedWorldId !== world.id) return;
-    await backend.gameRouteSelect(world.id);
-    if (selectedWorldId === world.id) void refreshGameRoute(world);
+    for (let attempt = 0; current(); attempt++) {
+      try {
+        await backend.gameRouteSelect(world.id);
+        if (current()) void refreshGameRoute(world);
+        return;
+      } catch (error) {
+        if (!startupRetry || attempt >= 5 || !current()) throw error;
+        // A process-spawn acknowledgement may precede its IPC listener.
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    }
   }).catch(() => {
-    if (selectedWorldId === world.id) invalidateGameRoute();
+    if (current()) invalidateGameRoute();
   });
   return gatewaySelectionQueue;
 }
@@ -1899,7 +1913,9 @@ if (window.__swarmcraftSvelteNetworkingOwned === true) {
     }
     if (outcome !== 'started') throw new Error('Unknown native networking outcome.');
     networkStoppedBySvelte = false;
+    invalidateGameRoute();
     setServiceWarning('');
+    await queueGameGatewaySelection(selectedWorld(), { startupRetry: true });
     await refreshConnectivityDiagnostics({ logFailure: false });
   };
 }
