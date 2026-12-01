@@ -1317,30 +1317,91 @@ fn lost_device_retirement_requires_surviving_joint_quorum_and_denies_old_bearer_
         probe.dial(address.parse().unwrap()).unwrap();
         let mut requests = Vec::new();
         let mut denied = 0;
+        let mut authenticated = None;
+        let mut ping_request = None;
+        let mut ping_attempts = 0;
+        let mut started = false;
+        let mut retry = tokio::time::interval(Duration::from_millis(1200));
+        let ping_nonce = 0x2701u64;
         tokio::time::timeout(Duration::from_secs(35), async {
             loop {
-                match probe.next_event().await.unwrap() {
+                // Local verification of the issuer's hello does not prove
+                // that it has accepted this retired device's connection-bound
+                // hello. Require a real Pong before testing authorization.
+                let event = tokio::select! {
+                    event = probe.next_event() => event.unwrap(),
+                    _ = retry.tick(), if !started && authenticated.is_some() && ping_request.is_none() => {
+                        assert!(ping_attempts < 5, "retired-device mutual authentication never completed");
+                        let peer = authenticated.unwrap();
+                        ping_request = Some(probe.send_request(&peer, WireRequest::Ping { nonce: ping_nonce }).unwrap());
+                        ping_attempts += 1;
+                        continue;
+                    }
+                };
+                match event {
                     NetworkEvent::Authenticated { transport_peer, application_peer }
-                        if application_peer == issuer.identity.peer_id() && requests.is_empty() =>
+                        if application_peer == issuer.identity.peer_id() && !started =>
                     {
-                        requests.push(
-                            probe
-                                .send_request(&transport_peer, WireRequest::JoinRequest(Box::new(old_request.clone())))
-                                .unwrap(),
-                        );
-                        requests.push(
-                            probe.send_request(&transport_peer, WireRequest::WorldStatus { world_id: world }).unwrap(),
-                        );
+                        authenticated = Some(transport_peer);
                     }
                     NetworkEvent::Response { transport_peer, request_id, response }
-                        if probe.application_peer(&transport_peer) == Some(issuer.identity.peer_id())
-                            && requests.contains(&request_id) =>
+                        if ping_request == Some(request_id) && authenticated == Some(transport_peer) =>
                     {
-                        assert!(matches!(response,WireResponse::Error {code,..} if code=="WORLD_ACCESS_DENIED"));
+                        ping_request = None;
+                        match response {
+                            WireResponse::Pong { nonce } if nonce == ping_nonce => {
+                                assert_eq!(probe.application_peer(&transport_peer), Some(issuer.identity.peer_id()));
+                                started = true;
+                                requests.push((
+                                    probe.send_request(&transport_peer, WireRequest::JoinRequest(Box::new(old_request.clone()))).unwrap(),
+                                    "old-invite",
+                                ));
+                                requests.push((
+                                    probe.send_request(&transport_peer, WireRequest::WorldStatus { world_id: world }).unwrap(),
+                                    "world-status",
+                                ));
+                            }
+                            WireResponse::Error { code, .. } if matches!(code.as_str(),
+                                "HANDSHAKE_REQUIRED" | "AUTH_CONNECTION_RETRY") => {}
+                            other => panic!("unexpected retired-device mutual-authentication response: {other:?}"),
+                        }
+                    }
+                    NetworkEvent::Response { transport_peer, request_id, response }
+                        if requests.iter().any(|(id, _)| *id == request_id) =>
+                    {
+                        let operation = requests.iter().find(|(id, _)| *id == request_id).unwrap().1;
+                        assert_eq!(
+                            probe.application_peer(&transport_peer), Some(issuer.identity.peer_id()),
+                            "retired-device {operation}: response lacks current issuer authentication"
+                        );
+                        assert!(matches!(&response, WireResponse::Error {code,..} if code=="WORLD_ACCESS_DENIED"),
+                            "unexpected retired-device {operation} response: {response:?}");
+                        requests.retain(|(id, _)| *id != request_id);
                         denied += 1;
-                        if denied == 2 {
+                        if requests.is_empty() {
                             break;
                         }
+                    }
+                    NetworkEvent::OutboundFailure { transport_peer, request_id, error }
+                        if requests.iter().any(|(id, _)| *id == request_id) =>
+                    {
+                        let operation = requests.iter().find(|(id, _)| *id == request_id).unwrap().1;
+                        panic!("retired-device {operation} request {request_id:?} to {transport_peer} failed before explicit denial: {error}; denied={denied}/2");
+                    }
+                    NetworkEvent::OutboundFailure { transport_peer, request_id, error }
+                        if ping_request == Some(request_id) =>
+                    {
+                        eprintln!("retired-device mutual-authentication ping {request_id:?} to {transport_peer} failed: {error}");
+                        ping_request = None;
+                        if probe.application_peer(&transport_peer) != Some(issuer.identity.peer_id()) {
+                            authenticated = None;
+                        }
+                    }
+                    NetworkEvent::Disconnected { transport_peer } if authenticated == Some(transport_peer) => {
+                        assert!(!started || requests.is_empty(),
+                            "retired-device issuer disconnected with unanswered requests: {requests:?}; denied={denied}/2");
+                        authenticated = None;
+                        ping_request = None;
                     }
                     NetworkEvent::InboundRequest { request, channel, .. } => {
                         assert!(!matches!(
@@ -1359,7 +1420,10 @@ fn lost_device_retirement_requires_surviving_joint_quorum_and_denies_old_bearer_
             }
         })
         .await
-        .expect("authenticated old invite and world status must be denied");
+        .unwrap_or_else(|error| panic!(
+            "authenticated old invite and world status must be denied: {error}; denied={denied}/2; pending={requests:?}; authenticated={authenticated:?}; ping_attempts={ping_attempts}; ping_request={ping_request:?}"
+        ));
+        assert_eq!(denied, 2);
     });
     assert_eq!(issuer.storage.load_membership_record(world).unwrap(), committed);
     // Replacement identity uses normal admission; the old tombstone

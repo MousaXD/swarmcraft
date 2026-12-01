@@ -125,6 +125,53 @@ async fn hard_reconnect_preserves_transport_identity_and_authenticated_requests(
 }
 
 #[tokio::test]
+async fn simultaneous_direct_dials_settle_to_mutually_authenticated_transport() {
+    let app_key_a = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let app_key_b = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let hello_a = signed_hello(&app_key_a, 10);
+    let hello_b = signed_hello(&app_key_b, 11);
+    let app_a = hello_a.peer_id;
+    let app_b = hello_b.peer_id;
+    let mut a = SwarmNode::new(generate_transport_key(), hello_a, app_key_a).unwrap();
+    let mut b = SwarmNode::new(generate_transport_key(), hello_b, app_key_b).unwrap();
+    let transport_a = a.local_transport_peer_id();
+    let transport_b = b.local_transport_peer_id();
+    a.listen("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()).unwrap();
+    b.listen("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()).unwrap();
+    let (address_a, address_b) = timeout(Duration::from_secs(10), async {
+        let mut address_a = None;
+        let mut address_b = None;
+        while address_a.is_none() || address_b.is_none() {
+            tokio::select! {
+                event = a.next_event(), if address_a.is_none() => {
+                    if let NetworkEvent::Listening { address } = event.unwrap() {
+                        address_a = Some(address);
+                    }
+                }
+                event = b.next_event(), if address_b.is_none() => {
+                    if let NetworkEvent::Listening { address } = event.unwrap() {
+                        address_b = Some(address);
+                    }
+                }
+            }
+        }
+        (address_a.unwrap(), address_b.unwrap())
+    })
+    .await
+    .expect("both transport listeners should start");
+
+    // Initiate both physical dials before either SwarmNode event loop is
+    // polled. Neither dial is a recovery retry or a relayed path upgrade.
+    a.dial_known_peer(transport_b, address_b).unwrap();
+    b.dial_known_peer(transport_a, address_a).unwrap();
+    wait_for_authentication(&mut a, &mut b, app_a, app_b).await;
+    assert_eq!(a.application_peer(&transport_b), Some(app_b));
+    assert_eq!(b.application_peer(&transport_a), Some(app_a));
+    assert_ping_round_trip(&mut a, &mut b, transport_b).await;
+    assert_ping_round_trip(&mut b, &mut a, transport_a).await;
+}
+
+#[tokio::test]
 async fn invalid_bootstrap_address_is_rejected_and_diagnosed() {
     let app_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let hello = signed_hello(&app_key, 9);
