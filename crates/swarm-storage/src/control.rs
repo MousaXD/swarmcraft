@@ -1,7 +1,7 @@
 use crate::{
     transaction::{
         canonical_file_exists, confirm_existing_exact, durable_atomic_write, durable_remove,
-        durable_write_exact_or_absent, io_error, read_canonical_file,
+        durable_write_exact_or_absent, io_error, read_canonical_file, sync_parent,
     },
     CanonicalSnapshotHeadV1, CanonicalSnapshotRefV1, Storage, StorageError,
 };
@@ -495,7 +495,16 @@ impl Storage {
             Err(error) => return Err(error),
         }
         self.lease_recovery_reservation_locked(expected)?;
-        Ok(())
+        // All cooperating control writers hold this world lock. A missing
+        // fence can be the visible result of an interrupted unlink, so
+        // confirm the namespace before authorizing the lease callback.
+        self.confirm_control_namespace_locked(world)
+    }
+
+    fn confirm_control_namespace_locked(&self, world: WorldId) -> Result<(), StorageError> {
+        let directory = self.world_dir(world);
+        sync_parent(&directory.join("metadata"))?;
+        sync_parent(&directory)
     }
 
     fn lease_recovery_reservation_locked(
@@ -541,18 +550,22 @@ impl Storage {
         )
         .map_err(|_| StorageError::WorldMetadataMismatch)?;
         self.ensure_recovery_evidence_superseded_locked(world)?;
-        let Some(reservation) = self.lease_recovery_reservation_locked(expected)? else { return Ok(false) };
+        let Some(reservation) = self.lease_recovery_reservation_locked(expected)? else {
+            self.confirm_control_namespace_locked(world)?;
+            return Ok(false);
+        };
         let bytes = postcard::to_allocvec(&reservation)?;
         let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-reservation/archive/v1\0", &bytes);
         self.archive_history_locked(world, &format!("recovery-reservation-{hash}.postcard"), &bytes)?;
         durable_remove(&self.control_path(world, "recovery-reservation.postcard"))?;
+        self.confirm_control_namespace_locked(world)?;
         Ok(true)
     }
 
     pub fn clear_recovery_reservation(&self, world: WorldId) -> Result<(), StorageError> {
         let _guard = self.lock_world_transaction(world)?;
         durable_remove(&self.control_path(world, "recovery-reservation.postcard"))?;
-        Ok(())
+        self.confirm_control_namespace_locked(world)
     }
 
     pub fn save_transfer_record(&self, transfer: &AuthorityTransferV1) -> Result<(), StorageError> {
@@ -650,7 +663,7 @@ impl Storage {
             self.archive_sleep_locked(&self.load_sleep_record(world)?)?;
         }
         durable_remove(&path)?;
-        Ok(())
+        self.confirm_control_namespace_locked(world)
     }
 
     /// A recovery retry may finish consuming its predecessor's sleep boundary,
@@ -663,15 +676,20 @@ impl Storage {
         let world = epoch.world_id;
         let _guard = self.lock_world_transaction(world)?;
         let path = self.control_path(world, "sleep.postcard");
-        if self.load_epoch_record(world)? != *epoch
-            || !canonical_file_exists(&path)?
-            || self.load_sleep_record(world)? != *expected
-        {
+        if self.load_epoch_record(world)? != *epoch {
+            return Ok(false);
+        }
+        if !canonical_file_exists(&path)? {
+            self.confirm_control_namespace_locked(world)?;
+            return Ok(false);
+        }
+        if self.load_sleep_record(world)? != *expected {
             return Ok(false);
         }
         self.ensure_no_device_retirement_locked(world)?;
         self.archive_sleep_locked(expected)?;
         durable_remove(&path)?;
+        self.confirm_control_namespace_locked(world)?;
         Ok(true)
     }
 
@@ -2053,6 +2071,115 @@ mod tests {
         }
         store.publish_non_recovery_epoch_at(Some(&record), &record).unwrap();
         assert_eq!(store.load_epoch_record(world).unwrap(), record);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn absent_reservation_retry_requires_durable_namespace() {
+        use crate::transaction::fail_next_directory_sync_for_test;
+        let temp = tempfile::tempdir().unwrap();
+        let store = Storage::open(temp.path()).unwrap();
+        let world = WorldId([0x9a; 32]);
+        store.save_recovery_reservation(&reservation(world, 6, 8, 12)).unwrap();
+        let path = store.control_path(world, "recovery-reservation.postcard");
+        fail_next_directory_sync_for_test(path.parent().unwrap());
+        assert!(store
+            .clear_recovery_reservation(world)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        assert!(!path.exists());
+        drop(store);
+        let store = Storage::open(temp.path()).unwrap();
+        for directory in [path.parent().unwrap().to_path_buf(), store.world_dir(world)] {
+            fail_next_directory_sync_for_test(&directory);
+            assert!(store
+                .clear_recovery_reservation(world)
+                .unwrap_err()
+                .to_string()
+                .contains("injected directory sync failure"));
+            assert!(!path.exists());
+        }
+        store.clear_recovery_reservation(world).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn absent_exact_sleep_retry_requires_durable_namespace() {
+        use crate::transaction::fail_next_directory_sync_for_test;
+        let (temp, store, anchor, _, _) = replay_retry_fixture();
+        let world = anchor.epoch.world_id;
+        let signer = swarm_core::PeerIdentity::from_secret_bytes([41; 32]);
+        let mut record = SleepRecordV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            latest_snapshot_hash: anchor.head.manifest_hash,
+            epoch: anchor.epoch.epoch_number,
+            fencing_token: anchor.epoch.fencing_token,
+            authority_peer_id: signer.peer_id(),
+            authority_public_key: signer.public_key(),
+            signature: Vec::new(),
+        };
+        record.signature = signer.sign(&record.signing_bytes().unwrap());
+        store.save_sleep_record(&record).unwrap();
+        let path = store.control_path(world, "sleep.postcard");
+        // Model the exact unlink boundary after preserving the signed history.
+        {
+            let _guard = store.lock_world_transaction(world).unwrap();
+            store.archive_sleep_locked(&record).unwrap();
+            fail_next_directory_sync_for_test(path.parent().unwrap());
+            assert!(durable_remove(&path).unwrap_err().to_string().contains("injected directory sync failure"));
+        }
+        assert!(!path.exists());
+        drop(store);
+        let store = Storage::open(temp.path().join("data")).unwrap();
+        // Prime the epoch's separate confirmation cache so these faults
+        // reach the absence decision rather than its predecessor validation.
+        assert_eq!(store.load_epoch_record(world).unwrap(), anchor.epoch);
+        fail_next_directory_sync_for_test(path.parent().unwrap());
+        assert!(store
+            .clear_sleep_record_if_exact(&anchor.epoch, &record)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        fail_next_directory_sync_for_test(&store.world_dir(world));
+        assert!(store.clear_sleep_record(world).unwrap_err().to_string().contains("injected directory sync failure"));
+        assert!(!store.clear_sleep_record_if_exact(&anchor.epoch, &record).unwrap());
+        assert!(!path.exists());
+        assert_eq!(store.load_sleep_boundary(&anchor.epoch, anchor.head.manifest_hash).unwrap(), record);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lease_publication_requires_durable_control_namespace_absence() {
+        use crate::transaction::fail_next_directory_sync_for_test;
+        let (_temp, store, anchor, _, _) = replay_retry_fixture();
+        let world = anchor.epoch.world_id;
+        assert_eq!(store.load_epoch_record(world).unwrap(), anchor.epoch);
+        let publish =
+            || -> Result<(), StorageError> { panic!("unconfirmed control namespace must not publish a lease") };
+        fail_next_directory_sync_for_test(&store.world_dir(world).join("metadata"));
+        assert!(store
+            .with_current_lease_publication(&anchor.epoch, &anchor.membership, &anchor.descriptor, publish)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        fail_next_directory_sync_for_test(&store.world_dir(world));
+        assert!(store
+            .with_current_lease_publication(&anchor.epoch, &anchor.membership, &anchor.descriptor, publish)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        let published = store
+            .with_current_lease_publication(
+                &anchor.epoch,
+                &anchor.membership,
+                &anchor.descriptor,
+                || -> Result<bool, StorageError> { Ok(true) },
+            )
+            .unwrap();
+        assert!(published);
     }
 
     #[test]
