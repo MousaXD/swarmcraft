@@ -285,6 +285,11 @@ impl ReplicationScheduler {
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
+        // Source reads remain parallel; local writes already serialize on
+        // the world's durable transaction lock. Queue our own workers
+        // before complete-blob admission so they cannot mistake one
+        // another for external GC/storage pressure.
+        let destination_writes = Mutex::new(());
         let workers = options.max_parallel_blobs.min(missing.len());
 
         debug!(
@@ -305,6 +310,7 @@ impl ReplicationScheduler {
                     let active = Arc::clone(&active);
                     let max_active = Arc::clone(&max_active);
                     let source_map = &source_map;
+                    let destination_writes = &destination_writes;
                     scope.spawn(move || {
                         while !stop.load(Ordering::Acquire) {
                             let Some(assignment) = queue.lock().expect("replication queue poisoned").pop_front() else {
@@ -319,6 +325,7 @@ impl ReplicationScheduler {
                                 source_map,
                                 options.chunk_size,
                                 &report,
+                                destination_writes,
                             );
                             active.fetch_sub(1, Ordering::AcqRel);
 
@@ -371,6 +378,7 @@ fn transfer_assignment(
     source_map: &BTreeMap<PeerId, Arc<dyn BlobSource>>,
     chunk_size: usize,
     report: &Arc<Mutex<ReplicationReport>>,
+    destination_writes: &Mutex<()>,
 ) -> Result<(), SchedulerError> {
     let descriptor = &assignment.descriptor;
     let mut last_error = String::from("no candidate source remained");
@@ -418,7 +426,10 @@ fn transfer_assignment(
                     break 'source_attempt;
                 }
 
-                let received = destination.receive_blob_chunk(world, descriptor, offset, &data, finished);
+                let received = {
+                    let _write = destination_writes.lock().expect("replication destination write queue poisoned");
+                    destination.receive_blob_chunk(world, descriptor, offset, &data, finished)
+                };
                 let next_offset = match received {
                     Ok(next_offset) => next_offset,
                     Err(error) => {

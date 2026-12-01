@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Condvar, Mutex,
     },
     time::Duration,
 };
@@ -133,6 +133,40 @@ impl BlobSource for SlowSource {
     }
 }
 
+struct ConcurrentFinalSource {
+    inner: LocalReplicaSource,
+    ready: (Mutex<usize>, Condvar),
+}
+
+impl BlobSource for ConcurrentFinalSource {
+    fn peer_id(&self) -> PeerId {
+        self.inner.peer_id()
+    }
+
+    fn has_blob(&self, world: WorldId, descriptor: &BlobDescriptor) -> bool {
+        self.inner.has_blob(world, descriptor)
+    }
+
+    fn read_blob_chunk(
+        &self,
+        world: WorldId,
+        descriptor: &BlobDescriptor,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, bool), ReplicationError> {
+        let chunk = self.inner.read_blob_chunk(world, descriptor, offset, max_bytes)?;
+        if chunk.1 {
+            let (count, ready) = &self.ready;
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            ready.notify_all();
+            let (count, _) = ready.wait_timeout_while(count, Duration::from_secs(5), |count| *count < 2).unwrap();
+            assert_eq!(*count, 2, "both source workers must reach their final chunk");
+        }
+        Ok(chunk)
+    }
+}
+
 struct DisappearingSource {
     inner: LocalReplicaSource,
     successful_chunks: usize,
@@ -258,6 +292,30 @@ fn new_peer_reconstructs_one_snapshot_from_multiple_replicas_concurrently() {
     assert!(report.per_source[&PeerId([2; 32])].completed_blobs > 0);
     assert!(report.max_parallel_blobs_observed >= 2);
     destination.verify_snapshot(&manifest).unwrap();
+    assert_exact_restore(&destination, &manifest, &source_world, &temp.path().join("restored"));
+}
+
+#[test]
+fn concurrently_ready_final_chunks_do_not_conflict_with_the_same_scheduler() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source_world, authority, manifest, _, _) = fixture(&temp, 2);
+    let destination = Storage::open(temp.path().join("destination")).unwrap();
+    let source = Arc::new(ConcurrentFinalSource {
+        inner: LocalReplicaSource::new(PeerId([1; 32]), authority),
+        ready: (Mutex::new(0), Condvar::new()),
+    });
+    let report = ReplicationScheduler::new()
+        .reconstruct(
+            &destination,
+            &manifest,
+            vec![source.clone()],
+            ReplicationOptions { max_parallel_blobs: 2, chunk_size: 128 * 1024 },
+        )
+        .unwrap();
+    assert_eq!(*source.ready.0.lock().unwrap(), 2);
+    assert_eq!(report.completed_blobs, 2);
+    assert_eq!(report.max_parallel_blobs_observed, 2);
+    assert_eq!(report.source_failures, 0);
     assert_exact_restore(&destination, &manifest, &source_world, &temp.path().join("restored"));
 }
 
