@@ -245,6 +245,19 @@ cannot obtain a conflicting permit, restarts the certified candidate and
 requires the exact original certificate to be adopted. It does not demonstrate
 takeover by a different candidate while the certified one stays unavailable.
 
+Lease acknowledgement freshness is bound to the original local request send
+time, authority generation and exact signed membership record observed by the
+requester. The local publisher holds the canonical world transaction lock
+across its final durable-state checks and permit publication. It recounts
+authenticated acknowledgements after lock acquisition and again immediately
+before the visible heartbeat replacement (after staging and fsync). A denied
+replacement may advance the private counter floor, but cannot refresh the
+visible permit. A stale tick cannot erase a future signed recovery reservation;
+superseded reservation bytes are archived before removal. These checks are
+local serialization and freshness checks, not a signed remote roster receipt
+or proof of remote JVM termination. The clock check immediately before rename
+does not bound arbitrary operating-system scheduling or filesystem delays.
+
 A durable vote for the next generation also fences renewal of the predecessor's
 authority lease, even after voter restart. A dissenting voter does not count
 toward an old-generation lease or fresh game-route proof; independently signed

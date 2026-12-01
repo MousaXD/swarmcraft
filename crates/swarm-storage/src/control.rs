@@ -278,6 +278,136 @@ impl Storage {
         Ok(reservation)
     }
 
+    /// A lease publication must not cross a durable authority transition on
+    /// this device. Hold the existing world transaction lock across the final
+    /// compare-and-swap and the short external publication operation.
+    ///
+    /// The callback must not call any storage method that acquires the world
+    /// transaction lock, wait for a remote peer, or grant authority from these
+    /// checks alone. The caller still supplies fresh authenticated quorum
+    /// evidence, current hosting consent and local identity. This is a local
+    /// serialization boundary, not proof of remote process termination.
+    pub fn with_current_lease_publication<T, E>(
+        &self,
+        expected: &EpochRecordV1,
+        membership: &MembershipRecordV1,
+        descriptor: &WorldDescriptorV1,
+        publish: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<StorageError>,
+    {
+        let world = expected.world_id;
+        let _guard = self.lock_world_transaction(world)?;
+        let invalid = || StorageError::WorldMetadataMismatch;
+        if self.load_epoch_record(world)? != *expected
+            || self.load_membership_record(world)? != *membership
+            || self.load_world_descriptor(world)? != *descriptor
+            || membership.world_id != world
+            || membership.epoch != expected.epoch_number
+            || membership.authority_peer_id != expected.authority_peer_id
+            || membership.authority_public_key != expected.authority_public_key
+            || membership.members != descriptor.members
+            || !membership.members.iter().any(|member| {
+                member.peer_id == expected.authority_peer_id
+                    && member.public_key == expected.authority_public_key
+                    && member.authority_eligible
+                    && !member.banned
+            })
+            || expected.mode == EpochMode::Solo
+            || self.first_contact_publication_started(world)?
+        {
+            return Err(invalid().into());
+        }
+        swarm_core::verify_signature(
+            expected.authority_peer_id,
+            expected.authority_public_key,
+            &expected.signing_bytes().map_err(StorageError::from)?,
+            &expected.signature,
+        )
+        .map_err(|_| invalid())?;
+        swarm_core::verify_membership_signature(membership).map_err(|_| invalid())?;
+        self.ensure_recovery_evidence_superseded_locked(world)?;
+        if canonical_file_exists(&self.control_path(world, "membership-promise.postcard"))?
+            || canonical_file_exists(&self.control_path(world, "sleep.postcard"))?
+        {
+            return Err(invalid().into());
+        }
+        match self.load_transfer_record(world) {
+            Ok(record) => {
+                swarm_core::verify_transfer_signature(&record).map_err(|_| invalid())?;
+                // No checkpoint scan under this lock: an unfinished or
+                // inconsistent transfer always denies lease publication.
+                let completed = record.phase == TransferPhase::Committed
+                    && ((expected.epoch_number > record.next_epoch
+                        && expected.fencing_token > record.next_fencing_token)
+                        || (expected.epoch_number == record.next_epoch
+                            && expected.fencing_token == record.next_fencing_token
+                            && expected.authority_peer_id == record.to_peer_id
+                            && expected.mode == EpochMode::Quorum
+                            && expected.previous_epoch_hash.is_some()));
+                if !completed {
+                    return Err(invalid().into());
+                }
+            }
+            Err(StorageError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.lease_recovery_reservation_locked(expected)?;
+        publish()
+    }
+
+    fn lease_recovery_reservation_locked(
+        &self,
+        expected: &EpochRecordV1,
+    ) -> Result<Option<AuthorityLeaseGrantV1>, StorageError> {
+        let invalid = || StorageError::WorldMetadataMismatch;
+        let reservation = match self.load_recovery_reservation(expected.world_id) {
+            Ok(reservation) => reservation,
+            Err(StorageError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        swarm_core::verify_lease_signature(&reservation).map_err(|_| invalid())?;
+        let path = self.control_path(expected.world_id, "recovery-reservation.postcard");
+        if read_canonical_file(&path)? != postcard::to_allocvec(&reservation)?
+            || reservation.epoch > expected.epoch_number
+            || reservation.fencing_token > expected.fencing_token
+            || ((reservation.epoch == expected.epoch_number || reservation.fencing_token == expected.fencing_token)
+                && (reservation.epoch != expected.epoch_number
+                    || reservation.fencing_token != expected.fencing_token
+                    || reservation.authority_peer_id != expected.authority_peer_id
+                    || reservation.authority_public_key != expected.authority_public_key))
+        {
+            return Err(invalid());
+        }
+        Ok(Some(reservation))
+    }
+
+    /// Retire only signed reservation evidence superseded by (or exactly
+    /// matching) the actual accepted generation. Never erase a future
+    /// reservation written after an earlier lease tick's observation.
+    pub fn clear_recovery_reservation_at(&self, expected: &EpochRecordV1) -> Result<bool, StorageError> {
+        let world = expected.world_id;
+        let _guard = self.lock_world_transaction(world)?;
+        if self.load_epoch_record(world)? != *expected {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        swarm_core::verify_signature(
+            expected.authority_peer_id,
+            expected.authority_public_key,
+            &expected.signing_bytes()?,
+            &expected.signature,
+        )
+        .map_err(|_| StorageError::WorldMetadataMismatch)?;
+        self.ensure_recovery_evidence_superseded_locked(world)?;
+        let Some(reservation) = self.lease_recovery_reservation_locked(expected)? else { return Ok(false) };
+        let bytes = postcard::to_allocvec(&reservation)?;
+        let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-reservation/archive/v1\0", &bytes);
+        self.archive_history_locked(world, &format!("recovery-reservation-{hash}.postcard"), &bytes)?;
+        durable_remove(&self.control_path(world, "recovery-reservation.postcard"))?;
+        Ok(true)
+    }
+
     pub fn clear_recovery_reservation(&self, world: WorldId) -> Result<(), StorageError> {
         let _guard = self.lock_world_transaction(world)?;
         durable_remove(&self.control_path(world, "recovery-reservation.postcard"))?;

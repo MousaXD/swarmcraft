@@ -28,6 +28,19 @@ pub fn refresh_permit(
     generation: AuthorityGeneration,
     heartbeat: u64,
 ) -> io::Result<()> {
+    refresh_permit_if(paths, world, generation, heartbeat, || true).map(|_| ())
+}
+
+/// Publish a heartbeat only if the caller's fresh quorum still holds after
+/// staging the durable floor and visible record. False consumes the counter,
+/// but never publishes a new visible heartbeat.
+pub fn refresh_permit_if(
+    paths: &DataPaths,
+    world: WorldId,
+    generation: AuthorityGeneration,
+    heartbeat: u64,
+    still_authorized: impl FnOnce() -> bool,
+) -> io::Result<bool> {
     let path = permit_path(paths, world);
     let _lock = lock_permit_publication(&path)?;
     let floor_path = permit_floor_path(&path);
@@ -62,8 +75,8 @@ pub fn refresh_permit(
     let value = format!("{} {} {}\n", generation.epoch, generation.fencing_token, next_heartbeat);
     // Publish the durable floor BEFORE the visible permit. If either write
     // fails, a subsequent publisher must not reuse the previous counter.
-    write_permit_atomically(&floor_path, value.as_bytes())?;
-    write_permit_atomically(&path, value.as_bytes())
+    write_permit_atomically(&floor_path, value.as_bytes(), || true)?;
+    write_permit_atomically(&path, value.as_bytes(), still_authorized)
 }
 
 fn permit_floor_path(permit: &Path) -> PathBuf {
@@ -103,30 +116,34 @@ fn read_saved_permit(path: &Path) -> io::Result<Option<(AuthorityGeneration, u64
 /// permit: a partial read would self-fence a healthy, current authority.
 /// A failed publication leaves the preceding complete generation on disk, and
 /// the ordinary heartbeat timeout still fails closed if no refresh succeeds.
-fn write_permit_atomically(path: &Path, value: &[u8]) -> io::Result<()> {
+fn write_permit_atomically(path: &Path, value: &[u8], still_authorized: impl FnOnce() -> bool) -> io::Result<bool> {
     let parent = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "permit has no parent"))?;
     ensure_private_permit_directory(parent)?;
     reject_unsafe_entry(path, false)?;
     let sequence = PERMIT_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!("authority.permit.{}.{}.tmp", std::process::id(), sequence));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Never clean up a staging file we failed to create ourselves.
+    let mut file = options.open(&temporary)?;
     let outcome = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
         file.write_all(value)?;
         file.sync_all()?;
         drop(file);
+        if !still_authorized() {
+            return Ok(false);
+        }
         replace_permit_atomically(&temporary, path)?;
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
-        Ok(())
+        Ok(true)
     })();
-    if outcome.is_err() {
+    if !matches!(outcome, Ok(true)) {
         let _ = fs::remove_file(&temporary);
     }
     outcome
@@ -369,6 +386,38 @@ mod tests {
             fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
         temp
+    }
+
+    #[test]
+    fn quorum_expiring_after_staging_cannot_publish_visible_heartbeat() {
+        let temp = private_tempdir();
+        let paths = DataPaths::from_root(temp.path());
+        let world = WorldId([6; 32]);
+        let generation = AuthorityGeneration { epoch: 4, fencing_token: 9 };
+        let permit = permit_path(&paths, world);
+        let floor = permit_floor_path(&permit);
+        refresh_permit(&paths, world, generation, 10).unwrap();
+        let previous = fs::read(&permit).unwrap();
+
+        assert!(!refresh_permit_if(&paths, world, generation, 11, || {
+            // At the final check the durable counter is already consumed.
+            // The old permit is still the only visible heartbeat.
+            assert_eq!(read_saved_permit(&floor).unwrap(), Some((generation, 11)));
+            assert_eq!(fs::read(&permit).unwrap(), previous);
+            false
+        })
+        .unwrap());
+        assert_eq!(fs::read(&permit).unwrap(), previous);
+        assert_eq!(read_saved_permit(&floor).unwrap(), Some((generation, 11)));
+        assert!(!fs::read_dir(permit.parent().unwrap())
+            .unwrap()
+            .any(|entry| { entry.unwrap().path().extension().is_some_and(|extension| extension == "tmp") }));
+        clear_permit(&paths, world).unwrap();
+        assert!(!refresh_permit_if(&paths, world, generation, 1, || false).unwrap());
+        assert!(!permit.exists());
+        assert_eq!(read_saved_permit(&floor).unwrap(), Some((generation, 12)));
+        refresh_permit(&paths, world, generation, 1).unwrap();
+        assert_eq!(read_saved_permit(&permit).unwrap(), Some((generation, 13)));
     }
 
     #[test]

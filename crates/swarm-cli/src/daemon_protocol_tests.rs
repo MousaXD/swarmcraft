@@ -1382,12 +1382,117 @@ fn tampered_durable_recovery_signatures_block_cached_authority() {
 fn delayed_lease_ack_cannot_restart_its_freshness_window() {
     let sent = Instant::now();
     let generation = AuthorityGeneration { epoch: 4, fencing_token: 7 };
-    let ack = LeaseAck { generation, sent_at: sent };
+    let membership_hash = Hash32([88; 32]);
+    let ack = LeaseAck { generation, membership_hash, sent_at: sent };
     let duration = Duration::from_millis(AUTHORITY_LEASE_DURATION_MS);
-    assert!(ack.fresh_for(generation, sent));
-    assert!(ack.fresh_for(generation, sent + duration - Duration::from_millis(1)));
-    assert!(!ack.fresh_for(generation, sent + duration));
-    assert!(!ack.fresh_for(generation, sent + duration + Duration::from_secs(20)));
-    assert!(!ack.fresh_for(generation.checked_next().unwrap(), sent));
-    assert!(!ack.fresh_for(generation, sent - Duration::from_millis(1)));
+    assert!(ack.fresh_for(generation, membership_hash, sent));
+    assert!(!ack.fresh_for(generation, Hash32([89; 32]), sent));
+    assert!(ack.fresh_for(generation, membership_hash, sent + duration - Duration::from_millis(1)));
+    assert!(!ack.fresh_for(generation, membership_hash, sent + duration));
+    assert!(!ack.fresh_for(generation, membership_hash, sent + duration + Duration::from_secs(20)));
+    assert!(!ack.fresh_for(generation.checked_next().unwrap(), membership_hash, sent));
+    assert!(!ack.fresh_for(generation, membership_hash, sent - Duration::from_millis(1)));
+}
+
+#[test]
+fn lease_publication_compares_exact_roster_and_holds_world_lock() {
+    let fixture = fixture();
+    let storage = &fixture.storage;
+    let world = fixture.world;
+    let epoch = storage.load_epoch_record(world).unwrap();
+    let membership = storage.load_membership_record(world).unwrap();
+    let descriptor = storage.load_world_descriptor(world).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let publish = || -> Result<()> {
+        let lock_path = storage.world_dir(world).join("metadata/.storage-control.lock");
+        let contender = std::fs::OpenOptions::new().read(true).write(true).open(lock_path)?;
+        assert!(
+            fs2::FileExt::try_lock_exclusive(&contender).is_err(),
+            "publication must hold the same kernel lock as durable writers"
+        );
+        calls.set(calls.get() + 1);
+        Ok(())
+    };
+    storage.with_current_lease_publication(&epoch, &membership, &descriptor, publish).unwrap();
+    assert_eq!(calls.get(), 1);
+
+    let mut next = membership.clone();
+    next.sequence += 1;
+    next.previous_membership_hash = Some(membership.record_hash().unwrap());
+    fixture.authority.sign_membership(&mut next).unwrap();
+    storage.save_membership_record(&next).unwrap();
+    assert!(storage.with_current_lease_publication(&epoch, &membership, &descriptor, publish).is_err());
+    assert_eq!(calls.get(), 1);
+    storage.with_current_lease_publication(&epoch, &next, &descriptor, publish).unwrap();
+    assert_eq!(calls.get(), 2);
+
+    let (ballot, vote) = signed_recovery_ballot_and_vote(&fixture);
+    assert_eq!(storage.promise_recovery_ballot(&ballot, &vote).unwrap(), RecoveryPromiseResult::Accepted);
+    let original = storage.load_recovery_promise(world).unwrap();
+    assert!(storage.with_current_lease_publication(&epoch, &next, &descriptor, publish).is_err());
+    assert_eq!(calls.get(), 2);
+    assert_eq!(storage.load_recovery_promise(world).unwrap(), original);
+}
+
+#[test]
+fn lease_publication_and_cleanup_preserve_future_reservation_and_sleep() {
+    let fixture = fixture();
+    let storage = &fixture.storage;
+    let world = fixture.world;
+    let epoch = storage.load_epoch_record(world).unwrap();
+    let membership = storage.load_membership_record(world).unwrap();
+    let descriptor = storage.load_world_descriptor(world).unwrap();
+    let mut reservation = signed_lease(
+        &fixture.authority,
+        world,
+        AuthorityGeneration { epoch: epoch.epoch_number, fencing_token: epoch.fencing_token },
+    )
+    .unwrap();
+    let calls = std::cell::Cell::new(0);
+    let publish = || -> Result<()> {
+        calls.set(calls.get() + 1);
+        Ok(())
+    };
+    storage.save_recovery_reservation(&reservation).unwrap();
+    storage.with_current_lease_publication(&epoch, &membership, &descriptor, publish).unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(storage.clear_recovery_reservation_at(&epoch).unwrap());
+    assert!(!storage.clear_recovery_reservation_at(&epoch).unwrap());
+    let bytes = postcard::to_allocvec(&reservation).unwrap();
+    let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-reservation/archive/v1\0", &bytes);
+    let archive = storage
+        .world_dir(world)
+        .join("metadata/authority-history")
+        .join(format!("recovery-reservation-{hash}.postcard"));
+    assert_eq!(std::fs::read(archive).unwrap(), bytes);
+
+    reservation.epoch += 1;
+    reservation.fencing_token += 1;
+    fixture.member.sign_lease(&mut reservation).unwrap();
+    storage.save_recovery_reservation(&reservation).unwrap();
+    assert!(storage.with_current_lease_publication(&epoch, &membership, &descriptor, publish).is_err());
+    assert!(storage.clear_recovery_reservation_at(&epoch).is_err());
+    assert_eq!(storage.load_recovery_reservation(world).unwrap(), reservation);
+    assert_eq!(calls.get(), 1);
+    // Simulate a separate, clean fixture for the sleep boundary below.
+    let fixture = fixture_with_extra_member(None);
+    let storage = &fixture.storage;
+    let epoch = storage.load_epoch_record(fixture.world).unwrap();
+    let membership = storage.load_membership_record(fixture.world).unwrap();
+    let descriptor = storage.load_world_descriptor(fixture.world).unwrap();
+    let mut sleep = swarm_protocol::SleepRecordV1 {
+        protocol_version: PROTOCOL_VERSION,
+        world_id: fixture.world,
+        latest_snapshot_hash: Hash32([72; 32]),
+        epoch: epoch.epoch_number,
+        fencing_token: epoch.fencing_token,
+        authority_peer_id: fixture.authority.peer_id(),
+        authority_public_key: fixture.authority.public_key(),
+        signature: Vec::new(),
+    };
+    fixture.authority.sign_sleep_record(&mut sleep).unwrap();
+    storage.save_sleep_record(&sleep).unwrap();
+    assert!(storage.with_current_lease_publication(&epoch, &membership, &descriptor, publish).is_err());
+    assert_eq!(calls.get(), 1);
+    assert_eq!(storage.load_sleep_record(fixture.world).unwrap(), sleep);
 }
