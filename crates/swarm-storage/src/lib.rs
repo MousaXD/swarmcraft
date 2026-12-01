@@ -281,6 +281,7 @@ impl Storage {
             encoding: BlobEncoding::Zstd,
         };
         let path = self.blob_path(world, hash, BlobEncoding::Zstd);
+        let _gc = self.lock_blob_gc_for_snapshot_commit(world)?;
         let budget = self.begin_blob_write(world)?;
         if !path.exists() {
             budget.require(encoded.len() as u64)?;

@@ -63,11 +63,11 @@ impl Storage {
 
     pub(crate) fn begin_snapshot_commit_transaction(
         &self,
+        guard: WorldTransactionGuard,
         manifest: &SnapshotManifestV1,
         fence: Option<SnapshotCommitFence>,
         replica_membership: Option<(Hash32, Hash32, swarm_protocol::PeerId)>,
     ) -> Result<SnapshotCommitTransaction, StorageError> {
-        let guard = self.lock_world_transaction(manifest.world_id)?;
         self.ensure_recovery_evidence_superseded_locked(manifest.world_id)?;
         let current = self.load_or_initialize_canonical_head_locked(manifest.world_id)?;
         let previous = current.head;
@@ -151,8 +151,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn validate_canonical_snapshot_namespace(&self, world: WorldId) -> Result<(), StorageError> {
-        let _guard = self.lock_world_transaction(world)?;
+    pub(crate) fn validate_canonical_snapshot_namespace_locked(&self, world: WorldId) -> Result<(), StorageError> {
         let head = self.load_or_initialize_canonical_head_locked(world)?;
         self.validate_no_orphan_manifests_locked(world, head.head)
     }

@@ -225,6 +225,26 @@ impl Storage {
         acquire_gc_lock_blocking(&self.world_dir(world))
     }
 
+    /// Complete-blob promotion and canonical publication share the GC
+    /// namespace lock. Network handlers must retry rather than wait behind
+    /// a foreground checkpoint scan. Acquire before world/payload locks.
+    pub(crate) fn try_lock_blob_gc_for_payload_publish(
+        &self,
+        world: WorldId,
+    ) -> Result<BlobGcCoordinationGuard, StorageError> {
+        let world_dir = self.world_dir(world);
+        fs::create_dir_all(&world_dir).map_err(|source| io_error(&world_dir, source))?;
+        let path = gc_lock_path(&world_dir);
+        let file = open_gc_lock_file(&path)?;
+        match platform_lock::try_lock_exclusive(&file) {
+            Ok(true) => Ok(BlobGcCoordinationGuard { _file: file }),
+            Ok(false) => Err(StorageError::StoragePressure {
+                detail: "complete blob publication or garbage collection is active; retry".into(),
+            }),
+            Err(source) => Err(io_error(&path, source)),
+        }
+    }
+
     /// Releases only the pins owned by one local publication transaction.
     ///
     /// The owner lock file and directory are intentionally left in place while
