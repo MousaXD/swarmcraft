@@ -308,6 +308,9 @@ impl Storage {
             return Err(StorageError::WorldMetadataMismatch);
         }
         reservation.validate_semantics()?;
+        // These control records may be removed and recreated with identical
+        // bytes. Do not reuse an earlier process-local durability result.
+        confirm_existing_exact(&path, &bytes)?;
         Ok(reservation)
     }
 
@@ -584,6 +587,7 @@ impl Storage {
             return Err(StorageError::WorldMetadataMismatch);
         }
         record.validate_semantics()?;
+        confirm_existing_exact(&path, &bytes)?;
         Ok(record)
     }
 
@@ -633,6 +637,7 @@ impl Storage {
             return Err(StorageError::WorldMetadataMismatch);
         }
         record.validate_semantics()?;
+        confirm_existing_exact(&path, &bytes)?;
         Ok(record)
     }
 
@@ -2048,6 +2053,117 @@ mod tests {
         }
         store.publish_non_recovery_epoch_at(Some(&record), &record).unwrap();
         assert_eq!(store.load_epoch_record(world).unwrap(), record);
+    }
+
+    #[test]
+    fn ordinary_transfer_visibility_requires_durability() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Storage::open(temp.path()).unwrap();
+        let world = WorldId([0x97; 32]);
+        let identity = swarm_core::PeerIdentity::from_secret_bytes([42; 32]);
+        let mut record = AuthorityTransferV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            from_peer_id: identity.peer_id(),
+            to_peer_id: PeerId([3; 32]),
+            base_snapshot_hash: Hash32([4; 32]),
+            next_epoch: 2,
+            next_fencing_token: 2,
+            phase: TransferPhase::Prepared,
+            signer_peer_id: identity.peer_id(),
+            signer_public_key: identity.public_key(),
+            signature: Vec::new(),
+        };
+        record.signature = identity.sign(&record.signing_bytes().unwrap());
+        assert_visible_control_read_sync(
+            &temp,
+            store,
+            world,
+            "transfer.postcard",
+            &record,
+            |store| store.save_transfer_record(&record),
+            |store| store.load_transfer_record(world),
+        );
+    }
+
+    #[test]
+    fn ordinary_sleep_visibility_requires_durability() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Storage::open(temp.path()).unwrap();
+        let world = WorldId([0x98; 32]);
+        let identity = swarm_core::PeerIdentity::from_secret_bytes([42; 32]);
+        let mut record = SleepRecordV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            latest_snapshot_hash: Hash32([3; 32]),
+            epoch: 1,
+            fencing_token: 1,
+            authority_peer_id: identity.peer_id(),
+            authority_public_key: identity.public_key(),
+            signature: Vec::new(),
+        };
+        record.signature = identity.sign(&record.signing_bytes().unwrap());
+        assert_visible_control_read_sync(
+            &temp,
+            store,
+            world,
+            "sleep.postcard",
+            &record,
+            |store| store.save_sleep_record(&record),
+            |store| store.load_sleep_record(world),
+        );
+    }
+
+    #[test]
+    fn ordinary_reservation_visibility_requires_durability() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Storage::open(temp.path()).unwrap();
+        let world = WorldId([0x99; 32]);
+        let identity = swarm_core::PeerIdentity::from_secret_bytes([42; 32]);
+        let mut record = reservation(world, 6, 8, 12);
+        record.authority_peer_id = identity.peer_id();
+        record.authority_public_key = identity.public_key();
+        record.signature = identity.sign(&record.signing_bytes().unwrap());
+        assert_visible_control_read_sync(
+            &temp,
+            store,
+            world,
+            "recovery-reservation.postcard",
+            &record,
+            |store| store.save_recovery_reservation(&record),
+            |store| store.load_recovery_reservation(world),
+        );
+    }
+
+    fn assert_visible_control_read_sync<T: serde::Serialize + std::fmt::Debug + PartialEq>(
+        temp: &tempfile::TempDir,
+        store: Storage,
+        world: WorldId,
+        name: &str,
+        expected: &T,
+        save: impl Fn(&Storage) -> Result<(), StorageError>,
+        load: impl Fn(&Storage) -> Result<T, StorageError>,
+    ) {
+        use crate::transaction::{fail_next_atomic_post_rename_sync_for_test, fail_next_directory_sync_for_test};
+        let path = store.control_path(world, name);
+        fail_next_atomic_post_rename_sync_for_test(&path);
+        assert!(save(&store).unwrap_err().to_string().contains("injected directory sync failure"));
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes, postcard::to_allocvec(expected).unwrap());
+        fail_next_directory_sync_for_test(path.parent().unwrap());
+        assert!(load(&store).unwrap_err().to_string().contains("injected directory sync failure"));
+        drop(store);
+        let store = Storage::open(temp.path()).unwrap();
+        fail_next_directory_sync_for_test(&store.world_dir(world));
+        assert!(load(&store).unwrap_err().to_string().contains("injected directory sync failure"));
+        assert_eq!(&load(&store).unwrap(), expected);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // Even a previously confirmed identical record can be removed and
+        // recreated. A warm handle must not exempt it from the next barrier.
+        fail_next_directory_sync_for_test(path.parent().unwrap());
+        assert!(load(&store.clone()).unwrap_err().to_string().contains("injected directory sync failure"));
+        assert_eq!(&load(&store).unwrap(), expected);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]
