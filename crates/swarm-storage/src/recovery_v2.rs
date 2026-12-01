@@ -93,6 +93,33 @@ impl Storage {
         })
     }
 
+    /// A persisted but not yet promoted certificate for this exact current
+    /// predecessor. This is evidence only: callers must verify the signed
+    /// ballot, durable promise, canonical checkpoint, membership and quorum.
+    pub fn load_pending_recovery_certificate(
+        &self,
+        predecessor: &EpochRecordV1,
+    ) -> Result<Option<RecoveryCertificateV1>, StorageError> {
+        let world = predecessor.world_id;
+        let _guard = self.lock_world_transaction(world)?;
+        if self.load_epoch_record(world)? != *predecessor {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        let certificates = self.load_recovery_certificates(world)?;
+        let generation = (predecessor.epoch_number, predecessor.fencing_token);
+        let mut pending = certificates.into_iter().flatten().filter(|proof| certificate_generation(proof) > generation);
+        let Some(proof) = pending.next() else { return Ok(None) };
+        if proof.ballot.base_epoch != generation.0
+            || proof.ballot.base_fencing_token != generation.1
+            || Some(proof.ballot.target_epoch) != generation.0.checked_add(1)
+            || Some(proof.ballot.target_fencing_token) != generation.1.checked_add(1)
+            || pending.any(|other| other != proof)
+        {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        Ok(Some(proof))
+    }
+
     /// Called under the world lock before replacing the accepted epoch.
     /// Pending certificates for unsuccessful candidates are not archived as
     /// accepted proofs. Legacy missing proofs remain missing, not invented.
@@ -417,12 +444,18 @@ mod tests {
         // original durable quorum evidence until promotion commits.
         assert_eq!(reopened.load_recovery_certificate(world).unwrap(), current);
         assert_eq!(reopened.load_recovery_certificates(world).unwrap(), [Some(current.clone()), Some(next.clone())]);
+        assert_eq!(
+            reopened.load_pending_recovery_certificate(&accepted_epoch_for(&current)).unwrap(),
+            Some(next.clone())
+        );
+        assert!(reopened.load_pending_recovery_certificate(&accepted_epoch_for(&next)).is_err());
         reopened.save_recovery_certificate(&current).unwrap();
         reopened.save_epoch_record(&accepted_epoch_for(&next)).unwrap();
         drop(reopened);
 
         let reopened = Storage::open(temp.path()).unwrap();
         assert_eq!(reopened.load_recovery_certificate(world).unwrap(), next);
+        assert_eq!(reopened.load_pending_recovery_certificate(&accepted_epoch_for(&next)).unwrap(), None);
         let mut third = next.clone();
         third.ballot.base_epoch += 1;
         third.ballot.base_fencing_token += 1;

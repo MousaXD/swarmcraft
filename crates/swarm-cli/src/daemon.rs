@@ -2571,6 +2571,13 @@ fn ensure_local_recovery_promise_allows_certificate(storage: &Storage, ballot: &
     Ok(())
 }
 
+fn same_recovery_value(a: &RecoveryBallotV1, b: &RecoveryBallotV1) -> bool {
+    a.protocol_version == b.protocol_version
+        && swarm_consensus::same_canonical_base(a, b)
+        && a.candidate_peer_id == b.candidate_peer_id
+        && a.candidate_public_key == b.candidate_public_key
+}
+
 fn drive_recovery_ballot(
     attempt: RecoveryAttempt<'_>,
     node: &mut SwarmNode,
@@ -2600,94 +2607,134 @@ fn drive_recovery_ballot(
     let membership = storage.load_membership_record(world)?;
     verify_membership_signature(&membership)?;
     let membership_hash = membership.record_hash()?;
-    let durable_round = load_optional_recovery_promise(storage, world)?.map_or(0, |promise| promise.ballot.round);
-    let floor = runtime.recovery_round_floor.get(&world).copied().unwrap_or(0).max(durable_round);
+    if membership.members != descriptor.members {
+        return Ok(());
+    }
+    let template = RecoveryBallotV1 {
+        protocol_version: PROTOCOL_VERSION,
+        world_id: world,
+        base_epoch: previous.epoch_number,
+        base_fencing_token: previous.fencing_token,
+        target_epoch: recovery_generation.epoch,
+        target_fencing_token: recovery_generation.fencing_token,
+        round: 1,
+        candidate_peer_id: identity.peer_id(),
+        candidate_public_key: identity.public_key(),
+        base_snapshot_hash,
+        base_state_hash: latest.state_root,
+        membership_hash,
+        signature: Vec::new(),
+    };
+    let durable = load_optional_recovery_promise(storage, world)?;
+    let pending = storage.load_pending_recovery_certificate(previous)?;
+    if let Some(promise) = durable.as_ref() {
+        if !same_recovery_value(&promise.ballot, &template)
+            || promise.vote.voter_peer_id != identity.peer_id()
+            || promise.vote.voter_public_key != identity.public_key()
+        {
+            return Ok(());
+        }
+    }
+    if let Some(proof) = pending.as_ref() {
+        if durable.as_ref().is_none_or(|promise| {
+            !same_recovery_value(&proof.ballot, &promise.ballot) || proof.ballot.round > promise.ballot.round
+        }) {
+            // Never silently replace an unrelated or newer persisted proof.
+            return Ok(());
+        }
+    }
+    let durable_round = durable.as_ref().map_or(0, |promise| promise.ballot.round);
+    let rejected_round = runtime.recovery_round_floor.get(&world).copied().unwrap_or(0);
+    let floor = rejected_round.max(durable_round);
     let active_is_usable = runtime.recovery_ballots.get(&world).is_some_and(|ballot| {
-        ballot.base_epoch == previous.epoch_number
-            && ballot.base_fencing_token == previous.fencing_token
-            && ballot.target_epoch == recovery_generation.epoch
-            && ballot.target_fencing_token == recovery_generation.fencing_token
-            && ballot.candidate_peer_id == identity.peer_id()
-            && ballot.base_snapshot_hash == base_snapshot_hash
-            && ballot.base_state_hash == latest.state_root
-            && ballot.membership_hash == membership_hash
+        same_recovery_value(ballot, &template)
             && ballot.round >= floor
+            && durable.as_ref().is_some_and(|promise| promise.ballot == *ballot)
     });
+    if runtime.recovery_ballots.contains_key(&world) && durable.is_none() {
+        bail!("cached recovery ballot lost its durable promise");
+    }
 
     if !active_is_usable {
-        let round = floor.checked_add(1).context("recovery round counter exhausted")?.max(1);
-        let mut ballot = RecoveryBallotV1 {
-            protocol_version: PROTOCOL_VERSION,
-            world_id: world,
-            base_epoch: previous.epoch_number,
-            base_fencing_token: previous.fencing_token,
-            target_epoch: recovery_generation.epoch,
-            target_fencing_token: recovery_generation.fencing_token,
-            round,
-            candidate_peer_id: identity.peer_id(),
-            candidate_public_key: identity.public_key(),
-            base_snapshot_hash,
-            base_state_hash: latest.state_root,
-            membership_hash,
-            signature: Vec::new(),
-        };
-        sign_recovery_ballot(identity, &mut ballot)?;
-        let mut local_vote = RecoveryVoteV1 {
-            protocol_version: PROTOCOL_VERSION,
-            world_id: world,
-            ballot_hash: ballot.ballot_hash()?,
-            base_epoch: ballot.base_epoch,
-            target_epoch: ballot.target_epoch,
-            round: ballot.round,
-            candidate_peer_id: ballot.candidate_peer_id,
-            voter_peer_id: identity.peer_id(),
-            voter_public_key: identity.public_key(),
-            signature: Vec::new(),
-        };
-        sign_recovery_vote(identity, &mut local_vote)?;
-        match storage.promise_recovery_ballot(&ballot, &local_vote)? {
-            RecoveryPromiseResult::Accepted => {}
-            RecoveryPromiseResult::Idempotent => {
-                local_vote = storage.load_recovery_promise(world)?.vote;
+        if let Some(promise) = durable.as_ref().filter(|promise| promise.ballot.round > rejected_round) {
+            // A restart does not constitute a new election round. Restore the
+            // exact signed local vote, without invalidating a chosen certificate.
+            runtime.recovery_votes.retain(|(vote_world, _), _| *vote_world != world);
+            runtime.recovery_votes.insert((world, identity.peer_id()), promise.vote.clone());
+            runtime.recovery_ballots.insert(world, promise.ballot.clone());
+        } else {
+            let round = floor.checked_add(1).context("recovery round counter exhausted")?.max(1);
+            let mut ballot = RecoveryBallotV1 { round, ..template.clone() };
+            sign_recovery_ballot(identity, &mut ballot)?;
+            let mut local_vote = RecoveryVoteV1 {
+                protocol_version: PROTOCOL_VERSION,
+                world_id: world,
+                ballot_hash: ballot.ballot_hash()?,
+                base_epoch: ballot.base_epoch,
+                target_epoch: ballot.target_epoch,
+                round: ballot.round,
+                candidate_peer_id: ballot.candidate_peer_id,
+                voter_peer_id: identity.peer_id(),
+                voter_public_key: identity.public_key(),
+                signature: Vec::new(),
+            };
+            sign_recovery_vote(identity, &mut local_vote)?;
+            match storage.promise_recovery_ballot(&ballot, &local_vote)? {
+                RecoveryPromiseResult::Accepted => {}
+                RecoveryPromiseResult::Idempotent => {
+                    local_vote = storage.load_recovery_promise(world)?.vote;
+                }
+                RecoveryPromiseResult::Rejected { highest_round } => {
+                    runtime.recovery_round_floor.insert(world, highest_round);
+                    return Ok(());
+                }
             }
-            RecoveryPromiseResult::Rejected { highest_round } => {
-                runtime.recovery_round_floor.insert(world, highest_round);
-                return Ok(());
-            }
+            runtime.recovery_votes.retain(|(vote_world, _), _| *vote_world != world);
+            runtime.recovery_votes.insert((world, identity.peer_id()), local_vote);
+            runtime.recovery_ballots.insert(world, ballot);
         }
-        runtime.recovery_votes.retain(|(vote_world, _), _| *vote_world != world);
-        runtime.recovery_votes.insert((world, identity.peer_id()), local_vote);
-        runtime.recovery_ballots.insert(world, ballot);
     }
 
     let ballot = runtime.recovery_ballots.get(&world).context("active recovery ballot disappeared")?.clone();
-    let ballot_hash = ballot.ballot_hash()?;
-    for (transport_peer, application_peer) in &runtime.authenticated_peers {
-        if *application_peer == identity.peer_id() || !visible_peers.contains(application_peer) {
-            continue;
-        }
-        if recovery_ballot_request_pending(outbound, world, *application_peer, ballot_hash) {
-            continue;
-        }
-        let request_id = node.send_request(transport_peer, WireRequest::RecoveryBallot(Box::new(ballot.clone())))?;
-        outbound.insert(
-            request_key(&request_id),
-            OutboundContext::RecoveryBallot { world, peer: *application_peer, ballot_hash },
-        );
-    }
-
     let members =
-        descriptor.members.iter().filter(|member| !member.banned).map(|member| member.peer_id).collect::<Vec<_>>();
-    let votes = runtime
-        .recovery_votes
-        .iter()
-        .filter(|((vote_world, _), vote)| *vote_world == world && vote.matches_ballot(&ballot).unwrap_or(false))
-        .map(|(_, vote)| vote.clone())
-        .collect::<Vec<_>>();
-    if !has_quorum(members.len(), votes.len()) {
-        return Ok(());
-    }
-    let certificate = RecoveryCertificateV1 { ballot: ballot.clone(), votes };
+        membership.members.iter().filter(|member| !member.banned).map(|member| member.peer_id).collect::<Vec<_>>();
+    let certificate = if let Some(proof) = pending.filter(|proof| proof.ballot == ballot) {
+        // Reuse the exact proof only for the still-current durable promise.
+        // Reverify every signature and the signed canonical voter set below.
+        let local_vote = storage.load_recovery_promise(world)?.vote;
+        if !proof.votes.contains(&local_vote) {
+            bail!("persisted recovery certificate lacks its local durable vote");
+        }
+        proof
+    } else {
+        let ballot_hash = ballot.ballot_hash()?;
+        for (transport_peer, application_peer) in &runtime.authenticated_peers {
+            if *application_peer == identity.peer_id() || !visible_peers.contains(application_peer) {
+                continue;
+            }
+            if recovery_ballot_request_pending(outbound, world, *application_peer, ballot_hash) {
+                continue;
+            }
+            let request_id =
+                node.send_request(transport_peer, WireRequest::RecoveryBallot(Box::new(ballot.clone())))?;
+            outbound.insert(
+                request_key(&request_id),
+                OutboundContext::RecoveryBallot { world, peer: *application_peer, ballot_hash },
+            );
+        }
+
+        let votes = runtime
+            .recovery_votes
+            .iter()
+            .filter(|((vote_world, _), vote)| *vote_world == world && vote.matches_ballot(&ballot).unwrap_or(false))
+            .map(|(_, vote)| vote.clone())
+            .collect::<Vec<_>>();
+        if !has_quorum(members.len(), votes.len()) {
+            return Ok(());
+        }
+        RecoveryCertificateV1 { ballot: ballot.clone(), votes }
+    };
+    verify_recovery_ballot_signature(&certificate.ballot)?;
     validate_recovery_certificate_shape(&certificate, &members)?;
     for vote in &certificate.votes {
         verify_recovery_vote_signature(vote)?;
@@ -2709,6 +2756,12 @@ fn drive_recovery_ballot(
     }
     let next = hosting_budget::with_consent_guarded_operation(paths, world, &consent, || {
         ensure_active_recovery_promise(storage, &ballot)?;
+        if storage.load_epoch_record(world)? != *previous
+            || storage.load_membership_record(world)? != membership
+            || storage.latest_snapshot(world)?.as_ref() != Some(latest)
+        {
+            bail!("canonical recovery base changed before promotion");
+        }
         promote_recovery_epoch(storage, identity, previous, latest, wake)
     })?;
     if wake {
@@ -6131,11 +6184,14 @@ fn handle_response(
             WireResponse::RecoveryRejected { highest_round, reason },
         ) => {
             warn!(world = %world, %highest_round, %reason, "peer rejected recovery ballot");
-            let active_round = runtime
+            let Some(active_round) = runtime
                 .recovery_ballots
                 .get(&world)
                 .filter(|ballot| ballot.ballot_hash().ok() == Some(ballot_hash))
-                .map_or(0, |ballot| ballot.round);
+                .map(|ballot| ballot.round)
+            else {
+                return Ok(());
+            };
             if highest_round >= active_round {
                 runtime
                     .recovery_round_floor

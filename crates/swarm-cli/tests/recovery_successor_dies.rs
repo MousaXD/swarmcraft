@@ -431,6 +431,10 @@ fn formed_recovery_certificate_locks_value_until_certified_candidate_resumes() {
     });
     assert_eq!(first_successor.storage.load_epoch_record(world).unwrap().epoch_number, 1);
     survivor_daemons[first_index].stop();
+    let chosen = first_successor.storage.load_recovery_certificate(world).unwrap();
+    let original_promise = first_successor.storage.load_recovery_promise(world).unwrap();
+    assert_eq!(chosen.ballot, original_promise.ballot);
+    assert!(chosen.votes.contains(&original_promise.vote));
 
     let remaining = survivors
         .iter()
@@ -487,9 +491,12 @@ fn formed_recovery_certificate_locks_value_until_certified_candidate_resumes() {
         permit_generation(first_successor, world)
             .is_some_and(|(epoch, fencing, heartbeat)| epoch == 2 && fencing == 2 && heartbeat >= 2)
     });
+    assert_eq!(first_successor.storage.load_recovery_certificate(world).unwrap(), chosen);
     for peer in &remaining {
         assert!(permit_generation(peer, world).is_none());
+        assert_eq!(peer.storage.load_recovery_certificate(world).unwrap(), chosen);
     }
+    eprintln!("EXACT_DURABLE_CERTIFICATE_RESUMED");
 
     let authority_addr = transport_address(first_successor);
     let authority_bootstrap = vec![authority_addr];
