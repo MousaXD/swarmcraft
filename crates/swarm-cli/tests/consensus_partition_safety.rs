@@ -14,14 +14,18 @@ use swarm_cli::{
     migration::{save_runtime_config, RuntimeLaunchConfig},
 };
 use swarm_consensus::membership_vote_for;
-use swarm_core::{create_world_genesis_with_fingerprint, random_nonce, sign_world_config, DataPaths, PeerIdentity};
+use swarm_core::{
+    create_world_genesis_with_fingerprint, random_nonce, sign_recovery_ballot, sign_recovery_vote, sign_world_config,
+    DataPaths, PeerIdentity,
+};
 use swarm_network::load_or_create_transport_key;
 use swarm_protocol::{
     AuthorityPolicyV1, EpochMode, EpochRecordV1, InviteV1, JoinRequestV1, MembershipPolicyV1, MembershipProposalV1,
-    MembershipRecordV1, RuntimeCompatibilityManifestV1, SnapshotManifestV1, WorldConfigV1, WorldDescriptorV1, WorldId,
-    WorldMemberV1, WorldPresentationV1, WorldVisibilityV1, PROTOCOL_VERSION, STORAGE_SCHEMA_VERSION,
+    MembershipRecordV1, RecoveryBallotV1, RecoveryVoteV1, RuntimeCompatibilityManifestV1, SnapshotManifestV1,
+    WorldConfigV1, WorldDescriptorV1, WorldId, WorldMemberV1, WorldPresentationV1, WorldVisibilityV1, PROTOCOL_VERSION,
+    STORAGE_SCHEMA_VERSION,
 };
-use swarm_storage::{MembershipPromiseResult, SnapshotContext, Storage, WorldMetadataV1};
+use swarm_storage::{MembershipPromiseResult, RecoveryPromiseResult, SnapshotContext, Storage, WorldMetadataV1};
 use tempfile::TempDir;
 
 const WAIT_STEP: Duration = Duration::from_millis(200);
@@ -83,7 +87,7 @@ fn address(peer: &PeerFixture) -> String {
     format!("/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{}", peer.port, peer.transport_peer)
 }
 
-fn spawn_daemon(peer: &PeerFixture, application_peers: &[String]) -> ManagedChild {
+fn daemon_command(peer: &PeerFixture, application_peers: &[String]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_swarmcraft"));
     command
         .arg("--data-dir")
@@ -99,7 +103,11 @@ fn spawn_daemon(peer: &PeerFixture, application_peers: &[String]) -> ManagedChil
     for address in application_peers {
         command.arg("--peer").arg(address);
     }
-    ManagedChild(command.spawn().unwrap())
+    command
+}
+
+fn spawn_daemon(peer: &PeerFixture, application_peers: &[String]) -> ManagedChild {
+    ManagedChild(daemon_command(peer, application_peers).spawn().unwrap())
 }
 
 fn wait_until(label: &str, timeout: Duration, mut predicate: impl FnMut() -> bool) {
@@ -601,6 +609,113 @@ fn withdrawn_successors_cannot_receive_recovery_permits_despite_quorum() {
         assert_eq!(snapshot.manifest_hash().unwrap(), manifest.manifest_hash().unwrap());
     }
     assert!(daemon_b.alive() && daemon_c.alive(), "player-only peers must remain connected as replicas");
+}
+
+#[test]
+fn promised_voters_cannot_renew_the_predecessors_lease_after_reconnecting() {
+    let a = peer_fixture();
+    let b = peer_fixture();
+    let c = peer_fixture();
+    let source_temp = tempfile::tempdir().unwrap();
+    let (metadata, config, descriptor, membership, epoch, manifest) =
+        build_seed(&a, &[&a, &b, &c], "recovery-promise-lease-fence", &source_temp);
+    let source = source_temp.path().join("world");
+    let seed = Seed {
+        metadata: &metadata,
+        config: &config,
+        descriptor: &descriptor,
+        membership: &membership,
+        epoch: &epoch,
+        manifest: &manifest,
+        source: &source,
+        authority: &a,
+    };
+    install_seed(&b, &seed);
+    install_seed(&c, &seed);
+    let world = metadata.world_id;
+
+    // Persist genuine signed votes only while their daemon is stopped.
+    // The fixture models an interrupted collection before publication, not
+    // a fabricated certificate, an epoch advance, or a real Minecraft run.
+    let mut ballot = RecoveryBallotV1 {
+        protocol_version: PROTOCOL_VERSION,
+        world_id: world,
+        base_epoch: epoch.epoch_number,
+        base_fencing_token: epoch.fencing_token,
+        target_epoch: epoch.epoch_number + 1,
+        target_fencing_token: epoch.fencing_token + 1,
+        round: 1,
+        candidate_peer_id: b.identity.peer_id(),
+        candidate_public_key: b.identity.public_key(),
+        base_snapshot_hash: manifest.manifest_hash().unwrap(),
+        base_state_hash: manifest.state_root,
+        membership_hash: membership.record_hash().unwrap(),
+        signature: Vec::new(),
+    };
+    sign_recovery_ballot(&b.identity, &mut ballot).unwrap();
+    let persist_vote = |peer: &PeerFixture| {
+        let mut vote = RecoveryVoteV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            ballot_hash: ballot.ballot_hash().unwrap(),
+            base_epoch: ballot.base_epoch,
+            target_epoch: ballot.target_epoch,
+            round: ballot.round,
+            candidate_peer_id: ballot.candidate_peer_id,
+            voter_peer_id: peer.identity.peer_id(),
+            voter_public_key: peer.identity.public_key(),
+            signature: Vec::new(),
+        };
+        sign_recovery_vote(&peer.identity, &mut vote).unwrap();
+        assert_eq!(peer.storage.promise_recovery_ballot(&ballot, &vote).unwrap(), RecoveryPromiseResult::Accepted);
+        peer.storage.load_recovery_promise(world).unwrap()
+    };
+
+    let log_path = a._temp.path().join("authority.log");
+    let log = fs::File::create(&log_path).unwrap();
+    let mut daemon_a = ManagedChild(
+        daemon_command(&a, &[]).stdout(Stdio::from(log.try_clone().unwrap())).stderr(Stdio::from(log)).spawn().unwrap(),
+    );
+    thread::sleep(Duration::from_millis(400));
+    let mut daemon_b = spawn_daemon(&b, &[address(&a)]);
+    wait_until("unpromised B supplies old majority", Duration::from_secs(25), || {
+        permit(&a, world).is_some_and(|(ep, fence, _)| ep == epoch.epoch_number && fence == epoch.fencing_token)
+    });
+    daemon_b.stop();
+    wait_until("old permit disappears after B stops", Duration::from_secs(15), || permit(&a, world).is_none());
+    let b_promise = persist_vote(&b);
+    let mut daemon_b = spawn_daemon(&b, &[address(&a)]);
+    let mut daemon_c = spawn_daemon(&c, &[address(&a)]);
+    let refused = |peer: &PeerFixture| {
+        fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line.contains("LEASE_RECOVERY_FENCED") && line.contains(&peer.identity.peer_id().to_string()))
+    };
+    wait_until("authenticated B refuses predecessor lease", Duration::from_secs(25), || refused(&b));
+    wait_until("unpromised C still supplies a majority", Duration::from_secs(25), || {
+        permit(&a, world).is_some_and(|(ep, fence, _)| ep == epoch.epoch_number && fence == epoch.fencing_token)
+    });
+    daemon_c.stop();
+    wait_until("old authority cannot count promised B alone", Duration::from_secs(15), || permit(&a, world).is_none());
+    let c_promise = persist_vote(&c);
+    let mut daemon_c = spawn_daemon(&c, &[address(&a)]);
+    wait_until("authenticated C refuses predecessor lease", Duration::from_secs(25), || refused(&c));
+
+    // Observe longer than two lease durations after both signed refusals.
+    // An old permit must not reappear, nor may any promise disappear.
+    let until = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < until {
+        for peer in [&a, &b, &c] {
+            assert!(permit(peer, world).is_none(), "no uncertified generation may receive a permit");
+            assert_eq!(peer.storage.load_epoch_record(world).unwrap(), epoch);
+        }
+        assert!(daemon_a.alive() && daemon_b.alive() && daemon_c.alive());
+        thread::sleep(WAIT_STEP);
+    }
+    assert_eq!(b.storage.load_recovery_promise(world).unwrap(), b_promise);
+    assert_eq!(c.storage.load_recovery_promise(world).unwrap(), c_promise);
+    eprintln!("RECOVERY_PROMISE_LEASE_FENCE_PASS: independent old majority works; both promised voters refuse");
 }
 
 #[test]

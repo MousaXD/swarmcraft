@@ -2343,6 +2343,14 @@ fn maintain_authority_leases(
             && epoch.authority_peer_id == identity.peer_id()
             && epoch.authority_public_key == identity.public_key()
         {
+            if let Err(error) = ensure_recovery_allows_lease(storage, &epoch) {
+                clear_permit(paths, world)?;
+                support_metrics::observe(Metric::LeasePermit, Outcome::Fenced, None, None);
+                runtime.permit_heartbeats.remove(&world);
+                runtime.lease_acks.retain(|(w, _), _| *w != world);
+                warn!(%world, %error, "durable recovery state fences local authority lease");
+                continue;
+            }
             // A replica-only daemon never renews a local hosting permit or
             // promotes authority artifacts, even for a stale self-owned epoch.
             // Retain shared profile ownership across all writes in this tick.
@@ -2533,6 +2541,21 @@ fn ensure_active_recovery_promise(storage: &Storage, ballot: &RecoveryBallotV1) 
     if durable.ballot.ballot_hash()? != ballot.ballot_hash()? {
         return Err(anyhow!("cached recovery ballot differs from its durable promise"));
     }
+    Ok(())
+}
+
+/// A durable recovery vote is a promise not to renew the predecessor's
+/// authority. The lease path must enforce the same fence as live route votes,
+/// including after daemon restart. Unreadable or invalid promises deny renewal.
+fn ensure_recovery_allows_lease(storage: &Storage, epoch: &EpochRecordV1) -> Result<()> {
+    if let Some(promise) = load_optional_recovery_promise(storage, epoch.world_id)? {
+        if (promise.ballot.target_epoch, promise.ballot.target_fencing_token)
+            > (epoch.epoch_number, epoch.fencing_token)
+        {
+            bail!("higher durable recovery promise fences authority lease");
+        }
+    }
+    swarm_cli::live_authority::require_live_recovery_reservation(storage, epoch.world_id, epoch)?;
     Ok(())
 }
 
@@ -5696,6 +5719,19 @@ fn handle_request(
             {
                 return Err(anyhow!("lease does not match the accepted authority epoch"));
             }
+            if let Err(error) = ensure_recovery_allows_lease(storage, &epoch) {
+                // Do not extend the old lease or its recovery settling window.
+                // The existing expiry remains intact, not shortened by refusal.
+                tracing::debug!(world = %lease.world_id, %error, "durable recovery state rejected lease");
+                node.respond(
+                    channel,
+                    WireResponse::Error {
+                        code: "LEASE_RECOVERY_FENCED".into(),
+                        message: "Durable recovery state prevents authority lease renewal".into(),
+                    },
+                )?;
+                return Ok(());
+            }
             let expires_at = state.now + Duration::from_millis(lease.lease_duration_ms);
             state
                 .leases
@@ -6069,6 +6105,15 @@ fn handle_response(
                     }
                 }
             }
+        }
+        (Some(OutboundContext::Lease { world, peer, generation }), WireResponse::Error { code, message }) => {
+            if runtime.authenticated_peers.get(transport_peer) == Some(&peer)
+                && node.application_peer(transport_peer) == Some(peer)
+                && runtime.lease_acks.get(&(world, peer)).is_some_and(|ack| ack.generation == generation)
+            {
+                runtime.lease_acks.remove(&(world, peer));
+            }
+            warn!(%world, %peer, %code, %message, "peer rejected authority lease");
         }
         (Some(OutboundContext::RecoveryBallot { world, peer, ballot_hash }), WireResponse::RecoveryVote(vote)) => {
             let vote = *vote;

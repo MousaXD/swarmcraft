@@ -587,6 +587,39 @@ fn cached_recovery_ballot_must_match_readable_durable_promise_before_certificati
     assert_eq!(fixture.storage.load_epoch_record(fixture.world).unwrap().epoch_number, 0);
 }
 
+#[test]
+fn durable_recovery_vote_fences_lease_renewal_across_restart() {
+    let fixture = fixture();
+    let storage = &fixture.storage;
+    let epoch = storage.load_epoch_record(fixture.world).unwrap();
+    assert!(ensure_recovery_allows_lease(storage, &epoch).is_ok());
+
+    let (ballot, vote) = signed_recovery_ballot_and_vote(&fixture);
+    assert_eq!(storage.promise_recovery_ballot(&ballot, &vote).unwrap(), RecoveryPromiseResult::Accepted);
+    let original = storage.load_recovery_promise(fixture.world).unwrap();
+    let reopened = Storage::open(fixture._temp.path()).unwrap();
+    assert!(ensure_recovery_allows_lease(&reopened, &epoch).is_err());
+    assert_eq!(reopened.load_recovery_promise(fixture.world).unwrap(), original);
+
+    let path = storage.world_dir(fixture.world).join("metadata/recovery-promise.postcard");
+    let mut tampered = original.clone();
+    tampered.vote.signature[0] ^= 0x55;
+    std::fs::write(&path, postcard::to_allocvec(&tampered).unwrap()).unwrap();
+    assert!(ensure_recovery_allows_lease(&reopened, &epoch).is_err());
+    std::fs::write(&path, b"unreadable promise").unwrap();
+    assert!(ensure_recovery_allows_lease(&reopened, &epoch).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"unreadable promise");
+    std::fs::write(&path, postcard::to_allocvec(&original).unwrap()).unwrap();
+
+    // An accepted successor generation is not fenced by a predecessor's
+    // promise. The caller must independently authorize the accepted epoch.
+    let mut successor = epoch.clone();
+    successor.epoch_number = ballot.target_epoch;
+    successor.fencing_token = ballot.target_fencing_token;
+    assert!(ensure_recovery_allows_lease(&reopened, &successor).is_ok());
+    assert_eq!(reopened.load_recovery_promise(fixture.world).unwrap(), original);
+}
+
 #[cfg(unix)]
 #[test]
 fn dangling_durable_recovery_promise_rejects_inbound_certificate_and_cached_ballot() {
