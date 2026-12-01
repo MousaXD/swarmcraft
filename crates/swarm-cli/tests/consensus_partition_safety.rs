@@ -542,6 +542,7 @@ fn five_peer_membership_churn_partition_cannot_activate_new_voter_universe() {
             .any(|(ep, fence, heartbeat)| ep == 2 && fence == 2 && heartbeat >= 1)
     });
     assert!(daemon_b.alive() && daemon_c.alive());
+    eprintln!("MEMBERSHIP_CHURN_OLD_QUORUM_RECOVERED");
 }
 
 #[test]
@@ -610,6 +611,7 @@ fn withdrawn_successors_cannot_receive_recovery_permits_despite_quorum() {
         assert_eq!(snapshot.manifest_hash().unwrap(), manifest.manifest_hash().unwrap());
     }
     assert!(daemon_b.alive() && daemon_c.alive(), "player-only peers must remain connected as replicas");
+    eprintln!("WITHDRAWN_SUCCESSORS_NO_PERMIT");
 }
 
 #[test]
@@ -764,6 +766,7 @@ fn three_peer_divergent_membership_partition_cannot_form_two_quorums() {
     assert!(daemon_b.alive());
     assert!(permit(&b, metadata.world_id).is_none());
     assert_eq!(b.storage.load_epoch_record(metadata.world_id).unwrap().epoch_number, 1);
+    eprintln!("DIVERGENT_MEMBERSHIP_NO_SPLIT_QUORUM");
 }
 
 fn assert_unclean_quorum_loss_does_not_enter_solo(member_count: usize) {
@@ -945,4 +948,5 @@ fn stale_removed_voter_prepare_blocks_old_quorum_and_receives_revocation() {
     assert!(d.storage.load_membership_promise(metadata.world_id).is_err());
     assert!(permit(&d, metadata.world_id).is_none());
     assert!(daemon_a.alive() && daemon_d.alive());
+    eprintln!("REMOVED_VOTER_FENCED_AND_REVOKED");
 }

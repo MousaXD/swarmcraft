@@ -17,7 +17,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import time
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
@@ -41,6 +40,26 @@ CASES = {
         "formed_recovery_certificate_locks_value_until_certified_candidate_resumes",
         r"EXACT_DURABLE_CERTIFICATE_RESUMED",
     ),
+    "membership-churn": (
+        "consensus_partition_safety",
+        "five_peer_membership_churn_partition_cannot_activate_new_voter_universe",
+        r"MEMBERSHIP_CHURN_OLD_QUORUM_RECOVERED",
+    ),
+    "withdrawn-successors": (
+        "consensus_partition_safety",
+        "withdrawn_successors_cannot_receive_recovery_permits_despite_quorum",
+        r"WITHDRAWN_SUCCESSORS_NO_PERMIT",
+    ),
+    "divergent-membership": (
+        "consensus_partition_safety",
+        "three_peer_divergent_membership_partition_cannot_form_two_quorums",
+        r"DIVERGENT_MEMBERSHIP_NO_SPLIT_QUORUM",
+    ),
+    "removed-voter": (
+        "consensus_partition_safety",
+        "stale_removed_voter_prepare_blocks_old_quorum_and_receives_revocation",
+        r"REMOVED_VOTER_FENCED_AND_REVOKED",
+    ),
 }
 SKIPS = (
     "Skipping positive quorum-recovery process scenario because safe hosting capacity is unavailable",
@@ -57,11 +76,28 @@ def verdict(case: str, code: int, log: str) -> str:
         return "FAILED"
     if any(skip in log for skip in SKIPS):
         return "CAPACITY_BLOCKED"
-    _, name, marker = CASES[case]
-    marker_line = re.compile(r"^(?:test " + re.escape(name) + r" \.\.\. )?" + marker + r"$", re.MULTILINE)
-    if len(RESULT.findall(log)) != 1 or len(marker_line.findall(log)) != 1:
+    suite, name, marker = CASES[case]
+    # Match a single actual Cargo/libtest invocation. A bare marker and
+    # unrelated successful test summary are not scenario evidence.
+    suites = list(re.finditer(r"^\s*Running tests/([^\s]+)\.rs \([^\n]+\)$", log, re.MULTILINE))
+    runs = list(re.finditer(r"^running (\d+) tests?$", log, re.MULTILINE))
+    tests = list(re.finditer(r"^test ([^\s]+) \.\.\. ", log, re.MULTILINE))
+    summaries = list(RESULT.finditer(log))
+    if (len(suites) != 1 or suites[0].group(1) != suite
+            or len(runs) != 1 or runs[0].group(1) != "1"
+            or len(tests) != 1 or tests[0].group(1) != name
+            or len(summaries) != 1):
         return "INCOMPLETE"
     if len(re.findall(r"^test result:", log, re.MULTILINE)) != 1:
+        return "INCOMPLETE"
+    if not suites[0].end() <= runs[0].start() < tests[0].start() < summaries[0].start():
+        return "INCOMPLETE"
+    body = log[tests[0].end():summaries[0].start()].strip()
+    lines = body.splitlines()
+    if not lines or lines[-1] != "ok" or sum(line == "ok" for line in lines) != 1:
+        return "INCOMPLETE"
+    marker_line = re.compile(r"^" + marker + r"$", re.MULTILINE)
+    if len(marker_line.findall(body)) != 1 or len(marker_line.findall(log[0:tests[0].start()] + log[summaries[0].end():])) != 0:
         return "INCOMPLETE"
     return "PASS"
 
@@ -99,7 +135,7 @@ def run_case(case: str, output: Path, revision: str) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith("SWARMCRAFT_TEST_")}
     env.update(
         CARGO_BUILD_JOBS="2", CARGO_PROFILE_TEST_DEBUG="0",
-        CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0",
+        CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0", CARGO_TERM_COLOR="never",
     )
     log_path = output / (case + ".log")
     memory_path = output / (case + ".memory.jsonl")
@@ -115,7 +151,11 @@ def run_case(case: str, output: Path, revision: str) -> dict:
                 except subprocess.TimeoutExpired:
                     continue
     result = verdict(case, code, log_path.read_text(errors="replace"))
-    if clean_revision() != revision:
+    try:
+        unchanged = clean_revision() == revision
+    except (RuntimeError, subprocess.CalledProcessError):
+        unchanged = False
+    if not unchanged:
         result = "SOURCE_CHANGED"
     return {
         "case": case, "revision": revision, "command": command, "exit_code": code,
@@ -153,6 +193,8 @@ def main() -> int:
     report = {
         "revision": revision, "scope": "local consensus processes only",
         "selected": selected, "results": results,
+        "not_run": [case for case in CASES if case not in {r["case"] for r in results}],
+        "full_matrix_qualified": complete and set(selected) == set(CASES),
         "verdict": "PASS" if complete else "NOT_QUALIFIED",
     }
     (output / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
