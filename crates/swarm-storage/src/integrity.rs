@@ -1,5 +1,8 @@
 use crate::{
-    transaction::{durable_atomic_write, durable_create_once, durable_remove, WorldTransactionGuard},
+    transaction::{
+        confirm_existing_exact, durable_atomic_write, durable_create_once, durable_remove,
+        durable_write_exact_or_absent, WorldTransactionGuard,
+    },
     Storage, StorageError,
 };
 use serde::{Deserialize, Serialize};
@@ -138,7 +141,7 @@ impl Storage {
     ) -> Result<(), StorageError> {
         let head = CanonicalSnapshotHeadV1 { world_id: transaction.world, head: Some(transaction.next_head) };
         durable_atomic_write(&self.canonical_head_path(transaction.world), &postcard::to_allocvec(&head)?)?;
-        durable_create_once(&self.head_required_path(transaction.world), HEAD_REQUIRED_BYTES)?;
+        durable_write_exact_or_absent(&self.head_required_path(transaction.world), HEAD_REQUIRED_BYTES)?;
         durable_remove(&transaction.intent_path)?;
         Ok(())
     }
@@ -175,8 +178,13 @@ impl Storage {
                 let head = self.read_head_file(world, &head_path)?;
                 if head.head == Some(intent.next_head) {
                     self.validate_head_target_locked(world, head.head)?;
+                    // A previous atomic rename can leave the intended head
+                    // visible even when its namespace sync failed. Retain the
+                    // intent until the exact head and required marker have
+                    // both passed their durability barriers.
+                    confirm_existing_exact(&head_path, &postcard::to_allocvec(&head)?)?;
+                    durable_write_exact_or_absent(&required_path, HEAD_REQUIRED_BYTES)?;
                     durable_remove(&intent_path)?;
-                    durable_create_once(&required_path, HEAD_REQUIRED_BYTES)?;
                     return Ok(head);
                 }
             }
@@ -357,6 +365,80 @@ fn validate_direct_extension(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod commit_recovery_tests {
+    use super::*;
+    use crate::{
+        transaction::{fail_next_atomic_post_rename_sync_for_test, fail_next_directory_sync_for_test},
+        SnapshotContext,
+    };
+    use swarm_protocol::PeerId;
+
+    #[test]
+    fn visible_head_after_failed_rename_sync_retains_intent_until_durable() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("level.dat"), b"canonical head durability").unwrap();
+        let root = temp.path().join("store");
+        let storage = Storage::open(&root).unwrap();
+        let world = WorldId([0x74; 32]);
+        let mut snapshot = storage
+            .snapshot_directory_streaming(
+                &source,
+                SnapshotContext {
+                    world,
+                    snapshot_number: 1,
+                    epoch: 1,
+                    sequence: 1,
+                    previous_snapshot_hash: None,
+                    authority_peer_id: PeerId([2; 32]),
+                    authority_public_key: [2; 32],
+                },
+            )
+            .unwrap();
+        snapshot.signature = vec![1; 64];
+        assert!(storage.canonical_snapshot_head(world).unwrap().head.is_none());
+        let head_path = storage.canonical_head_path(world);
+        let intent_path = storage.commit_intent_path(world);
+        let required_path = storage.head_required_path(world);
+        fail_next_atomic_post_rename_sync_for_test(&head_path);
+        assert!(storage
+            .commit_snapshot_streaming(&snapshot)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        let head_bytes = fs::read(&head_path).unwrap();
+        let intent_bytes = fs::read(&intent_path).unwrap();
+        let marker_bytes = fs::read(&required_path).unwrap();
+        drop(storage);
+        let reopened = Storage::open(&root).unwrap();
+        for directory in [reopened.world_dir(world), head_path.parent().unwrap().to_path_buf()] {
+            fail_next_directory_sync_for_test(&directory);
+            assert!(reopened
+                .canonical_snapshot_head(world)
+                .unwrap_err()
+                .to_string()
+                .contains("injected directory sync failure"));
+            assert_eq!(fs::read(&intent_path).unwrap(), intent_bytes);
+            assert_eq!(fs::read(&head_path).unwrap(), head_bytes);
+            assert_eq!(fs::read(&required_path).unwrap(), marker_bytes);
+        }
+        // A malformed existing required marker must never be silently
+        // treated as proof that the canonical head is permanently required.
+        fs::write(&required_path, b"conflicting marker").unwrap();
+        assert!(reopened.canonical_snapshot_head(world).is_err());
+        assert_eq!(fs::read(&intent_path).unwrap(), intent_bytes);
+        assert_eq!(fs::read(&required_path).unwrap(), b"conflicting marker");
+        fs::write(&required_path, &marker_bytes).unwrap();
+        let head = reopened.canonical_snapshot_head(world).unwrap();
+        assert_eq!(head.head, Some(canonical_ref(snapshot.manifest()).unwrap()));
+        assert!(!intent_path.exists());
+        assert_eq!(fs::read(&head_path).unwrap(), head_bytes);
+        assert_eq!(reopened.latest_snapshot(world).unwrap().as_ref(), Some(snapshot.manifest()));
+    }
 }
 
 #[cfg(all(test, unix))]
