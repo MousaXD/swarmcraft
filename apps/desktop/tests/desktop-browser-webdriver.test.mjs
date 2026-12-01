@@ -499,6 +499,8 @@ window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
     case 'identity':
     case 'node_identity': return 'Peer ID: scpeer:' + 'd'.repeat(64);
     case 'ensure_daemon_running': return 12345;
+    case 'stop_daemon': return null;
+    case 'connectivity_diagnostics': return { state: 'nat_status_unknown' };
     case 'hosting_contribution_set':
     case 'hosting_contribution_get': {
       if (command === 'hosting_contribution_set') {
@@ -1826,6 +1828,66 @@ async function startCandidateFixture() {
   };
 }
 
+// Exercise the compiled Svelte controls against an intentionally delayed or
+// rejected reconciliation hook. This is mocked IPC, not native daemon proof.
+const candidateNetworkingScenario = String.raw`(async () => {
+  const $ = id => document.getElementById(id);
+  const require = (condition, message) => { if (!condition) throw new Error(message); };
+  const waitFor = async (predicate, label) => {
+    for (let i = 0; i < 240; i++) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error('Timed out waiting for ' + label);
+  };
+  const calls = command => window.__swarmcraftCalls.filter(call => call.command === command).length;
+  const notice = $('networkServiceNotice');
+  const error = $('networkServiceError');
+  const start = $('startDaemon');
+  const stop = $('stopDaemon');
+  const original = window.__swarmcraftAfterSvelteNetworkingChange;
+  require(typeof original === 'function', 'Missing networking hook');
+  $('advancedNavigation').open = true;
+  $('navDiagnostics').click();
+  await waitFor(() => !$('diagnosticsView').hidden, 'diagnostics navigation');
+  start.click();
+  await waitFor(() => !start.disabled && !notice.hidden && error.hidden, 'successful start');
+  const before = calls('ensure_daemon_running');
+  $('daemonListen').value = '';
+  start.click();
+  await waitFor(() => !error.hidden && notice.hidden, 'empty listen validation');
+  require(calls('ensure_daemon_running') === before, 'Validation dispatched native start');
+  $('daemonListen').value = '/ip4/127.0.0.1/udp/0/quic-v1';
+  try {
+    for (const [button, outcome, command] of [
+      [start, 'started', 'ensure_daemon_running'], [stop, 'stopped', 'stop_daemon'],
+    ]) {
+      let rejectReconciliation;
+      window.__swarmcraftAfterSvelteNetworkingChange = async value => {
+        if (value === outcome) {
+          await new Promise((resolve, reject) => { rejectReconciliation = reject; });
+        }
+        await original(value);
+      };
+      const prior = calls(command);
+      button.click();
+      await waitFor(() => typeof rejectReconciliation === 'function', 'pending reconciliation ' + outcome);
+      require(start.disabled && stop.disabled && notice.hidden, 'Premature success while reconciling ' + outcome);
+      require(calls(command) === prior + 1, 'Native command not issued exactly once');
+      rejectReconciliation(new Error('simulated reconciliation failure'));
+      await waitFor(() => !start.disabled && !error.hidden && notice.hidden, 'failed reconciliation ' + outcome);
+      require(error.textContent.includes('status refresh failed'), 'Missing partial-completion warning');
+      require($('refreshNativeConnectivity').disabled, 'Unverified network status can be refreshed');
+    }
+  } finally {
+    window.__swarmcraftAfterSvelteNetworkingChange = original;
+  }
+  stop.click();
+  await waitFor(() => !stop.disabled && !notice.hidden && error.hidden, 'successful stop');
+  require($('refreshNativeConnectivity').disabled, 'Stopped connection allowed stale refresh');
+  return { status: 'pass' };
+})()`;
+
 async function runCandidateViewport(port, sessionId, url, width, height, screenshotPath) {
   await setViewport(port, sessionId, width, height);
   await webdriverRequest(port, `/session/${sessionId}/url`, { method: 'POST', body: { url } });
@@ -1847,6 +1909,7 @@ async function runCandidateViewport(port, sessionId, url, width, height, screens
     ['create-provider', scenario], ['recovery', recoveryScenario],
     ['selection', selectionScenario], ['branch', branchScenario], ['invitation', inviteScenario], ['import', importScenario],
     ['client-preparation', clientProfileScenario],
+    ['network-reconciliation', candidateNetworkingScenario],
   ]) {
     const result = await executeAsync(port, sessionId, scenarioRunner, [script]);
     assert.equal(result?.ok, true, `Compiled candidate ${name} failed at ${width}x${height}: ${result?.error || JSON.stringify(result)}`);
