@@ -169,7 +169,7 @@ enum OutboundContext {
     Manifest { world: WorldId, transport: TransportPeerId, snapshot_number: u64, historical_membership: Option<Hash32> },
     BlobChunk { world: WorldId, snapshot_number: u64, hash: Hash32, next_offset: u64, finished: bool },
     PullChunk(parallel_replication::PullRequest),
-    Lease { world: WorldId, peer: PeerId, generation: AuthorityGeneration },
+    Lease { world: WorldId, peer: PeerId, generation: AuthorityGeneration, sent_at: Instant },
     RecoveryBallot { world: WorldId, peer: PeerId, ballot_hash: Hash32 },
     Join { world: WorldId, peer: PeerId, invite_hash: Hash32, nonce: [u8; 32] },
     MembershipProposal { world: WorldId, peer: PeerId, proposal_hash: Hash32 },
@@ -207,7 +207,17 @@ struct CompletedTransferStep {
 #[derive(Debug, Clone, Copy)]
 struct LeaseAck {
     generation: AuthorityGeneration,
-    observed_at: Instant,
+    // Bound by the local request's send time, never the delayed reply.
+    sent_at: Instant,
+}
+
+impl LeaseAck {
+    fn fresh_for(self, generation: AuthorityGeneration, now: Instant) -> bool {
+        self.generation == generation
+            && now
+                .checked_duration_since(self.sent_at)
+                .is_some_and(|age| age < Duration::from_millis(AUTHORITY_LEASE_DURATION_MS))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -305,7 +315,6 @@ struct LocalAuthorityContext<'a> {
     descriptor: &'a WorldDescriptorV1,
     epoch: &'a EpochRecordV1,
     generation: AuthorityGeneration,
-    now: Instant,
 }
 
 pub async fn run(
@@ -1039,8 +1048,12 @@ pub async fn run(
                         }
                         if let Some(context) = outbound.remove(&request_key(&request_id)) {
                             match context {
-                                OutboundContext::Lease { world, peer, .. } => {
-                                    leases.lease_acks.remove(&(world, peer));
+                                OutboundContext::Lease { world, peer, generation, sent_at } => {
+                                    if leases.lease_acks.get(&(world, peer)).is_some_and(|ack|
+                                        ack.generation == generation && ack.sent_at <= sent_at)
+                                    {
+                                        leases.lease_acks.remove(&(world, peer));
+                                    }
                                 }
                                 OutboundContext::RecoveryBallot { world, peer, .. } => {
                                     leases.recovery_votes.remove(&(world, peer));
@@ -2371,15 +2384,8 @@ fn maintain_authority_leases(
             }
             request_world_statuses(storage, node, outbound, runtime, &descriptor, identity.peer_id())?;
             request_host_capabilities(node, outbound, runtime, &descriptor, identity.peer_id())?;
-            let context = LocalAuthorityContext {
-                paths,
-                storage,
-                identity,
-                descriptor: &descriptor,
-                epoch: &epoch,
-                generation,
-                now,
-            };
+            let context =
+                LocalAuthorityContext { paths, storage, identity, descriptor: &descriptor, epoch: &epoch, generation };
             maintain_local_authority(&context, node, outbound, runtime)?;
             continue;
         }
@@ -2821,15 +2827,16 @@ fn maintain_local_authority(
         if lease_request_pending(outbound, world, *application_peer, context.generation) {
             continue;
         }
+        let sent_at = Instant::now();
         let request_id = node.send_request(transport_peer, WireRequest::LeaseGrant(lease.clone()))?;
         outbound.insert(
             request_key(&request_id),
-            OutboundContext::Lease { world, peer: *application_peer, generation: context.generation },
+            OutboundContext::Lease { world, peer: *application_peer, generation: context.generation, sent_at },
         );
     }
 
     let member_count = context.descriptor.members.iter().filter(|member| !member.banned).count();
-    let fresh_window = Duration::from_millis(AUTHORITY_LEASE_DURATION_MS);
+    let now = Instant::now();
     let confirmed = 1 + context
         .descriptor
         .members
@@ -2837,10 +2844,7 @@ fn maintain_local_authority(
         .filter(|member| member.peer_id != context.identity.peer_id() && !member.banned)
         .filter(|member| runtime.authenticated_peers.values().any(|peer| *peer == member.peer_id))
         .filter(|member| {
-            runtime.lease_acks.get(&(world, member.peer_id)).is_some_and(|ack| {
-                ack.generation == context.generation
-                    && context.now.saturating_duration_since(ack.observed_at) < fresh_window
-            })
+            runtime.lease_acks.get(&(world, member.peer_id)).is_some_and(|ack| ack.fresh_for(context.generation, now))
         })
         .count();
     if has_quorum(member_count, confirmed) {
@@ -3422,6 +3426,7 @@ fn lease_request_pending(
                 world: request_world,
                 peer: request_peer,
                 generation: request_generation,
+                ..
             } if *request_world == world && *request_peer == peer && *request_generation == generation
         )
     })
@@ -4502,10 +4507,7 @@ fn drive_genesis_catchup(
     let now = Instant::now();
     let base_hash = base.manifest_hash()?;
     let has_epoch_ack = runtime.epoch_acks.get(&(world, peer)) == Some(&generation)
-        || runtime.lease_acks.get(&(world, peer)).is_some_and(|ack| {
-            ack.generation == generation
-                && now.saturating_duration_since(ack.observed_at) < Duration::from_millis(AUTHORITY_LEASE_DURATION_MS)
-        });
+        || runtime.lease_acks.get(&(world, peer)).is_some_and(|ack| ack.fresh_for(generation, now));
     let empty =
         status.epoch == 0 && status.sequence == 0 && status.latest_snapshot.is_none() && status.state_hash.is_none();
     let at_base = status.epoch == epoch.epoch_number
@@ -5785,7 +5787,7 @@ fn handle_request(
                 )?;
                 return Ok(());
             }
-            let expires_at = state.now + Duration::from_millis(lease.lease_duration_ms);
+            let expires_at = Instant::now() + Duration::from_millis(lease.lease_duration_ms);
             state
                 .leases
                 .inbound_leases
@@ -6074,7 +6076,7 @@ fn handle_response(
             );
         }
         (
-            Some(OutboundContext::Lease { world, peer, generation }),
+            Some(OutboundContext::Lease { world, peer, generation, sent_at }),
             WireResponse::LeaseAccepted { epoch, fencing_token },
         ) => {
             validate_generation_response(generation, epoch, fencing_token, "lease")?;
@@ -6085,7 +6087,21 @@ fn handle_response(
                 runtime.lease_acks.remove(&(world, peer));
                 return Ok(());
             }
-            runtime.lease_acks.insert((world, peer), LeaseAck { generation, observed_at: now });
+            let ack = LeaseAck { generation, sent_at };
+            if !ack.fresh_for(generation, Instant::now()) {
+                // Do not turn an old response into a new five-second lease.
+                // A newer independent acknowledgement, if any, is untouched.
+                return Ok(());
+            }
+            let accepted = storage.load_epoch_record(world)?;
+            if accepted.authority_peer_id != handler.identity.peer_id()
+                || accepted.authority_public_key != handler.identity.public_key()
+                || (accepted.epoch_number, accepted.fencing_token) != (generation.epoch, generation.fencing_token)
+                || ensure_recovery_allows_lease(storage, &accepted).is_err()
+            {
+                return Ok(());
+            }
+            runtime.lease_acks.insert((world, peer), ack);
             if let Ok(epoch_record) = storage.load_epoch_record(world) {
                 if epoch_record.mode != EpochMode::Solo
                     && epoch_record.epoch_number == generation.epoch
@@ -6159,10 +6175,13 @@ fn handle_response(
                 }
             }
         }
-        (Some(OutboundContext::Lease { world, peer, generation }), WireResponse::Error { code, message }) => {
+        (Some(OutboundContext::Lease { world, peer, generation, sent_at }), WireResponse::Error { code, message }) => {
             if runtime.authenticated_peers.get(transport_peer) == Some(&peer)
                 && node.application_peer(transport_peer) == Some(peer)
-                && runtime.lease_acks.get(&(world, peer)).is_some_and(|ack| ack.generation == generation)
+                && runtime
+                    .lease_acks
+                    .get(&(world, peer))
+                    .is_some_and(|ack| ack.generation == generation && ack.sent_at <= sent_at)
             {
                 runtime.lease_acks.remove(&(world, peer));
             }

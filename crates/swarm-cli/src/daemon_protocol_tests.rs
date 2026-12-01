@@ -904,3 +904,17 @@ fn tampered_durable_recovery_signatures_block_cached_and_inbound_authority() {
     assert_eq!(fixture.storage.load_epoch_record(fixture.world).unwrap().epoch_number, 0);
     assert!(fixture.storage.load_recovery_certificate(fixture.world).is_err());
 }
+
+#[test]
+fn delayed_lease_ack_cannot_restart_its_freshness_window() {
+    let sent = Instant::now();
+    let generation = AuthorityGeneration { epoch: 4, fencing_token: 7 };
+    let ack = LeaseAck { generation, sent_at: sent };
+    let duration = Duration::from_millis(AUTHORITY_LEASE_DURATION_MS);
+    assert!(ack.fresh_for(generation, sent));
+    assert!(ack.fresh_for(generation, sent + duration - Duration::from_millis(1)));
+    assert!(!ack.fresh_for(generation, sent + duration));
+    assert!(!ack.fresh_for(generation, sent + duration + Duration::from_secs(20)));
+    assert!(!ack.fresh_for(generation.checked_next().unwrap(), sent));
+    assert!(!ack.fresh_for(generation, sent - Duration::from_millis(1)));
+}
