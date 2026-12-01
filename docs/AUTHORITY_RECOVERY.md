@@ -174,6 +174,28 @@ and fencing token, and its exact signed bytes are archived before removal.
 These guards do not implement arbitrary conflicting-promise reconciliation,
 nor do they certify every non-recovery control transition or old-writer exit.
 
+A staged majority certificate also fences its predecessor on a replica that
+did not vote for it. The shared recovery-evidence check covers canonical
+checkpoint, configuration, membership, transfer, sleep and ordinary epoch
+writes, as well as daemon lease/permit and live freshness checks. An
+unaccepted observation cannot substitute for the actual accepted epoch.
+Ordinary production epoch publication checks the signed expected predecessor
+and exact next epoch/fence under the transaction lock; this is not a
+substitute for the caller's transition-specific authorization. With a pending
+certificate, only replay of the exact durable existing vote is idempotent;
+a new or higher-round vote cannot replace it. A late higher-round rejection
+does not discard a matching staged proof and local vote. Inconsistent or
+malformed evidence stays blocking.
+
+On source `63d0f4e`, all eight local consensus-process scenarios actually
+ran and passed, including the exact-certificate restart and three- and
+five-voter quorum recovery, with no capacity skips. The strict four-case
+runner retained case-specific markers, exit status and host memory samples.
+The runtime supervisor was intentionally omitted in these isolated debug
+process tests, not in production. This qualifies the local consensus
+scenarios, not real Minecraft termination, authenticated gameplay, or
+independent-host safety. See the continuation handoff for the raw evidence.
+
 
 That ordering matters: a crash after the certificate write but before epoch promotion can resume the exact durable signed ballot and certificate. The candidate still needs its matching local promise, the exact accepted predecessor, verified checkpoint, committed membership, visible quorum, runtime capability and local hosting consent. Every certificate signature is rechecked. Neither stored certificate presence nor restart grants a live permit.
 
