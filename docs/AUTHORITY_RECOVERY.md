@@ -294,6 +294,18 @@ not belong to a voter included in the competing certificate. This does not
 authorize a new vote, arbitrary conflict resolution, or takeover without a
 known certificate.
 
+Same-value higher-round votes now preserve the exact previous live promise
+in the existing content-addressed recovery-promise history before replacing
+it. The same world transaction holds through archive and replacement.
+An exact archive replay confirms the archive directory synchronization before
+proceeding; conflicting bytes or storage failure leave the live vote/fence
+in place. Exact same-round replay requires the same ballot and voter bytes.
+This retains historical signed evidence prospectively; it does not reconstruct
+votes overwritten by older versions, establish that a missing vote never
+existed, or change certificate adoption rules. Each replacement retains
+another history record; bounded growth/retention and round-churn policy
+remain separate work. Never discard evidence merely to restore liveness.
+
 A separately scoped [certificate-exclusion reference](rfcs/recovery-certificate-exclusion.md)
 now specifies a conservative bound over irreversible frozen reports from the
 original voter set, including all missing voters and superseded rounds. Its

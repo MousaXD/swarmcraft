@@ -184,14 +184,23 @@ impl Storage {
                 return Ok(RecoveryPromiseResult::Rejected { highest_round: existing.ballot.round });
             }
             if ballot.round == existing.ballot.round {
-                if ballot.ballot_hash()? == existing.ballot.ballot_hash()? {
+                if *ballot == existing.ballot && *vote == existing.vote {
                     return Ok(RecoveryPromiseResult::Idempotent);
                 }
                 return Ok(RecoveryPromiseResult::Rejected { highest_round: existing.ballot.round });
             }
-            if !same_recovery_base(&existing.ballot, ballot) {
+            if !same_recovery_base(&existing.ballot, ballot)
+                || existing.vote.voter_peer_id != vote.voter_peer_id
+                || existing.vote.voter_public_key != vote.voter_public_key
+            {
                 return Ok(RecoveryPromiseResult::Rejected { highest_round: existing.ballot.round });
             }
+            // A higher round does not retract an earlier signed vote: a
+            // collector may still hold it. Preserve the exact current bytes
+            // before replacing the live promise. If archiving fails, leave
+            // the original vote/fence intact. An interrupted archive-only
+            // write is idempotent on retry.
+            self.archive_recovery_promise_locked(ballot.world_id, existing)?;
         }
 
         let promise = DurableRecoveryPromiseV1 { ballot: ballot.clone(), vote: vote.clone() };
@@ -316,7 +325,18 @@ impl Storage {
         promise: &DurableRecoveryPromiseV1,
     ) -> Result<(), StorageError> {
         self.validate_recovery_promise_supersession(epoch, promise)?;
-        let world = epoch.world_id;
+        self.archive_recovery_promise_locked(epoch.world_id, promise)?;
+        durable_remove(&self.control_path_v2(epoch.world_id, "recovery-promise.postcard"))?;
+        Ok(())
+    }
+
+    /// Archive only the exact live promise while holding the world lock.
+    /// Retained evidence is not a new vote, certificate or authority grant.
+    fn archive_recovery_promise_locked(
+        &self,
+        world: WorldId,
+        promise: &DurableRecoveryPromiseV1,
+    ) -> Result<(), StorageError> {
         let path = self.control_path_v2(world, "recovery-promise.postcard");
         let bytes = read_canonical_file(&path)?;
         let exact: DurableRecoveryPromiseV1 = postcard::from_bytes(&bytes)?;
@@ -325,8 +345,10 @@ impl Storage {
         }
         let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
         self.archive_history_locked(world, &format!("recovery-promise-{hash}.postcard"), &bytes)?;
-        durable_remove(&path)?;
-        Ok(())
+        // A previous attempt may have renamed the archive but failed its
+        // directory sync. Confirm the directory boundary even on exact
+        // archive replay before replacing or retiring the live promise.
+        crate::transaction::sync_parent(&self.control_path_v2(world, "authority-history"))
     }
 
     /// WorldConfig authority transition rule:
@@ -708,6 +730,106 @@ mod tests {
             store.promise_recovery_ballot(&bob_round_two, &vote(&bob_round_two, 6)).unwrap(),
             RecoveryPromiseResult::Accepted
         );
+    }
+
+    #[test]
+    fn higher_recovery_round_archives_exact_signed_votes_and_retries_after_interruption() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, world) = test_world();
+        let store = Storage::open(temp.path()).unwrap();
+        let candidate = swarm_core::PeerIdentity::from_secret_bytes([2; 32]);
+        let voter = swarm_core::PeerIdentity::from_secret_bytes([6; 32]);
+        let mut first = ballot(world, 2, 1);
+        swarm_core::sign_recovery_ballot(&candidate, &mut first).unwrap();
+        let mut first_vote = vote(&first, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut first_vote).unwrap();
+        assert_eq!(store.promise_recovery_ballot(&first, &first_vote).unwrap(), RecoveryPromiseResult::Accepted);
+        let path = store.control_path_v2(world, "recovery-promise.postcard");
+        let bytes = fs::read(&path).unwrap();
+        let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
+        let name = format!("recovery-promise-{hash}.postcard");
+        let original = store.load_recovery_promise(world).unwrap();
+        let mut second = first.clone();
+        second.round = 2;
+        swarm_core::sign_recovery_ballot(&candidate, &mut second).unwrap();
+        let mut second_vote = vote(&second, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut second_vote).unwrap();
+
+        // Simulate the durable archive-only interruption boundary without
+        // changing the current vote or pretending a higher round was cast.
+        {
+            let _guard = store.lock_world_transaction(world).unwrap();
+            store.archive_recovery_promise_locked(world, &original).unwrap();
+        }
+        drop(store);
+        let store = Storage::open(temp.path()).unwrap();
+        assert_eq!(store.load_recovery_promise(world).unwrap(), original);
+        assert_eq!(store.promise_recovery_ballot(&second, &second_vote).unwrap(), RecoveryPromiseResult::Accepted);
+        assert_eq!(store.read_history_locked(world, &name).unwrap(), Some(bytes.clone()));
+        let archived: DurableRecoveryPromiseV1 = postcard::from_bytes(&bytes).unwrap();
+        swarm_core::verify_recovery_ballot_signature(&archived.ballot).unwrap();
+        swarm_core::verify_recovery_vote_signature(&archived.vote).unwrap();
+        assert_eq!(archived.ballot, first);
+        assert_eq!(archived.vote, first_vote);
+        let second_bytes = fs::read(&path).unwrap();
+        let second_hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &second_bytes);
+        let second_name = format!("recovery-promise-{second_hash}.postcard");
+        let mut third = second.clone();
+        third.round = 3;
+        swarm_core::sign_recovery_ballot(&candidate, &mut third).unwrap();
+        let mut third_vote = vote(&third, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut third_vote).unwrap();
+        assert_eq!(store.promise_recovery_ballot(&third, &third_vote).unwrap(), RecoveryPromiseResult::Accepted);
+        assert_eq!(store.read_history_locked(world, &name).unwrap(), Some(bytes));
+        assert_eq!(store.read_history_locked(world, &second_name).unwrap(), Some(second_bytes));
+        assert_eq!(store.load_recovery_promise(world).unwrap().vote, third_vote);
+    }
+
+    #[test]
+    fn higher_recovery_round_refuses_conflicting_archive_and_voter_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, world) = test_world();
+        let store = Storage::open(temp.path()).unwrap();
+        let candidate = swarm_core::PeerIdentity::from_secret_bytes([2; 32]);
+        let voter = swarm_core::PeerIdentity::from_secret_bytes([6; 32]);
+        let other = swarm_core::PeerIdentity::from_secret_bytes([9; 32]);
+        let mut first = ballot(world, 2, 1);
+        swarm_core::sign_recovery_ballot(&candidate, &mut first).unwrap();
+        let mut first_vote = vote(&first, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut first_vote).unwrap();
+        store.promise_recovery_ballot(&first, &first_vote).unwrap();
+        let path = store.control_path_v2(world, "recovery-promise.postcard");
+        let bytes = fs::read(&path).unwrap();
+        let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
+        let name = format!("recovery-promise-{hash}.postcard");
+        let mut second = first.clone();
+        second.round = 2;
+        swarm_core::sign_recovery_ballot(&candidate, &mut second).unwrap();
+        let mut second_vote = vote(&second, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut second_vote).unwrap();
+        let mut wrong_voter = vote(&first, 9);
+        swarm_core::sign_recovery_vote(&other, &mut wrong_voter).unwrap();
+        assert_eq!(
+            store.promise_recovery_ballot(&first, &wrong_voter).unwrap(),
+            RecoveryPromiseResult::Rejected { highest_round: 1 }
+        );
+        let mut wrong_voter = vote(&second, 9);
+        swarm_core::sign_recovery_vote(&other, &mut wrong_voter).unwrap();
+        assert_eq!(
+            store.promise_recovery_ballot(&second, &wrong_voter).unwrap(),
+            RecoveryPromiseResult::Rejected { highest_round: 1 }
+        );
+        assert!(store.read_history_locked(world, &name).unwrap().is_none());
+        // Existing conflicting archive bytes must never be overwritten,
+        // nor may the current promise advance around that failure.
+        {
+            let _guard = store.lock_world_transaction(world).unwrap();
+            store.archive_history_locked(world, &name, b"conflicting history").unwrap();
+        }
+        assert!(store.promise_recovery_ballot(&second, &second_vote).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(store.read_history_locked(world, &name).unwrap(), Some(b"conflicting history".to_vec()));
+        assert_eq!(store.promise_recovery_ballot(&first, &first_vote).unwrap(), RecoveryPromiseResult::Idempotent);
     }
 
     #[cfg(unix)]

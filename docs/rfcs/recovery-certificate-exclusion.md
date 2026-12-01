@@ -112,6 +112,20 @@ an election whose proof cannot be obtained, or reset repeatedly. A failed
 freeze attempt may reduce liveness. Exact positive certificate adoption
 must remain possible even when a freeze attempt cannot prove exclusion.
 
+## Production evidence-preservation prerequisite
+
+The existing same-value higher-round promise path now archives the previous
+exact signed ballot and vote before replacing the live promise, under its
+existing world lock. The archive format is the content-addressed recovery
+promise history already used for retirement. An interrupted archive-only
+operation retries exact bytes and confirms directory durability; conflicting
+history fails closed. This is an evidence-retention change, not implementation
+of frozen reports, new signing domains, a phase transition or an exclusion
+verifier in production. It neither recovers historical votes lost under
+older readers nor proves that absent records represent never-voted state.
+Bounded retained-history growth and round churn require independent review
+before relying on the complete history for a production freeze.
+
 ## Requirements before any activation
 
 - Independently review the canonical-base and original-roster invariant,

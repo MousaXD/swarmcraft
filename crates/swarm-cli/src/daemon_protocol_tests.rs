@@ -636,6 +636,67 @@ fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
 }
 
 #[test]
+fn canonical_higher_round_retains_signed_history_without_unfencing_predecessor() {
+    let fixture = fixture();
+    let storage = &fixture.storage;
+    let world = fixture.world;
+    let source = fixture._temp.path().join("round-history");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("level.dat"), b"canonical base").unwrap();
+    let mut base = storage
+        .snapshot_directory(
+            &source,
+            SnapshotContext {
+                world,
+                snapshot_number: 1,
+                epoch: 0,
+                sequence: 1,
+                previous_snapshot_hash: None,
+                authority_peer_id: fixture.authority.peer_id(),
+                authority_public_key: fixture.authority.public_key(),
+            },
+        )
+        .unwrap();
+    fixture.authority.sign_snapshot(&mut base).unwrap();
+    storage.commit_snapshot(&base).unwrap();
+    let prior = storage.load_epoch_record(world).unwrap();
+    let (mut ballot, mut vote) = signed_recovery_ballot_and_vote(&fixture);
+    ballot.base_snapshot_hash = base.manifest_hash().unwrap();
+    ballot.base_state_hash = base.state_root;
+    sign_recovery_ballot(&fixture.authority, &mut ballot).unwrap();
+    vote.ballot_hash = ballot.ballot_hash().unwrap();
+    sign_recovery_vote(&fixture.authority, &mut vote).unwrap();
+    assert_eq!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).unwrap(), RecoveryPromiseResult::Accepted);
+    let original = storage.load_recovery_promise(world).unwrap();
+    let bytes = postcard::to_allocvec(&original).unwrap();
+    let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
+    let archive =
+        storage.world_dir(world).join("metadata/authority-history").join(format!("recovery-promise-{hash}.postcard"));
+    let mut later = ballot.clone();
+    later.round += 1;
+    sign_recovery_ballot(&fixture.authority, &mut later).unwrap();
+    let mut later_vote = vote.clone();
+    later_vote.round = later.round;
+    later_vote.ballot_hash = later.ballot_hash().unwrap();
+    sign_recovery_vote(&fixture.authority, &mut later_vote).unwrap();
+    assert_eq!(
+        storage.promise_recovery_ballot_at(&prior, &later, &later_vote).unwrap(),
+        RecoveryPromiseResult::Accepted
+    );
+    let reopened = Storage::open(fixture._temp.path()).unwrap();
+    // The fixture storage uses the same temp root; ordinary restart must
+    // retain the exact newer promise and prior evidence.
+    assert_eq!(reopened.load_recovery_promise(world).unwrap().vote, later_vote);
+    assert_eq!(std::fs::read(archive).unwrap(), bytes);
+    assert!(ensure_recovery_allows_lease(&reopened, &prior).is_err());
+    assert_eq!(
+        reopened.promise_recovery_ballot_at(&prior, &ballot, &vote).unwrap(),
+        RecoveryPromiseResult::Rejected { highest_round: later.round }
+    );
+    assert_eq!(reopened.load_epoch_record(world).unwrap(), prior);
+}
+
+#[test]
 fn staged_majority_without_local_vote_fences_predecessor_and_resumes_exactly() {
     let third = PeerIdentity::from_secret_bytes([48; 32]);
     let fixture = fixture_with_extra_member(Some(&third));
