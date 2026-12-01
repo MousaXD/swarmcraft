@@ -32,8 +32,6 @@ public final class SwarmCraftMod implements ModInitializer {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration CONTROLLER_TIMEOUT = Duration.ofSeconds(8);
     private static final Duration CONTROLLER_POLL_INTERVAL = Duration.ofMillis(250);
-    private static final Duration PERMIT_START_TIMEOUT = Duration.ofSeconds(15);
-    private static final Duration PERMIT_TIMEOUT = Duration.ofSeconds(6);
     private static final Duration PERMIT_POLL_INTERVAL = Duration.ofMillis(250);
     private static volatile Bridge bridge;
     private static volatile PermitGuard permitGuard;
@@ -101,14 +99,12 @@ public final class SwarmCraftMod implements ModInitializer {
         private final MinecraftServer server;
         private final Path permitPath;
         private final AtomicBoolean closed = new AtomicBoolean();
-        private String lastPermit;
-        private volatile long lastChangeNanos;
-        private final long startedNanos = System.nanoTime();
-        private volatile boolean livePermitObserved;
+        private final AuthorityPermitWatch watch;
 
         private PermitGuard(MinecraftServer server, Path permitPath) {
             this.server = server;
             this.permitPath = permitPath;
+            this.watch = new AuthorityPermitWatch(System.getenv(AuthorityPermitWatch.GENERATION_ENV), System.nanoTime());
         }
 
         private static PermitGuard createIfRequired(MinecraftServer server, String worldDirectory) throws IOException {
@@ -162,41 +158,28 @@ public final class SwarmCraftMod implements ModInitializer {
 
         private void watchLoop() {
             while (!closed.get()) {
-                long now = System.nanoTime();
-                observePermit(now);
-                if (!livePermitObserved && elapsed(startedNanos, now).compareTo(PERMIT_START_TIMEOUT) >= 0) {
-                    expire("no changing authority permit arrived before startup timeout");
+                if (watch.expired(System.nanoTime())) {
+                    expire("authority permit observation deadline expired");
                     return;
                 }
-                if (livePermitObserved && elapsed(lastChangeNanos, now).compareTo(PERMIT_TIMEOUT) >= 0) {
-                    expire("authority permit heartbeat expired");
+                String observed = null;
+                try {
+                    observed = AuthorityPermitWatch.read(permitPath);
+                } catch (IOException | SecurityException | UnsupportedOperationException ignored) {
+                    // Missing, malformed or unreadable evidence denies readiness.
+                }
+                watch.observe(observed, System.nanoTime());
+                if (watch.expired(System.nanoTime())) {
+                    expire("authority permit observation deadline expired");
                     return;
                 }
                 try {
                     Thread.sleep(PERMIT_POLL_INTERVAL.toMillis());
                 } catch (InterruptedException error) {
                     Thread.currentThread().interrupt();
+                    expire("authority permit watcher interrupted");
                     return;
                 }
-            }
-        }
-
-        private void observePermit(long now) {
-            try {
-                String current = Files.readString(permitPath, StandardCharsets.UTF_8).trim();
-                if (current.isBlank()) {
-                    return;
-                }
-                if (lastPermit == null) {
-                    lastPermit = current;
-                    return;
-                }
-                if (!lastPermit.equals(current)) {
-                    lastPermit = current;
-                    lastChangeNanos = now;
-                    livePermitObserved = true;
-                }
-            } catch (IOException ignored) {
             }
         }
 
@@ -204,9 +187,7 @@ public final class SwarmCraftMod implements ModInitializer {
         // not merely a file that happens to exist. Until the guard has seen
         // two successive controller heartbeats (or after it expires), refuse.
         private boolean hasLivePermit() {
-            return !closed.get()
-                && livePermitObserved
-                && elapsed(lastChangeNanos, System.nanoTime()).compareTo(PERMIT_TIMEOUT) < 0;
+            return !closed.get() && watch.live(System.nanoTime());
         }
 
         private void expire(String reason) {
@@ -222,10 +203,6 @@ public final class SwarmCraftMod implements ModInitializer {
                 }
                 System.exit(75);
             });
-        }
-
-        private static Duration elapsed(long start, long end) {
-            return Duration.ofNanos(Math.max(0L, end - start));
         }
 
         @Override

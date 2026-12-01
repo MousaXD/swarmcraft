@@ -122,3 +122,9 @@ tasks.register('runtimeChallengeCheck', JavaExec) {
     classpath = sourceSets.test.output + sourceSets.main.output
     mainClass = 'dev.swarmcraft.fabric.RuntimeChallengeSlotTest'
 }
+
+tasks.register('authorityPermitCheck', JavaExec) {
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.output + sourceSets.main.output
+    mainClass = 'dev.swarmcraft.fabric.AuthorityPermitWatchTest'
+}

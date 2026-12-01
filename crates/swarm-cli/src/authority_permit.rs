@@ -283,11 +283,12 @@ pub struct PermitWatch {
     expected: AuthorityGeneration,
     last_heartbeat: Option<u64>,
     last_refresh: Option<Instant>,
+    baseline: bool,
 }
 
 impl PermitWatch {
     pub fn new(expected: AuthorityGeneration) -> Self {
-        Self { expected, last_heartbeat: None, last_refresh: None }
+        Self { expected, last_heartbeat: None, last_refresh: None, baseline: false }
     }
 
     pub fn observe(&mut self, paths: &DataPaths, world: WorldId, now: Instant) -> io::Result<bool> {
@@ -307,10 +308,16 @@ impl PermitWatch {
             return Ok(false);
         }
         match self.last_heartbeat {
-            None => self.last_heartbeat = Some(heartbeat),
+            None => {
+                self.last_heartbeat = Some(heartbeat);
+                self.baseline = true;
+            }
             Some(previous) if heartbeat > previous => {
                 self.last_heartbeat = Some(heartbeat);
-                self.last_refresh = Some(now);
+                if self.baseline {
+                    self.last_refresh = Some(now);
+                }
+                self.baseline = true;
             }
             Some(previous) if heartbeat < previous => {
                 // A rolled-back copy of an old heartbeat is not evidence of
@@ -324,7 +331,10 @@ impl PermitWatch {
     }
 
     fn reset(&mut self) {
-        self.last_heartbeat = None;
+        // An unreadable/malformed/wrong-generation observation retires
+        // freshness, not the previously seen monotonic heartbeat floor.
+        // Require two new advances before reporting live again.
+        self.baseline = false;
         self.last_refresh = None;
     }
 
@@ -537,6 +547,36 @@ mod tests {
         clear_permit(&paths, world).unwrap();
         assert!(watch.observe(&paths, world, now + Duration::from_secs(6)).is_err());
         assert!(!watch.is_fresh(now + Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn missing_or_wrong_generation_permit_never_resets_observed_heartbeat_floor() {
+        let temp = private_tempdir();
+        let paths = DataPaths::from_root(temp.path());
+        let world = WorldId([22; 32]);
+        let generation = AuthorityGeneration { epoch: 6, fencing_token: 16 };
+        let start = Instant::now();
+        let path = permit_path(&paths, world);
+        refresh_permit(&paths, world, generation, 100).unwrap();
+        let mut watch = PermitWatch::new(generation);
+        assert!(!watch.observe(&paths, world, start).unwrap());
+        refresh_permit(&paths, world, generation, 101).unwrap();
+        assert!(watch.observe(&paths, world, start + Duration::from_secs(1)).unwrap());
+        clear_permit(&paths, world).unwrap();
+        assert!(watch.observe(&paths, world, start + Duration::from_secs(2)).is_err());
+        for (offset, bytes) in [
+            (3, b"6 16 1\n".as_slice()),
+            (4, b"6 16 2\n".as_slice()),
+            (5, b"7 17 999\n".as_slice()),
+            (6, b"6 16 101\n".as_slice()),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert!(!watch.observe(&paths, world, start + Duration::from_secs(offset)).unwrap());
+        }
+        refresh_permit(&paths, world, generation, 102).unwrap();
+        assert!(!watch.observe(&paths, world, start + Duration::from_secs(7)).unwrap());
+        refresh_permit(&paths, world, generation, 103).unwrap();
+        assert!(watch.observe(&paths, world, start + Duration::from_secs(8)).unwrap());
     }
 
     #[cfg(unix)]

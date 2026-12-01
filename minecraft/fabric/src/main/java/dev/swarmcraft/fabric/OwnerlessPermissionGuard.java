@@ -36,7 +36,7 @@ public final class OwnerlessPermissionGuard {
         }
         for (String variable : new String[] {"SWARMCRAFT_IPC_HOST", "SWARMCRAFT_IPC_PORT",
                 "SWARMCRAFT_IPC_TOKEN", "SWARMCRAFT_WORLD_DIR", "SWARMCRAFT_COMPAT_FINGERPRINT",
-                "SWARMCRAFT_REQUIRE_AUTHORITY_PERMIT"}) {
+                "SWARMCRAFT_REQUIRE_AUTHORITY_PERMIT", AuthorityPermitWatch.GENERATION_ENV}) {
             if (System.getenv(variable) != null) {
                 throw new IllegalStateException("Ownerless lab cannot attach to a V1 managed runtime");
             }

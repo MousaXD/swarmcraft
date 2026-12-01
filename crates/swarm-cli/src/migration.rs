@@ -1065,6 +1065,12 @@ async fn run_authority_runtime_inner(
     let launch = listener.launch_config()?;
     let mut fabric_environment = launch.environment().to_vec();
     fabric_environment.push(("SWARMCRAFT_REQUIRE_AUTHORITY_PERMIT".into(), require_permit.to_string()));
+    // Pin the managed Fabric watcher to this exact signed launch generation.
+    // A different generation's heartbeat must never keep the old JVM live.
+    fabric_environment.push((
+        "SWARMCRAFT_AUTHORITY_PERMIT_GENERATION".into(),
+        format!("{} {}", epoch.epoch_number, epoch.fencing_token),
+    ));
     publish_status(
         paths,
         storage,
