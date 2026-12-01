@@ -1,5 +1,8 @@
 use crate::{
-    transaction::{canonical_file_exists, durable_atomic_write, durable_remove, io_error, read_canonical_file},
+    transaction::{
+        canonical_file_exists, durable_atomic_write, durable_remove, durable_write_exact_or_absent, io_error,
+        read_canonical_file,
+    },
     DurableRecoveryPromiseV1, Storage, StorageError,
 };
 use std::{collections::HashSet, io};
@@ -160,6 +163,9 @@ impl Storage {
                 {
                     return Err(invalid());
                 }
+                if require_candidate_vote {
+                    self.sync_exact_recovery_promise_locked(&promise)?;
+                }
             }
             Err(StorageError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
                 if require_candidate_vote {
@@ -169,9 +175,34 @@ impl Storage {
             Err(error) => return Err(error),
         }
         if let Some(pending) = self.load_pending_recovery_certificate_locked(predecessor)? {
-            return if pending == *certificate { Ok(()) } else { Err(invalid()) };
+            if pending != *certificate {
+                return Err(invalid());
+            }
+            return self.sync_exact_recovery_certificate_locked(certificate);
         }
         self.save_recovery_certificate_locked(certificate)
+    }
+
+    /// Re-confirm existing exact proof slots before allowing the epoch to
+    /// be published. A staged proof visible after a failed directory sync
+    /// is not yet a completed proof-before-epoch transaction.
+    fn sync_exact_recovery_certificate_locked(&self, certificate: &RecoveryCertificateV1) -> Result<(), StorageError> {
+        let world = certificate.ballot.world_id;
+        let metadata = self.world_dir(world).join("metadata");
+        let bytes = postcard::to_allocvec(certificate)?;
+        let mut found = false;
+        for (name, stored) in
+            [CERTIFICATE, PENDING_CERTIFICATE].into_iter().zip(self.load_recovery_certificates(world)?)
+        {
+            if stored.as_ref() == Some(certificate) {
+                durable_write_exact_or_absent(&metadata.join(name), &bytes)?;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        Ok(())
     }
 
     /// Finish cleanup after the exact accepted recovery proof is replayed.
@@ -556,6 +587,30 @@ mod tests {
                 signature: Vec::new(),
             },
             votes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn exact_staged_proof_retry_requires_successful_directory_sync() {
+        let (_temp, storage, world) = fixture();
+        let certificate = certificate(world);
+        let metadata = storage.world_dir(world).join("metadata");
+        crate::transaction::fail_next_directory_sync_for_test(&metadata);
+        assert!(storage.save_recovery_certificate(&certificate).is_err());
+        let path = metadata.join(CERTIFICATE);
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes, postcard::to_allocvec(&certificate).unwrap());
+        {
+            let _guard = storage.lock_world_transaction(world).unwrap();
+            crate::transaction::fail_next_directory_sync_for_test(&metadata);
+            assert!(storage.sync_exact_recovery_certificate_locked(&certificate).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let mut different = certificate.clone();
+            different.ballot.round += 1;
+            assert!(storage.sync_exact_recovery_certificate_locked(&different).is_err());
+            storage.sync_exact_recovery_certificate_locked(&certificate).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(!metadata.join(PENDING_CERTIFICATE).exists());
         }
     }
 

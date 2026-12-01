@@ -2655,8 +2655,10 @@ fn drive_recovery_ballot(
 
     if !active_is_usable {
         if let Some(promise) = durable.as_ref() {
-            // A restart does not constitute a new election round. Restore the
-            // exact signed local vote, without invalidating a chosen certificate.
+            // A restart does not constitute a new election round. Confirm the
+            // exact durable self-vote under the canonical base lock, including
+            // retry after a visible rename whose directory sync failed.
+            storage.confirm_recovery_promise_at(previous, promise)?;
             runtime.recovery_votes.retain(|(vote_world, _), _| *vote_world != world);
             runtime.recovery_votes.insert((world, identity.peer_id()), promise.vote.clone());
             runtime.recovery_ballots.insert(world, promise.ballot.clone());

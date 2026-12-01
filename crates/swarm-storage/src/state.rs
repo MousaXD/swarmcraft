@@ -1,5 +1,7 @@
 use crate::{
-    transaction::{canonical_file_exists, durable_atomic_write, durable_remove, read_canonical_file},
+    transaction::{
+        canonical_file_exists, durable_atomic_write, durable_remove, durable_write_exact_or_absent, read_canonical_file,
+    },
     Storage, StorageError,
 };
 use serde::{Deserialize, Serialize};
@@ -42,8 +44,37 @@ impl Storage {
         ballot: &RecoveryBallotV1,
         vote: &RecoveryVoteV1,
     ) -> Result<RecoveryPromiseResult, StorageError> {
-        let world = ballot.world_id;
+        let _guard = self.lock_world_transaction(ballot.world_id)?;
+        self.promise_recovery_ballot_at_locked(expected, ballot, vote)
+    }
+
+    /// Resume only an exact existing self-vote. Visibility after a failed
+    /// directory sync is not proof of durability. Never recreate a missing
+    /// promise or replace a different ballot as part of restart recovery.
+    pub fn confirm_recovery_promise_at(
+        &self,
+        expected: &EpochRecordV1,
+        promise: &DurableRecoveryPromiseV1,
+    ) -> Result<(), StorageError> {
+        let world = promise.ballot.world_id;
         let _guard = self.lock_world_transaction(world)?;
+        if self.load_recovery_promise(world)? != *promise {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        match self.promise_recovery_ballot_at_locked(expected, &promise.ballot, &promise.vote)? {
+            RecoveryPromiseResult::Idempotent => Ok(()),
+            _ => Err(StorageError::WorldMetadataMismatch),
+        }
+    }
+
+    fn promise_recovery_ballot_at_locked(
+        &self,
+        expected: &EpochRecordV1,
+        ballot: &RecoveryBallotV1,
+        vote: &RecoveryVoteV1,
+    ) -> Result<RecoveryPromiseResult, StorageError> {
+        let world = ballot.world_id;
+        self.ensure_no_device_retirement_locked(world)?;
         let membership = self.validate_recovery_base_locked(expected, ballot)?;
         let invalid = || StorageError::WorldMetadataMismatch;
         swarm_core::verify_recovery_vote_signature(vote).map_err(|_| invalid())?;
@@ -66,6 +97,7 @@ impl Storage {
                     // Do not change the durable vote/round under a staged
                     // certificate, even when the caller offers the same value.
                     if proof.ballot == *ballot && promise.ballot == *ballot && promise.vote == *vote {
+                        self.sync_exact_recovery_promise_locked(&promise)?;
                         return Ok(RecoveryPromiseResult::Idempotent);
                     }
                     return Err(invalid());
@@ -185,6 +217,7 @@ impl Storage {
             }
             if ballot.round == existing.ballot.round {
                 if *ballot == existing.ballot && *vote == existing.vote {
+                    self.sync_exact_recovery_promise_locked(existing)?;
                     return Ok(RecoveryPromiseResult::Idempotent);
                 }
                 return Ok(RecoveryPromiseResult::Rejected { highest_round: existing.ballot.round });
@@ -207,6 +240,17 @@ impl Storage {
         let bytes = postcard::to_allocvec(&promise)?;
         durable_atomic_write(&self.control_path_v2(ballot.world_id, "recovery-promise.postcard"), &bytes)?;
         Ok(RecoveryPromiseResult::Accepted)
+    }
+
+    pub(crate) fn sync_exact_recovery_promise_locked(
+        &self,
+        promise: &DurableRecoveryPromiseV1,
+    ) -> Result<(), StorageError> {
+        let path = self.control_path_v2(promise.ballot.world_id, "recovery-promise.postcard");
+        if self.load_recovery_promise(promise.ballot.world_id)? != *promise {
+            return Err(StorageError::WorldMetadataMismatch);
+        }
+        durable_write_exact_or_absent(&path, &postcard::to_allocvec(promise)?)
     }
 
     pub fn load_recovery_promise(&self, world: WorldId) -> Result<DurableRecoveryPromiseV1, StorageError> {
@@ -726,6 +770,32 @@ mod tests {
             store.promise_recovery_ballot(&bob_round_two, &vote(&bob_round_two, 6)).unwrap(),
             RecoveryPromiseResult::Accepted
         );
+    }
+
+    #[test]
+    fn visible_recovery_promise_requires_successful_sync_before_idempotent_vote() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, world) = test_world();
+        let store = Storage::open(temp.path()).unwrap();
+        let candidate = swarm_core::PeerIdentity::from_secret_bytes([2; 32]);
+        let voter = swarm_core::PeerIdentity::from_secret_bytes([6; 32]);
+        let mut ballot = ballot(world, 2, 1);
+        swarm_core::sign_recovery_ballot(&candidate, &mut ballot).unwrap();
+        let mut vote = vote(&ballot, 6);
+        swarm_core::sign_recovery_vote(&voter, &mut vote).unwrap();
+        let path = store.control_path_v2(world, "recovery-promise.postcard");
+        let directory = path.parent().unwrap();
+        crate::transaction::fail_next_directory_sync_for_test(directory);
+        assert!(store.promise_recovery_ballot(&ballot, &vote).is_err());
+        let visible = store.load_recovery_promise(world).unwrap();
+        assert_eq!(visible.ballot, ballot);
+        assert_eq!(visible.vote, vote);
+        let bytes = fs::read(&path).unwrap();
+        crate::transaction::fail_next_directory_sync_for_test(directory);
+        assert!(store.promise_recovery_ballot(&ballot, &vote).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(store.promise_recovery_ballot(&ballot, &vote).unwrap(), RecoveryPromiseResult::Idempotent);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

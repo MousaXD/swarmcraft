@@ -301,7 +301,34 @@ fn move_file_write_through(source: &Path, destination: &Path, replace_existing: 
     }
 }
 
+// Test-only, thread-local, single-use and exact path-scoped. Never a
+// production configuration, an environment variable or a process-wide hook.
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_DIRECTORY_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_directory_sync_for_test(directory: &Path) {
+    FAIL_NEXT_DIRECTORY_SYNC.with(|target| {
+        assert!(target.borrow().is_none(), "unconsumed directory sync test failure");
+        *target.borrow_mut() = Some(directory.to_path_buf());
+    });
+}
+
 pub(crate) fn sync_parent(parent: &Path) -> Result<(), StorageError> {
+    #[cfg(test)]
+    if FAIL_NEXT_DIRECTORY_SYNC.with(|target| {
+        let mut target = target.borrow_mut();
+        if target.as_deref() == Some(parent) {
+            *target = None;
+            true
+        } else {
+            false
+        }
+    }) {
+        return Err(io_error(parent, std::io::Error::other("injected directory sync failure")));
+    }
     #[cfg(unix)]
     {
         File::open(parent).and_then(|directory| directory.sync_all()).map_err(|source| io_error(parent, source))?;

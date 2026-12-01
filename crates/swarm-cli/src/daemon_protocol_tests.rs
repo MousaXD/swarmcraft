@@ -688,8 +688,14 @@ fn canonical_higher_round_retains_signed_history_without_unfencing_predecessor()
     sign_recovery_ballot(&fixture.authority, &mut ballot).unwrap();
     vote.ballot_hash = ballot.ballot_hash().unwrap();
     sign_recovery_vote(&fixture.authority, &mut vote).unwrap();
+    let unpersisted = DurableRecoveryPromiseV1 { ballot: ballot.clone(), vote: vote.clone() };
+    // Restart confirmation is a read/validate/synchronize operation,
+    // not permission to create a missing vote.
+    assert!(storage.confirm_recovery_promise_at(&prior, &unpersisted).is_err());
+    assert!(storage.load_recovery_promise(world).is_err());
     assert_eq!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).unwrap(), RecoveryPromiseResult::Accepted);
     let original = storage.load_recovery_promise(world).unwrap();
+    storage.confirm_recovery_promise_at(&prior, &original).unwrap();
     let bytes = postcard::to_allocvec(&original).unwrap();
     let hash = Hash32::from_domain_bytes(b"swarmcraft/recovery-promise/archive/v1\0", &bytes);
     let archive =
@@ -708,7 +714,14 @@ fn canonical_higher_round_retains_signed_history_without_unfencing_predecessor()
     let reopened = Storage::open(fixture._temp.path()).unwrap();
     // The fixture storage uses the same temp root; ordinary restart must
     // retain the exact newer promise and prior evidence.
-    assert_eq!(reopened.load_recovery_promise(world).unwrap().vote, later_vote);
+    let current = reopened.load_recovery_promise(world).unwrap();
+    assert_eq!(current.vote, later_vote);
+    assert!(reopened.confirm_recovery_promise_at(&prior, &original).is_err());
+    reopened.confirm_recovery_promise_at(&prior, &current).unwrap();
+    let mut stale_base = prior.clone();
+    stale_base.fencing_token += 1;
+    assert!(reopened.confirm_recovery_promise_at(&stale_base, &current).is_err());
+    assert_eq!(reopened.load_recovery_promise(world).unwrap(), current);
     assert_eq!(std::fs::read(archive).unwrap(), bytes);
     assert!(ensure_recovery_allows_lease(&reopened, &prior).is_err());
     assert_eq!(

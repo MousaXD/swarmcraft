@@ -316,6 +316,16 @@ is explicit; Windows continues to use write-through rename and file flushing,
 not a claimed equivalent directory-fsync guarantee. Actual sudden-power-loss
 and native filesystem behavior remain separate qualification.
 
+Exact recovery-vote retries and candidate restart confirmation now recheck
+the stored promise under the canonical base lock and require the file and
+directory synchronization boundary to succeed. Confirmation cannot create a
+missing promise or replace another ballot. Local candidate certificate
+staging also confirms its exact self-vote; a retry of an already staged exact
+proof re-synchronizes its existing slot(s) before epoch publication.
+This addresses the visible-rename/failed-directory-sync window in these
+recovery paths; it is not a blanket proof of every control-record replay,
+native power-loss qualification or remote runtime quiescence.
+
 Same-value higher-round votes now preserve the exact previous live promise
 in the existing content-addressed recovery-promise history before replacing
 it. The same world transaction holds through archive and replacement.
