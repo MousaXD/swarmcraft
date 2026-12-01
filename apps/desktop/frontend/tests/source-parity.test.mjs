@@ -573,6 +573,20 @@ test('Svelte native daemon start/stop are explicit commands with no legacy dupli
   assert.ok(view.includes("window.__swarmcraftAfterSvelteNetworkingChange('stopped')"));
   assert.ok(view.includes("boundedService(() => window.__swarmcraftAfterSvelteNetworkingChange!('started'))"),
     'Legacy view reconciliation must also be bounded after a real native start');
+  const change = view.slice(view.indexOf('async function changeNetworking('), view.indexOf('async function startNetworking('));
+  for (const [before, after, message] of [
+    ["serviceMessage = '';", "typeof window.__swarmcraftAfterSvelteNetworkingChange",
+      'A new attempt must clear the previous success even before input validation'],
+    ["await connectivityController.refresh();", "serviceMessage = 'Networking started.",
+      'Start success must follow reconciliation'],
+    ["await window.__swarmcraftAfterSvelteNetworkingChange('stopped')", "serviceMessage = 'Desktop networking stopped.",
+      'Stop success must follow reconciliation'],
+  ]) {
+    assert.ok(change.includes(before) && change.includes(after) &&
+      change.indexOf(before) < change.indexOf(after), message);
+  }
+  assert.match(change, /\} catch \{\s*serviceMessage = '';/,
+    'A failed reconciliation must not retain a success notice');
   assert.ok(view.includes('connectivityController.invalidate('));
   assert.ok(root.includes('window.__swarmcraftSvelteNetworkingOwned = true;'));
   assert.ok(root.includes('window.__swarmcraftSvelteNetworkingOwned = previousNetworkingOwner;'));

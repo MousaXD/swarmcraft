@@ -298,6 +298,52 @@ class NativeObservationTests(unittest.TestCase):
             with self.assertRaisesRegex(qa.Failure, "did not advance"):
                 qa.candidate_preference(*args, previous="11")
 
+    def test_candidate_network_completion_rejects_error_busy_and_wrong_notice(self):
+        class LabelOnlyUI:
+            """Model AX's label fallback when WKWebView exposes no DOM identifier."""
+            def __init__(self, values):
+                self.values = values
+
+            def read(self, target):
+                if target.exact_identifier:
+                    raise qa.Missing("no DOM identifier")
+                matches = [(label, enabled) for label, enabled in self.values
+                           if (label.startswith(target.label) if target.prefix else label == target.label)]
+                if not matches:
+                    raise qa.Missing("no matching label")
+                if len(matches) != 1:
+                    raise qa.Failure("ambiguous accessibility element")
+                label, enabled = matches[0]
+                return {"value": label, "enabled": enabled, "checked": False}
+
+        for action, message, wrong in (
+            ("start", "Networking started.", "Desktop networking stopped."),
+            ("stop", "Desktop networking stopped.", "Networking started."),
+        ):
+            control = "#" + action + "Daemon"
+            mapping = {"#networkServiceNotice": (message, True),
+                       control: (action.capitalize() + " networking", True)}
+            self.assertTrue(qa.candidate_network_completed(self.FakeUI(mapping), action))
+            self.assertFalse(qa.candidate_network_completed(
+                self.FakeUI({**mapping, control: (action.capitalize() + " networking", False)}), action))
+            self.assertFalse(qa.candidate_network_completed(
+                self.FakeUI({**mapping, "#networkServiceNotice": (wrong, True)}), action))
+            labels = [(message + " Follow-up detail.", True), (action.capitalize() + " networking", True)]
+            self.assertTrue(qa.candidate_network_completed(LabelOnlyUI(labels), action))
+            self.assertFalse(qa.candidate_network_completed(
+                LabelOnlyUI([(wrong, True), labels[1]]), action))
+            self.assertFalse(qa.candidate_network_completed(
+                LabelOnlyUI([labels[0], (labels[1][0], False)]), action))
+            for error in ("The networking command completed, but status refresh failed. Check native connectivity before repeating it.",
+                          "The networking change could not be confirmed. Check native diagnostics before retrying.",
+                          "Desktop initialization has not finished. Retry after setup.",
+                          "Enter a listen multiaddress before starting networking."):
+                with self.assertRaisesRegex(qa.Failure, "visible error"):
+                    qa.candidate_network_completed(
+                        self.FakeUI({**mapping, "#networkServiceError": (error, True)}), action)
+                with self.assertRaisesRegex(qa.Failure, "visible error"):
+                    qa.candidate_network_completed(LabelOnlyUI([*labels, (error, True)]), action)
+
     def test_automatic_invitation_uses_only_visible_native_controls(self):
         class InviteUI(self.FakeUI):
             def __init__(self):

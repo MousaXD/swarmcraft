@@ -667,6 +667,24 @@ def open_diagnostics(ui, candidate):
     click(ui, target)
 
 
+def candidate_network_completed(ui, action):
+    # An acknowledged native command can still fail reconciliation. Do not
+    # accept a visible success notice alongside an error or while still busy.
+    require(action in ("start", "stop"), "unknown networking action")
+    for error in (
+        "The networking command completed, but status refresh failed. Check native connectivity before repeating it.",
+        "The networking change could not be confirmed. Check native diagnostics before retrying.",
+        "Desktop initialization has not finished. Retry after setup.",
+        "Enter a listen multiaddress before starting networking.",
+    ):
+        require(not visible(ui, text("networkServiceError", error)),
+                "native networking operation returned a visible error")
+    message = "Networking started." if action == "start" else "Desktop networking stopped."
+    control = button(action + "Daemon", action.capitalize() + " networking")
+    return (read_is(ui, text("networkServiceNotice", message, True), message, prefix=True)
+            and ui.read(control)["enabled"])
+
+
 def stop_network(ui, candidate):
     # Reuse Diagnostics when already on that page (the source and guest
     # return here after the native networking actions).
@@ -674,10 +692,7 @@ def stop_network(ui, candidate):
         open_diagnostics(ui, candidate)
     click(ui, button("stopDaemon", "Stop networking"))
     if candidate:
-        message = "Desktop networking stopped."
-        wait("network stop completed", lambda: read_is(
-            ui, text("networkServiceNotice", message, True), message, prefix=True)
-            and ui.read(button("stopDaemon", "Stop networking"))["enabled"])
+        wait("network stop completed", lambda: candidate_network_completed(ui, "stop"))
     else:
         wait("network stop completed", lambda: read_is(ui, HEADER_READY, "Ready"))
 
@@ -701,13 +716,11 @@ def start_invite_source(ui, binary, profile, world, lan_ip, candidate):
     address = f"/ip4/{lan_ip}/udp/{port}/quic-v1"
     ui.type(field("daemonListen", "Listen multiaddress"), address)
     click(ui, button("startDaemon", "Start networking"))
-    wait("local GUI-started UDP listener", lambda: udp_listener_in_use(lan_ip, port), 35)
     if candidate:
-        message = "Networking started."
-        wait("network start completed", lambda: read_is(
-            ui, text("networkServiceNotice", message, True), message, prefix=True)
-            and ui.read(button("startDaemon", "Start networking"))["enabled"])
+        wait("network start and local GUI-started UDP listener",
+             lambda: candidate_network_completed(ui, "start") and udp_listener_in_use(lan_ip, port))
     else:
+        wait("local GUI-started UDP listener", lambda: udp_listener_in_use(lan_ip, port), 35)
         wait("network start completed", lambda: read_is(ui, HEADER_READY, "Ready"))
     transport = cli(binary, profile, "transport-id")
     require(re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{20,100}", transport), "invalid local transport identity")
