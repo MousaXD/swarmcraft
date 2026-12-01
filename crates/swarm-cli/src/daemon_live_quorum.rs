@@ -104,9 +104,33 @@ struct PendingCollection {
     challenge: DiscoveryFreshnessChallengeV1,
     votes: BTreeMap<PeerId, DiscoveryFreshnessVoteV1>,
     expected: HashMap<PeerId, ExpectedVoter>,
+    required_votes: usize,
     signed_local_vote: DiscoveryFreshnessVoteV1,
     response: sync_mpsc::SyncSender<Result<Vec<DiscoveryFreshnessVoteV1>>>,
     deadline: Instant,
+}
+
+impl PendingCollection {
+    /// Called only after the response is bound to the requested authenticated
+    /// connection. An explicit refusal supplies no signature and cannot count
+    /// toward the fixed majority. It must not veto other eligible signatures.
+    fn record_response(&mut self, peer: PeerId, response: WireResponse) -> Result<()> {
+        let expected = self.expected.get(&peer).context("unrequested quorum signer")?;
+        if self.votes.contains_key(&peer) {
+            bail!("duplicate signed quorum vote");
+        }
+        if matches!(&response, WireResponse::DiscoveryFreshnessVote(None)) {
+            self.expected.remove(&peer);
+            let remaining = self.expected.keys().filter(|peer| !self.votes.contains_key(peer)).count();
+            if self.votes.len() + remaining < self.required_votes {
+                bail!("canonical quorum voter refused and a signed majority is unavailable");
+            }
+            return Ok(());
+        }
+        let vote = verify_targeted_vote(peer, expected.key, &self.challenge, response)?;
+        self.votes.insert(peer, vote);
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -197,6 +221,7 @@ impl LiveQuorumDriver {
             challenge: challenge.clone(),
             votes,
             expected,
+            required_votes: quorum_size(active_members.len()),
             signed_local_vote: local_vote,
             response: command.response,
             deadline: now + QUORUM_COLLECTION_TIMEOUT,
@@ -232,19 +257,8 @@ impl LiveQuorumDriver {
             self.fail(id, anyhow!("quorum vote response was not bound to its authenticated connection"));
             return;
         }
-        let Some(expected) = pending.expected.get(&peer) else {
-            self.fail(id, anyhow!("unrequested quorum signer"));
-            return;
-        };
-        let vote = match verify_targeted_vote(peer, expected.key, &pending.challenge, response) {
-            Ok(vote) => vote,
-            Err(error) => {
-                self.fail(id, error);
-                return;
-            }
-        };
-        if pending.votes.insert(peer, vote).is_some() {
-            self.fail(id, anyhow!("duplicate signed quorum vote"));
+        if let Err(error) = pending.record_response(peer, response) {
+            self.fail(id, error);
             return;
         }
         self.try_finish(storage, identity, node, runtime, id);
@@ -267,7 +281,7 @@ impl LiveQuorumDriver {
             }
         };
         let voter_count = membership.members.iter().filter(|member| !member.banned).count();
-        if pending.votes.len() < quorum_size(voter_count) {
+        if pending.votes.len() < pending.required_votes.max(quorum_size(voter_count)) {
             return;
         }
         let result = Self::verify_completed(storage, identity, node, runtime, pending);
@@ -462,6 +476,68 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_refusal_does_not_veto_an_independent_signed_majority() {
+        let local = PeerIdentity::from_secret_bytes([31; 32]);
+        let a = PeerIdentity::from_secret_bytes([32; 32]);
+        let b = PeerIdentity::from_secret_bytes([33; 32]);
+        let challenge = challenge(local.peer_id());
+        let local_vote = sign_discovery_freshness_vote(&local, &challenge).unwrap();
+        let make_pending = || {
+            let (reply, _) = sync_mpsc::sync_channel(1);
+            let expected = [&a, &b]
+                .into_iter()
+                .enumerate()
+                .map(|(i, peer)| {
+                    let transport =
+                        TransportPeerId::from_bytes(&[0, 32].into_iter().chain([i as u8 + 40; 32]).collect::<Vec<_>>())
+                            .unwrap();
+                    (peer.peer_id(), ExpectedVoter { key: peer.public_key(), transport })
+                })
+                .collect();
+            PendingCollection {
+                challenge: challenge.clone(),
+                votes: BTreeMap::from([(local.peer_id(), local_vote.clone())]),
+                expected,
+                required_votes: quorum_size(3),
+                signed_local_vote: local_vote.clone(),
+                response: reply,
+                deadline: Instant::now() + QUORUM_COLLECTION_TIMEOUT,
+            }
+        };
+        let vote_b = sign_discovery_freshness_vote(&b, &challenge).unwrap();
+        let signed = || WireResponse::DiscoveryFreshnessVote(Some(Box::new(vote_b.clone())));
+        let mut pending = make_pending();
+        let deadline = pending.deadline;
+        pending.record_response(a.peer_id(), WireResponse::DiscoveryFreshnessVote(None)).unwrap();
+        assert_eq!(pending.votes.len(), 1);
+        assert!(!pending.expected.contains_key(&a.peer_id()));
+        assert_eq!(pending.required_votes, 2);
+        assert_eq!(pending.deadline, deadline);
+        pending.record_response(b.peer_id(), signed()).unwrap();
+        assert_eq!(pending.votes.len(), pending.required_votes);
+        assert!(pending.record_response(b.peer_id(), signed()).is_err());
+        assert!(pending.record_response(a.peer_id(), WireResponse::DiscoveryFreshnessVote(None)).is_err());
+
+        let mut reverse = make_pending();
+        reverse.record_response(b.peer_id(), signed()).unwrap();
+        reverse.record_response(a.peer_id(), WireResponse::DiscoveryFreshnessVote(None)).unwrap();
+        assert_eq!(reverse.votes, pending.votes);
+
+        let mut insufficient = make_pending();
+        insufficient.record_response(a.peer_id(), WireResponse::DiscoveryFreshnessVote(None)).unwrap();
+        assert!(insufficient.record_response(b.peer_id(), WireResponse::DiscoveryFreshnessVote(None)).is_err());
+        assert_eq!(insufficient.votes.len(), 1);
+
+        let mut invalid = make_pending();
+        let mut tampered = vote_b.clone();
+        tampered.signature[0] ^= 1;
+        assert!(invalid
+            .record_response(b.peer_id(), WireResponse::DiscoveryFreshnessVote(Some(Box::new(tampered))))
+            .is_err());
+        assert_eq!(invalid.votes.len(), 1);
+    }
+
+    #[test]
     fn expired_or_disconnected_collections_fail_closed_without_reusing_votes() {
         let local = PeerIdentity::from_secret_bytes([24; 32]);
         let challenge = challenge(local.peer_id());
@@ -475,6 +551,7 @@ mod tests {
                 challenge: challenge.clone(),
                 votes: BTreeMap::new(),
                 expected: HashMap::new(),
+                required_votes: 1,
                 signed_local_vote,
                 response: reply,
                 deadline: now,
@@ -498,6 +575,7 @@ mod tests {
                 challenge: challenge.clone(),
                 votes: BTreeMap::new(),
                 expected: HashMap::from([(PeerId([26; 32]), ExpectedVoter { key: [26; 32], transport: peer })]),
+                required_votes: 2,
                 signed_local_vote: sign_discovery_freshness_vote(&local, &challenge).unwrap(),
                 response: reply,
                 deadline: now + Duration::from_secs(1),
