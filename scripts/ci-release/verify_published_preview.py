@@ -15,7 +15,8 @@ from pathlib import Path
 import re
 import zipfile
 
-from verify_artifacts import COMMIT, expected_groups, sha256_file, verify_checksum
+from verify_artifacts import (COMMIT, expected_groups, preview_package_names, sha256_file,
+                              verify_checksum, verify_fabric_metadata)
 
 
 def require(condition: bool, reason: str) -> None:
@@ -24,14 +25,7 @@ def require(condition: bool, reason: str) -> None:
 
 
 def packages(version: str) -> dict[str, str]:
-    require(bool(re.fullmatch(r"\d+\.\d+\.\d+", version)), "invalid version")
-    return {
-        "linux": f"SwarmCraft_{version}_amd64.deb",
-        "windows": f"SwarmCraft_{version}_x64-setup.exe",
-        "macos-arm64": f"SwarmCraft_{version}_arm64.dmg",
-        "macos-x86_64": f"SwarmCraft_{version}_x86_64.dmg",
-        "fabric": f"swarmcraft-fabric-{version}.jar",
-    }
+    return preview_package_names(version)
 
 
 def strict_json(data: str):
@@ -82,12 +76,7 @@ def verify(directory: Path, release: dict, commit: str, version: str, *, legacy:
         evidence.append({"platform": platform, "file": name, **remote[name]})
 
     # Check the real version in the embedded Fabric metadata, not its filename alone.
-    with zipfile.ZipFile(files[package_names["fabric"]]) as jar:
-        mods = [info for info in jar.infolist() if info.filename == "fabric.mod.json"]
-        require(len(mods) == 1 and mods[0].file_size <= 65536, "invalid Fabric metadata entry")
-        mod = strict_json(jar.read(mods[0]).decode("utf-8"))
-        require(mod.get("id") == "swarmcraft" and mod.get("version") == version
-                and mod.get("environment") == "server", "Fabric version or identity mismatch")
+    verify_fabric_metadata(files[package_names["fabric"]], version)
 
     if not legacy:
         require(files["release-provenance.json"].stat().st_size <= 65536, "oversized release provenance")

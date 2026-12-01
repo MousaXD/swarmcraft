@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import tomllib
 import unittest
+import zipfile
 
 MODULE = Path(__file__).with_name("verify_artifacts.py")
 spec = importlib.util.spec_from_file_location("verify_artifacts", MODULE)
@@ -46,7 +47,11 @@ class PublicationBoundaryTest(unittest.TestCase):
             for name in packages:
                 data = f"fixture:{platform}:{name}".encode()
                 (dest / name).write_bytes(data)
-                digest = hashlib.sha256(data).hexdigest()
+                if platform == "fabric":
+                    with zipfile.ZipFile(dest / name, "w") as jar:
+                        jar.writestr("fabric.mod.json", json.dumps(
+                            {"id": "swarmcraft", "version": VERSION, "environment": "server"}))
+                digest = verify_artifacts.sha256_file(dest / name)
                 # Both original artifact-manifest conventions are supported.
                 target = f"dist/{name}" if platform != "windows" else name
                 (dest / f"{name}.sha256").write_text(f"{digest}  {target}\n")
@@ -136,6 +141,44 @@ class PublicationBoundaryTest(unittest.TestCase):
         self.make_artifacts()
         with self.assertRaisesRegex(ValueError, "package version differs"):
             verify_artifacts.verify(self.source, self.out, "preview", SHA, "999.999.999")
+
+    def test_version_substring_and_wrong_platform_names_are_rejected(self):
+        for platform, wrong in (
+            ("linux", f"SwarmCraft_1{VERSION}_amd64.deb"),
+            ("windows", f"SwarmCraft_{VERSION}_arm64-setup.exe"),
+            ("macos-arm64", f"SwarmCraft_{VERSION}_arm64_x86_64.dmg"),
+        ):
+            with self.subTest(platform=platform):
+                self.make_artifacts()
+                folder = self.source / verify_artifacts.expected_groups("preview", SHA)[platform]
+                original = folder / PACKAGES[platform][0]
+                original.rename(folder / wrong)
+                (folder / (original.name + ".sha256")).unlink()
+                sidecar = folder / (wrong + ".sha256")
+                sidecar.write_text(f"{verify_artifacts.sha256_file(folder / wrong)}  {wrong}\n")
+                with self.assertRaisesRegex(ValueError, "canonical filename"):
+                    self.verify()
+                self.assertFalse(self.out.exists())
+                (folder / wrong).unlink()
+                sidecar.unlink()
+
+    def test_fabric_metadata_mismatch_with_valid_checksum_is_rejected(self):
+        for metadata in (
+            {"id": "swarmcraft", "version": "0.0.0", "environment": "server"},
+            {"id": "another-mod", "version": VERSION, "environment": "server"},
+            {"id": "swarmcraft", "version": VERSION, "environment": "client"},
+        ):
+            with self.subTest(metadata=metadata):
+                self.make_artifacts()
+                folder = self.source / verify_artifacts.expected_groups("preview", SHA)["fabric"]
+                package = folder / PACKAGES["fabric"][0]
+                with zipfile.ZipFile(package, "w") as jar:
+                    jar.writestr("fabric.mod.json", json.dumps(metadata))
+                package.with_name(package.name + ".sha256").write_text(
+                    f"{verify_artifacts.sha256_file(package)}  {package.name}\n")
+                with self.assertRaisesRegex(ValueError, "Fabric version or identity mismatch"):
+                    self.verify()
+                self.assertFalse(self.out.exists())
 
     def test_macos_architecture_must_match_its_artifact_group(self):
         self.make_artifacts()

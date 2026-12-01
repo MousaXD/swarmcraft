@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from verify_artifacts import COMMIT, PLATFORM_EXTENSIONS, sha256_file, verify_checksum
+from verify_artifacts import COMMIT, preview_package_names, sha256_file, verify_checksum, verify_fabric_metadata
 
 
 def gh(*args: str) -> str:
@@ -23,12 +23,14 @@ def staged_assets(directory: Path, commit: str) -> dict[str, tuple[int, str]]:
     manifest = json.loads(files[manifest_name].read_text(encoding="utf-8"))
     if manifest["commit"] != commit or manifest["channel"] != "preview":
         raise ValueError("preview staging belongs to a different commit or channel")
+    canonical = preview_package_names(manifest["version"])
     packages = manifest["assets"]
     names = {package["file"] for package in packages}
     expected_names = {manifest_name, *names, *(f"{name}.sha256" for name in names)}
     if (
-        len(packages) != len(PLATFORM_EXTENSIONS)
-        or {package["platform"] for package in packages} != PLATFORM_EXTENSIONS.keys()
+        len(packages) != len(canonical)
+        or {package["platform"] for package in packages} != canonical.keys()
+        or any(package["file"] != canonical[package["platform"]] for package in packages)
         or len(names) != len(packages)
         or files.keys() != expected_names
     ):
@@ -45,6 +47,8 @@ def staged_assets(directory: Path, commit: str) -> dict[str, tuple[int, str]]:
         size = files[name].stat().st_size
         if (size, digest) != (package["bytes"], package["sha256"]):
             raise ValueError(f"staged package changed after verification: {name}")
+        if package["platform"] == "fabric":
+            verify_fabric_metadata(files[name], manifest["version"])
         assets[name] = (size, f"sha256:{digest}")
     return assets
 

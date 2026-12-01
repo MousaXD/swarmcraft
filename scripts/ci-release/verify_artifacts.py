@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import tomllib
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
@@ -25,14 +26,37 @@ PLATFORM_EXTENSIONS = {
     "macos-x86_64": (".dmg",),
     "fabric": (".jar",),
 }
-ARCH_IDENTIFIERS = {
-    "macos-arm64": ("arm64", "aarch64"),
-    "macos-x86_64": ("x86_64", "x64", "amd64"),
-}
 
 
 def reject(reason: str) -> None:
     raise ValueError(f"release artifact verification failed: {reason}")
+
+
+def preview_package_names(version: str) -> dict[str, str]:
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        reject("invalid application version")
+    return {
+        "linux": f"SwarmCraft_{version}_amd64.deb",
+        "windows": f"SwarmCraft_{version}_x64-setup.exe",
+        "macos-arm64": f"SwarmCraft_{version}_arm64.dmg",
+        "macos-x86_64": f"SwarmCraft_{version}_x86_64.dmg",
+        "fabric": f"swarmcraft-fabric-{version}.jar",
+    }
+
+
+def verify_fabric_metadata(package: Path, version: str) -> None:
+    try:
+        with zipfile.ZipFile(package) as jar:
+            entries = [info for info in jar.infolist() if info.filename == "fabric.mod.json"]
+            if len(entries) != 1 or entries[0].file_size > 65536:
+                reject("invalid Fabric metadata entry")
+            mod = json.loads(jar.read(entries[0]).decode("utf-8"), object_pairs_hook=unique_object)
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as error:
+        reject(f"invalid Fabric archive: {error}")
+    if not isinstance(mod, dict) or (mod.get("id"), mod.get("version"), mod.get("environment")) != (
+        "swarmcraft", version, "server"
+    ):
+        reject("Fabric version or identity mismatch")
 
 
 def expected_groups(channel: str, commit: str) -> dict[str, str]:
@@ -165,14 +189,10 @@ def verify(source: Path, output: Path, channel: str, commit: str, version: str) 
             if len(matching) != 1:
                 reject(f"{folder} requires exactly one {ext} package, got {len(matching)}")
             package = matching[0]
-            if package.stat().st_size == 0 or "swarmcraft" not in package.name.lower():
-                reject(f"empty or unexpected package: {package.name}")
-            if version not in package.name:
-                reject(f"package version differs from Cargo workspace: {package.name}")
-            if platform in ARCH_IDENTIFIERS and not any(
-                arch in package.name.lower() for arch in ARCH_IDENTIFIERS[platform]
-            ):
-                reject(f"macOS package architecture unrecognizable: {package.name}")
+            expected_name = (f"SwarmCraft_{version}_amd64.AppImage" if ext == ".AppImage"
+                             else preview_package_names(version)[platform])
+            if package.stat().st_size == 0 or package.name != expected_name:
+                reject(f"package version differs, architecture or canonical filename mismatch: {package.name}")
             packages.append(package)
 
         expected_filenames = {item.name for item in packages}
@@ -186,6 +206,8 @@ def verify(source: Path, output: Path, channel: str, commit: str, version: str) 
 
         for package in packages:
             digest = verify_checksum(package, directory / f"{package.name}.sha256")
+            if platform == "fabric":
+                verify_fabric_metadata(package, version)
             record = {
                 "platform": platform,
                 "source_artifact": folder,
