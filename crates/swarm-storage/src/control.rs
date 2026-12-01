@@ -1,7 +1,7 @@
 use crate::{
     transaction::{
-        canonical_file_exists, durable_atomic_write, durable_remove, durable_write_exact_or_absent, io_error,
-        read_canonical_file,
+        canonical_file_exists, confirm_existing_exact, durable_atomic_write, durable_remove,
+        durable_write_exact_or_absent, io_error, read_canonical_file,
     },
     CanonicalSnapshotHeadV1, CanonicalSnapshotRefV1, Storage, StorageError,
 };
@@ -206,8 +206,28 @@ impl Storage {
             return Err(StorageError::WorldMetadataMismatch);
         }
         record.validate_semantics()?;
+        self.confirm_first_contact_epoch_visibility(world, &bytes)?;
         self.ensure_stale_publication_clear(world)?;
         Ok(record)
+    }
+
+    /// The retained first-contact marker precedes the final epoch rename.
+    /// If that rename returned a synchronization error, a readable epoch is
+    /// not yet a durable completion. Confirm the exact current record before
+    /// a normal read can expose it. Older completed/advanced worlds keep the
+    /// same marker; never reinstall their historical target to confirm them.
+    /// Cache only successful barriers for exact bytes, not authority validity.
+    fn confirm_first_contact_epoch_visibility(&self, world: WorldId, bytes: &[u8]) -> Result<(), StorageError> {
+        if !canonical_file_exists(&self.control_path(world, FIRST_CONTACT_PUBLICATION))? {
+            return Ok(());
+        }
+        let digest = Hash32(*blake3::hash(bytes).as_bytes());
+        if self.first_contact_epoch_confirmed(world, digest) {
+            return Ok(());
+        }
+        confirm_existing_exact(&self.control_path(world, "epoch.postcard"), bytes)?;
+        self.remember_first_contact_epoch_confirmation(world, digest);
+        Ok(())
     }
 
     /// Read exact persisted history, not a live authority grant. The caller
@@ -1002,6 +1022,9 @@ impl Storage {
 
     pub(crate) fn first_contact_replay_pinned_locked(&self, world: WorldId) -> Result<bool, StorageError> {
         if canonical_file_exists(&self.control_path(world, "epoch.postcard"))? {
+            if canonical_file_exists(&self.control_path(world, FIRST_CONTACT_PUBLICATION))? {
+                self.load_epoch_record(world)?;
+            }
             return Ok(false);
         }
         if canonical_file_exists(&self.control_path(world, FIRST_CONTACT_REPLAY))?
@@ -1019,8 +1042,15 @@ impl Storage {
     }
 
     pub fn first_contact_publication_started(&self, world: WorldId) -> Result<bool, StorageError> {
-        Ok(!canonical_file_exists(&self.control_path(world, "epoch.postcard"))?
-            && canonical_file_exists(&self.control_path(world, FIRST_CONTACT_PUBLICATION))?)
+        let epoch_exists = canonical_file_exists(&self.control_path(world, "epoch.postcard"))?;
+        if !canonical_file_exists(&self.control_path(world, FIRST_CONTACT_PUBLICATION))? {
+            return Ok(false);
+        }
+        if epoch_exists {
+            self.load_epoch_record(world)?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     pub fn first_contact_replay_pinned(&self, world: WorldId) -> Result<bool, StorageError> {
@@ -1035,6 +1065,9 @@ impl Storage {
 
     fn read_first_contact_replay_locked(&self, world: WorldId) -> Result<Option<FirstContactReplayV1>, StorageError> {
         if canonical_file_exists(&self.control_path(world, "epoch.postcard"))? {
+            if canonical_file_exists(&self.control_path(world, FIRST_CONTACT_PUBLICATION))? {
+                self.load_epoch_record(world)?;
+            }
             return Ok(None);
         }
         let current = self.load_membership_record(world)?;
@@ -1120,6 +1153,18 @@ impl Storage {
                 && self.load_membership_record(world)? == *membership
                 && self.load_world_descriptor(world)?.members == membership.members
             {
+                // Where a first-contact intent exists, retries must also
+                // match the exact retained envelope, not just its tip.
+                let marker = self.control_path(world, FIRST_CONTACT_PUBLICATION);
+                if canonical_file_exists(&marker)? {
+                    let staged: FirstContactReplayV1 =
+                        postcard::from_bytes(&read_canonical_file(&self.control_path(world, FIRST_CONTACT_REPLAY))?)?;
+                    if staged.proof != *proof
+                        || read_canonical_file(&marker)? != postcard::to_allocvec(&staged.commitment()?)?
+                    {
+                        return Err(StorageError::WorldMetadataMismatch);
+                    }
+                }
                 // The final rename may have been visible even though its
                 // directory synchronization failed. An exact retry must
                 // confirm the commit marker, not merely read it back.
@@ -1689,9 +1734,7 @@ mod tests {
         assert!(joining.load_epoch_record(world).is_err());
     }
 
-    #[test]
-    fn first_contact_publication_retry_confirms_exact_epoch_durability() {
-        use crate::transaction::fail_next_directory_sync_for_test;
+    fn first_contact_publication_fixture() -> (tempfile::TempDir, Storage, HistoricalReplayProofV1) {
         let (temp, store, anchor, proof, second_manifest) = replay_retry_fixture();
         let world = proof.world_id;
         let joining = Storage::open(temp.path().join("publishing-joining")).unwrap();
@@ -1720,6 +1763,14 @@ mod tests {
             joining.finalize_replica(&manifest).unwrap();
         }
         assert!(joining.load_epoch_record(world).is_err());
+        (temp, joining, proof)
+    }
+
+    #[test]
+    fn first_contact_publication_retry_confirms_exact_epoch_durability() {
+        use crate::transaction::fail_next_directory_sync_for_test;
+        let (_temp, joining, proof) = first_contact_publication_fixture();
+        let world = proof.world_id;
         joining.publish_verified_historical_replay(&proof).unwrap();
         let epoch_path = joining.control_path(world, "epoch.postcard");
         let bytes = fs::read(&epoch_path).unwrap();
@@ -1739,9 +1790,103 @@ mod tests {
         let mut conflict = proof.clone();
         conflict.epochs.last_mut().unwrap().reason = "conflicting epoch".into();
         assert!(joining.publish_verified_historical_replay(&conflict).is_err());
+        // Same final epoch and membership, but not the exact pinned proof.
+        let mut same_tip_conflict = proof.clone();
+        same_tip_conflict.signature[0] ^= 1;
+        assert!(joining.publish_verified_historical_replay(&same_tip_conflict).is_err());
         assert_eq!(fs::read(&epoch_path).unwrap(), bytes);
         assert_eq!(joining.load_epoch_record(world).unwrap(), *proof.epochs.last().unwrap());
         assert_eq!(joining.load_membership_record(world).unwrap(), *proof.membership.last().unwrap());
+    }
+
+    #[test]
+    fn interrupted_first_contact_epoch_rename_is_confirmed_before_live_reads() {
+        use crate::transaction::{
+            fail_next_atomic_post_rename_sync_for_test, fail_next_directory_sync_for_test, sync_parent,
+        };
+        let (temp, joining, proof) = first_contact_publication_fixture();
+        let world = proof.world_id;
+        let epoch_path = joining.control_path(world, "epoch.postcard");
+        fail_next_atomic_post_rename_sync_for_test(&epoch_path);
+        assert!(joining
+            .publish_verified_historical_replay(&proof)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        let bytes = fs::read(&epoch_path).unwrap();
+        assert_eq!(bytes, postcard::to_allocvec(proof.epochs.last().unwrap()).unwrap());
+        let pin = joining.control_path(world, FIRST_CONTACT_REPLAY);
+        let marker = joining.control_path(world, FIRST_CONTACT_PUBLICATION);
+        let pin_bytes = fs::read(&pin).unwrap();
+        let marker_bytes = fs::read(&marker).unwrap();
+        drop(joining);
+
+        let joining = Storage::open(temp.path().join("publishing-joining")).unwrap();
+        let metadata = epoch_path.parent().unwrap();
+        let world_directory = metadata.parent().unwrap();
+        fail_next_directory_sync_for_test(metadata);
+        assert!(joining.load_epoch_record(world).unwrap_err().to_string().contains("injected directory sync failure"));
+        fail_next_directory_sync_for_test(world_directory);
+        assert!(joining
+            .first_contact_publication_started(world)
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        fail_next_directory_sync_for_test(metadata);
+        assert!(joining.first_contact_replay_pinned(world).is_err());
+        fail_next_directory_sync_for_test(metadata);
+        assert!(joining.load_first_contact_replay(world).is_err());
+        // Normal live read retries the barrier without rewriting any signed
+        // state, even when the explicit publisher did not report success.
+        assert_eq!(joining.load_epoch_record(world).unwrap(), *proof.epochs.last().unwrap());
+        assert!(!joining.first_contact_publication_started(world).unwrap());
+        assert!(!joining.first_contact_replay_pinned(world).unwrap());
+        assert!(joining.load_first_contact_replay(world).unwrap().is_none());
+        // Cloned handles share the bounded cache of confirmed exact bytes.
+        // A repeated read must not consume a directory-sync fault.
+        fail_next_directory_sync_for_test(metadata);
+        assert_eq!(joining.clone().load_epoch_record(world).unwrap(), *proof.epochs.last().unwrap());
+        assert!(sync_parent(metadata).is_err());
+        assert_eq!(fs::read(&epoch_path).unwrap(), bytes);
+        assert_eq!(fs::read(pin).unwrap(), pin_bytes);
+        assert_eq!(fs::read(marker).unwrap(), marker_bytes);
+        // A fresh open has no remembered confirmation and rechecks the
+        // exact live epoch, preserving all original historical evidence.
+        drop(joining);
+        let joining = Storage::open(temp.path().join("publishing-joining")).unwrap();
+        fail_next_directory_sync_for_test(metadata);
+        assert!(joining.load_epoch_record(world).is_err());
+        assert_eq!(joining.load_epoch_record(world).unwrap(), *proof.epochs.last().unwrap());
+    }
+
+    #[test]
+    fn first_contact_confirmation_does_not_reuse_an_older_epoch_or_restore_it() {
+        use crate::transaction::fail_next_directory_sync_for_test;
+        let (_temp, joining, proof) = first_contact_publication_fixture();
+        let world = proof.world_id;
+        joining.publish_verified_historical_replay(&proof).unwrap();
+        let previous = joining.load_epoch_record(world).unwrap();
+        let mut later = EpochRecordV1 {
+            epoch_number: previous.epoch_number + 1,
+            fencing_token: previous.fencing_token + 1,
+            previous_epoch_hash: Some(previous.record_hash().unwrap()),
+            mode: EpochMode::Quorum,
+            reason: "later canonical epoch".into(),
+            signature: Vec::new(),
+            ..previous.clone()
+        };
+        let signer = swarm_core::PeerIdentity::from_secret_bytes([42; 32]);
+        later.signature = signer.sign(&later.signing_bytes().unwrap());
+        joining.save_epoch_record(&later).unwrap();
+        let epoch_path = joining.control_path(world, "epoch.postcard");
+        let bytes = fs::read(&epoch_path).unwrap();
+        fail_next_directory_sync_for_test(epoch_path.parent().unwrap());
+        assert!(joining.load_epoch_record(world).is_err());
+        assert_eq!(joining.load_epoch_record(world).unwrap(), later);
+        assert!(!joining.first_contact_publication_started(world).unwrap());
+        assert!(joining.publish_verified_historical_replay(&proof).is_err());
+        assert_eq!(fs::read(epoch_path).unwrap(), bytes);
+        assert_eq!(joining.load_epoch_by_hash(world, previous.record_hash().unwrap()).unwrap(), previous);
     }
 
     #[test]

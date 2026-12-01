@@ -87,6 +87,29 @@ pub(crate) fn read_canonical_file(path: &Path) -> Result<Vec<u8>, StorageError> 
     fs::read(path).map_err(|source| io_error(path, source))
 }
 
+/// Confirm an already visible record without creating or replacing it.
+/// Readers may race a cooperating writer, so require the same exact bytes
+/// before and after synchronizing the file and its containing namespace.
+pub(crate) fn confirm_existing_exact(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let parent = path.parent().ok_or(StorageError::WorldMetadataMismatch)?;
+    if read_canonical_file(path)? != bytes {
+        return Err(StorageError::WorldMetadataMismatch);
+    }
+    #[cfg(windows)]
+    let file = OpenOptions::new().write(true).open(path);
+    #[cfg(not(windows))]
+    let file = File::open(path);
+    file.and_then(|file| file.sync_all()).map_err(|error| io_error(path, error))?;
+    sync_parent(parent)?;
+    if let Some(container) = parent.parent().filter(|path| !path.as_os_str().is_empty()) {
+        sync_parent(container)?;
+    }
+    if read_canonical_file(path)? != bytes {
+        return Err(StorageError::WorldMetadataMismatch);
+    }
+    Ok(())
+}
+
 pub(crate) fn durable_atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let parent = path.parent().ok_or_else(|| StorageError::UnsafeRelativePath(path.to_string_lossy().into_owned()))?;
     fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
@@ -106,6 +129,18 @@ pub(crate) fn durable_atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Stor
     if let Err(source) = published {
         let _ = fs::remove_file(&temporary_path);
         return Err(io_error(path, source));
+    }
+    #[cfg(test)]
+    if FAIL_NEXT_ATOMIC_POST_RENAME_SYNC.with(|target| {
+        let mut target = target.borrow_mut();
+        if target.as_deref() == Some(path) {
+            *target = None;
+            true
+        } else {
+            false
+        }
+    }) {
+        fail_next_directory_sync_for_test(parent);
     }
     sync_parent(parent)
 }
@@ -307,6 +342,16 @@ fn move_file_write_through(source: &Path, destination: &Path, replace_existing: 
 thread_local! {
     static FAIL_NEXT_DIRECTORY_SYNC: std::cell::RefCell<Option<(PathBuf, usize)>> =
         const { std::cell::RefCell::new(None) };
+    static FAIL_NEXT_ATOMIC_POST_RENAME_SYNC: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_atomic_post_rename_sync_for_test(path: &Path) {
+    FAIL_NEXT_ATOMIC_POST_RENAME_SYNC.with(|target| {
+        assert!(target.borrow().is_none(), "unconsumed atomic rename test failure");
+        *target.borrow_mut() = Some(path.to_path_buf());
+    });
 }
 
 #[cfg(test)]
