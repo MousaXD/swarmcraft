@@ -238,7 +238,12 @@ test('Tauri bridge exposes runtime persistence, daemon ensure, and structured co
   assert.match(main, /"runtime-configure"\.into\(\)/);
   assert.match(main, /"--accept-eula"\.into\(\)/);
   assert.match(main, /async fn connectivity_diagnostics/);
-  assert.match(main, /"diagnostics"\.into\(\)[\s\S]*"connectivity"\.into\(\)[\s\S]*"--json"\.into\(\)/);
+  const diagnostics = main.slice(main.indexOf('async fn connectivity_diagnostics'), main.indexOf('/// Compatibility entrypoint'));
+  assert.match(diagnostics, /processes\.connectivity_diagnostics_json\(\)/);
+  assert.doesNotMatch(diagnostics, /run_cli/, 'Do not bypass the owned daemon generation with a CLI fallback');
+  const invite = main.slice(main.indexOf('async fn create_invite('), main.indexOf('fn validate_invite_token'));
+  assert.match(invite, /processes\.current_connectivity_snapshot\(\)/);
+  assert.match(invite, /processes\.require_current_connectivity_snapshot\(&snapshot\)/);
   assert.match(runtimeCommands, /pub fn ensure_daemon_running/);
 });
 

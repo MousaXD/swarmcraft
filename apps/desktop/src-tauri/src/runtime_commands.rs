@@ -28,10 +28,10 @@ pub fn start_daemon(app: AppHandle, processes: State<'_, RuntimeProcesses>, list
 }
 
 #[tauri::command]
-pub fn stop_daemon(processes: State<'_, RuntimeProcesses>) -> Result<(), String> {
+pub async fn stop_daemon(processes: State<'_, RuntimeProcesses>) -> Result<(), String> {
     let history =
         crate::support_diagnostics::ActionGuard::begin(crate::support_diagnostics::Action::StopNetworking, None);
-    let result = processes.stop_daemon();
+    let result = processes.stop_daemon_confirmed().await;
     history.finish(&result);
     result
 }

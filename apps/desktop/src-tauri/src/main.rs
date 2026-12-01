@@ -47,14 +47,19 @@ use transfer_commands::{
 };
 
 async fn run_cli(app: &AppHandle, arguments: Vec<String>) -> Result<String, String> {
-    let output = app
-        .shell()
-        .sidecar("swarmcraft")
-        .map_err(|error| error.to_string())?
-        .args(arguments)
-        .output()
-        .await
-        .map_err(|error| error.to_string())?;
+    run_cli_with_connectivity(app, arguments, None).await
+}
+
+async fn run_cli_with_connectivity(
+    app: &AppHandle,
+    arguments: Vec<String>,
+    snapshot: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let mut command = app.shell().sidecar("swarmcraft").map_err(|error| error.to_string())?.args(arguments);
+    if let Some(snapshot) = snapshot {
+        command = command.env(runtime::CONNECTIVITY_DIAGNOSTICS_JSON_ENV, snapshot);
+    }
+    let output = command.output().await.map_err(|error| error.to_string())?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if error.is_empty() { "SwarmCraft CLI command failed".into() } else { error });
@@ -291,6 +296,7 @@ async fn leave_world(app: AppHandle, world: String) -> Result<String, String> {
 #[tauri::command(rename_all = "camelCase")]
 async fn create_invite(
     app: AppHandle,
+    processes: State<'_, RuntimeProcesses>,
     world: String,
     expires_minutes: u64,
     bootstrap_addrs: Vec<String>,
@@ -306,13 +312,26 @@ async fn create_invite(
             "--expires-minutes".into(),
             expires_minutes.max(1).to_string(),
         ];
-        for address in
-            bootstrap_addrs.into_iter().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
-        {
+        let manual: Vec<_> = bootstrap_addrs.into_iter().map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()).collect();
+        // Automatic bootstrap must come from the current owned daemon, not a
+        // default or previous-generation file. Explicit manual overrides are
+        // still validated by the CLI and do not require a running daemon.
+        let snapshot = if manual.is_empty() {
+            Some(processes.current_connectivity_snapshot()?)
+        } else {
+            None
+        };
+        for address in manual {
             arguments.push("--bootstrap".into());
             arguments.push(address);
         }
-        run_cli(&app, arguments).await
+        let result = run_cli_with_connectivity(&app, arguments, snapshot.as_deref()).await?;
+        if let Some(snapshot) = snapshot {
+            processes.require_current_connectivity_snapshot(&snapshot)
+                .map_err(|_| "Invitation creation may have completed, but networking changed. Retry after checking current connectivity.")?;
+        }
+        Ok(result)
     }
     .await;
     history.finish(&result);
@@ -975,11 +994,8 @@ async fn runtime_launch(
 }
 
 #[tauri::command]
-async fn connectivity_diagnostics(app: AppHandle, processes: State<'_, RuntimeProcesses>) -> Result<String, String> {
-    match run_cli(&app, vec!["diagnostics".into(), "connectivity".into(), "--json".into()]).await {
-        Ok(json) => Ok(json),
-        Err(_) => processes.connectivity_diagnostics_json(),
-    }
+async fn connectivity_diagnostics(processes: State<'_, RuntimeProcesses>) -> Result<String, String> {
+    processes.connectivity_diagnostics_json()
 }
 
 /// Compatibility entrypoint for the legacy Desktop Play / Host button.
