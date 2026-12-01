@@ -459,6 +459,113 @@ fn signed_recovery_ballot_and_vote(fixture: &Fixture) -> (RecoveryBallotV1, Reco
 }
 
 #[test]
+fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
+    let fixture = fixture();
+    let storage = &fixture.storage;
+    let world = fixture.world;
+    let source = fixture._temp.path().join("vote-cas");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("level.dat"), b"canonical base").unwrap();
+    let mut base = storage
+        .snapshot_directory(
+            &source,
+            SnapshotContext {
+                world,
+                snapshot_number: 1,
+                epoch: 0,
+                sequence: 1,
+                previous_snapshot_hash: None,
+                authority_peer_id: fixture.authority.peer_id(),
+                authority_public_key: fixture.authority.public_key(),
+            },
+        )
+        .unwrap();
+    fixture.authority.sign_snapshot(&mut base).unwrap();
+    storage.commit_snapshot(&base).unwrap();
+    let prior = storage.load_epoch_record(world).unwrap();
+    let (mut ballot, mut vote) = signed_recovery_ballot_and_vote(&fixture);
+    ballot.base_snapshot_hash = base.manifest_hash().unwrap();
+    ballot.base_state_hash = base.state_root;
+    sign_recovery_ballot(&fixture.authority, &mut ballot).unwrap();
+    vote.ballot_hash = ballot.ballot_hash().unwrap();
+    sign_recovery_vote(&fixture.authority, &mut vote).unwrap();
+
+    let mut invalid_vote = vote.clone();
+    invalid_vote.signature[0] ^= 1;
+    assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &invalid_vote).is_err());
+    assert!(storage.load_recovery_promise(world).is_err());
+
+    let descriptor = storage.load_world_descriptor(world).unwrap();
+    let mut different_roster = descriptor.clone();
+    different_roster.members.retain(|member| member.peer_id != fixture.member.peer_id());
+    storage.save_world_descriptor(&different_roster).unwrap();
+    assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).is_err());
+    assert!(storage.load_recovery_promise(world).is_err());
+    storage.save_world_descriptor(&descriptor).unwrap();
+
+    assert_eq!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).unwrap(), RecoveryPromiseResult::Accepted);
+    let persisted = storage.load_recovery_promise(world).unwrap();
+    assert_eq!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).unwrap(), RecoveryPromiseResult::Idempotent);
+    let mut other_voter = vote.clone();
+    sign_recovery_vote(&fixture.member, &mut other_voter).unwrap();
+    assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &other_voter).is_err());
+
+    let mut recovery = EpochRecordV1 {
+        epoch_number: 1,
+        fencing_token: 1,
+        previous_epoch_hash: Some(prior.record_hash().unwrap()),
+        base_state_hash: base.state_root,
+        mode: EpochMode::Recovery,
+        signature: Vec::new(),
+        ..prior.clone()
+    };
+    recovery.signature = fixture.authority.sign(&recovery.signing_bytes().unwrap());
+    let certificate = RecoveryCertificateV1 { ballot: ballot.clone(), votes: vec![vote.clone(), other_voter.clone()] };
+    validate_recovery_epoch(storage, fixture.authority.peer_id(), &recovery, &certificate).unwrap();
+    let mut duplicate = certificate.clone();
+    duplicate.votes.push(other_voter);
+    assert!(validate_recovery_epoch(storage, fixture.authority.peer_id(), &recovery, &duplicate).is_err());
+    let mut wrong_parent = recovery.clone();
+    wrong_parent.previous_epoch_hash = Some(Hash32([88; 32]));
+    wrong_parent.signature = fixture.authority.sign(&wrong_parent.signing_bytes().unwrap());
+    assert!(validate_recovery_epoch(storage, fixture.authority.peer_id(), &wrong_parent, &certificate).is_err());
+
+    std::fs::write(source.join("level.dat"), b"new checkpoint").unwrap();
+    let mut head = storage
+        .snapshot_directory(
+            &source,
+            SnapshotContext {
+                world,
+                snapshot_number: 2,
+                epoch: 0,
+                sequence: 2,
+                previous_snapshot_hash: Some(base.manifest_hash().unwrap()),
+                authority_peer_id: fixture.authority.peer_id(),
+                authority_public_key: fixture.authority.public_key(),
+            },
+        )
+        .unwrap();
+    fixture.authority.sign_snapshot(&mut head).unwrap();
+    storage.commit_snapshot(&head).unwrap();
+    assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).is_err());
+    assert_eq!(storage.load_recovery_promise(world).unwrap(), persisted);
+
+    let mut successor = EpochRecordV1 {
+        epoch_number: 1,
+        fencing_token: 1,
+        previous_epoch_hash: Some(prior.record_hash().unwrap()),
+        base_state_hash: head.state_root,
+        signature: Vec::new(),
+        ..prior.clone()
+    };
+    successor.signature = fixture.authority.sign(&successor.signing_bytes().unwrap());
+    storage.save_epoch_record(&successor).unwrap();
+    assert!(storage.clear_recovery_promise_after_epoch_advance(world, 1).unwrap());
+    assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).is_err());
+    assert!(storage.load_recovery_promise(world).is_err());
+}
+
+#[test]
 fn accepted_recovery_retry_consumes_only_the_certified_predecessor_sleep() {
     let fixture = fixture();
     let storage = &fixture.storage;

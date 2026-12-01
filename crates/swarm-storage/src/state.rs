@@ -5,7 +5,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 use swarm_protocol::{
-    peer_id_from_public_key, Hash32, RecoveryBallotV1, RecoveryVoteV1, SoloBranchV1, WorldConfigV1, WorldId,
+    peer_id_from_public_key, EpochMode, EpochRecordV1, Hash32, RecoveryBallotV1, RecoveryVoteV1, SoloBranchV1,
+    TransferPhase, WorldConfigV1, WorldId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +29,109 @@ impl Storage {
         vote: &RecoveryVoteV1,
     ) -> Result<RecoveryPromiseResult, StorageError> {
         let _guard = self.lock_world_transaction(ballot.world_id)?;
+        self.promise_recovery_ballot_locked(ballot, vote)
+    }
+
+    /// Production vote admission: compare the verified canonical base again
+    /// under the same world transaction as the durable promise write.
+    /// A delayed request cannot recreate a predecessor's promise after an
+    /// epoch advance or persist a vote for a replaced checkpoint or roster.
+    pub fn promise_recovery_ballot_at(
+        &self,
+        expected: &EpochRecordV1,
+        ballot: &RecoveryBallotV1,
+        vote: &RecoveryVoteV1,
+    ) -> Result<RecoveryPromiseResult, StorageError> {
+        let world = ballot.world_id;
+        let _guard = self.lock_world_transaction(world)?;
+        let invalid = || StorageError::WorldMetadataMismatch;
+        if expected.world_id != world
+            || self.load_epoch_record(world)? != *expected
+            || ballot.base_epoch != expected.epoch_number
+            || ballot.base_fencing_token != expected.fencing_token
+            || !ballot.generation_is_well_formed()
+            || self.first_contact_replay_pinned_locked(world)?
+            || !self.list_solo_conflicts(world)?.is_empty()
+        {
+            return Err(invalid());
+        }
+        swarm_core::verify_signature(
+            expected.authority_peer_id,
+            expected.authority_public_key,
+            &expected.signing_bytes()?,
+            &expected.signature,
+        )
+        .map_err(|_| invalid())?;
+        swarm_core::verify_recovery_ballot_signature(ballot).map_err(|_| invalid())?;
+        swarm_core::verify_recovery_vote_signature(vote).map_err(|_| invalid())?;
+        match self.load_membership_promise(world) {
+            Ok(_) => return Err(invalid()),
+            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match self.load_transfer_record(world) {
+            Ok(transfer) => {
+                swarm_core::verify_transfer_signature(&transfer).map_err(|_| invalid())?;
+                let activated = expected.mode == EpochMode::Quorum
+                    && expected.authority_peer_id == transfer.to_peer_id
+                    && expected.epoch_number == transfer.next_epoch
+                    && expected.fencing_token == transfer.next_fencing_token
+                    && expected.previous_epoch_hash.is_some();
+                let superseded =
+                    expected.epoch_number > transfer.next_epoch && expected.fencing_token > transfer.next_fencing_token;
+                if transfer.from_peer_id == transfer.to_peer_id
+                    || transfer.phase != TransferPhase::Committed
+                    || !(activated || superseded)
+                {
+                    return Err(invalid());
+                }
+            }
+            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let membership = self.load_membership_record(world)?;
+        let descriptor = self.load_world_descriptor(world)?;
+        swarm_core::verify_membership_signature(&membership).map_err(|_| invalid())?;
+        if membership.record_hash()? != ballot.membership_hash
+            || membership.members != descriptor.members
+            || !descriptor.member(ballot.candidate_peer_id).is_some_and(|member| {
+                !member.banned && member.authority_eligible && member.public_key == ballot.candidate_public_key
+            })
+            || !descriptor
+                .member(vote.voter_peer_id)
+                .is_some_and(|member| !member.banned && member.public_key == vote.voter_public_key)
+        {
+            return Err(invalid());
+        }
+        let head = self.load_or_initialize_canonical_head_locked(world)?.head;
+        self.validate_no_orphan_manifests_locked(world, head)?;
+        let head = head.ok_or_else(invalid)?;
+        let snapshot = self.load_snapshot_file_unchecked(world, head.snapshot_number)?;
+        swarm_core::verify_snapshot_signature(&snapshot).map_err(|_| invalid())?;
+        if snapshot.manifest_hash()? != ballot.base_snapshot_hash || snapshot.state_root != ballot.base_state_hash {
+            return Err(invalid());
+        }
+        match self.load_recovery_promise(world) {
+            Ok(promise) => {
+                swarm_core::verify_recovery_ballot_signature(&promise.ballot).map_err(|_| invalid())?;
+                swarm_core::verify_recovery_vote_signature(&promise.vote).map_err(|_| invalid())?;
+                if promise.vote.voter_peer_id != vote.voter_peer_id
+                    || promise.vote.voter_public_key != vote.voter_public_key
+                {
+                    return Err(invalid());
+                }
+            }
+            Err(StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.promise_recovery_ballot_locked(ballot, vote)
+    }
+
+    fn promise_recovery_ballot_locked(
+        &self,
+        ballot: &RecoveryBallotV1,
+        vote: &RecoveryVoteV1,
+    ) -> Result<RecoveryPromiseResult, StorageError> {
         self.ensure_no_device_retirement_locked(ballot.world_id)?;
         ballot.validate_semantics()?;
         vote.validate_semantics()?;

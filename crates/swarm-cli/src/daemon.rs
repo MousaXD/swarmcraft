@@ -2685,7 +2685,7 @@ fn drive_recovery_ballot(
                 signature: Vec::new(),
             };
             sign_recovery_vote(identity, &mut local_vote)?;
-            match storage.promise_recovery_ballot(&ballot, &local_vote)? {
+            match storage.promise_recovery_ballot_at(previous, &ballot, &local_vote)? {
                 RecoveryPromiseResult::Accepted => {}
                 RecoveryPromiseResult::Idempotent => {
                     local_vote = storage.load_recovery_promise(world)?.vote;
@@ -2741,10 +2741,7 @@ fn drive_recovery_ballot(
         RecoveryCertificateV1 { ballot: ballot.clone(), votes }
     };
     verify_recovery_ballot_signature(&certificate.ballot)?;
-    validate_recovery_certificate_shape(&certificate, &members)?;
-    for vote in &certificate.votes {
-        verify_recovery_vote_signature(vote)?;
-    }
+    validate_recovery_voters(&certificate, &membership)?;
 
     // An in-memory ballot is not a substitute for its canonical durable promise.
     // Recheck after collecting quorum votes, immediately before any promotion write.
@@ -5632,7 +5629,7 @@ fn handle_request(
                 signature: Vec::new(),
             };
             sign_recovery_vote(identity, &mut vote)?;
-            match storage.promise_recovery_ballot(&ballot, &vote)? {
+            match storage.promise_recovery_ballot_at(&current, &ballot, &vote)? {
                 RecoveryPromiseResult::Accepted => node.respond(channel, WireResponse::RecoveryVote(Box::new(vote)))?,
                 RecoveryPromiseResult::Idempotent => {
                     let durable = storage.load_recovery_promise(ballot.world_id)?;
@@ -6893,7 +6890,8 @@ fn validate_recovery_epoch(
     authorize_epoch(storage, sender, record)?;
     let ballot = &certificate.ballot;
     verify_recovery_ballot_signature(ballot)?;
-    if sender != ballot.candidate_peer_id
+    if ballot.world_id != record.world_id
+        || sender != ballot.candidate_peer_id
         || record.authority_peer_id != ballot.candidate_peer_id
         || record.authority_public_key != ballot.candidate_public_key
         || record.epoch_number != ballot.target_epoch
@@ -6902,20 +6900,60 @@ fn validate_recovery_epoch(
     {
         return Err(anyhow!("recovery epoch does not match its signed ballot"));
     }
+    let predecessor = storage.load_epoch_by_hash(
+        record.world_id,
+        record.previous_epoch_hash.context("recovery epoch has no signed predecessor")?,
+    )?;
+    verify_signature(
+        predecessor.authority_peer_id,
+        predecessor.authority_public_key,
+        &predecessor.signing_bytes()?,
+        &predecessor.signature,
+    )?;
+    if predecessor.epoch_number != ballot.base_epoch || predecessor.fencing_token != ballot.base_fencing_token {
+        bail!("recovery certificate does not extend its signed predecessor");
+    }
     let latest = storage.latest_snapshot(record.world_id)?.context("recovery epoch has no canonical base snapshot")?;
+    storage.verify_snapshot(&latest)?;
+    verify_snapshot_signature(&latest)?;
     if latest.manifest_hash()? != ballot.base_snapshot_hash || latest.state_root != ballot.base_state_hash {
         return Err(anyhow!("recovery certificate canonical base does not match local verified history"));
     }
     let membership = storage.load_membership_record(record.world_id)?;
     verify_membership_signature(&membership)?;
-    if membership.record_hash()? != ballot.membership_hash {
-        return Err(anyhow!("recovery certificate membership hash is stale"));
+    if membership.members != storage.load_world_descriptor(record.world_id)?.members {
+        bail!("recovery certificate membership differs from the accepted descriptor");
+    }
+    validate_recovery_voters(certificate, &membership)
+}
+
+fn validate_recovery_voters(certificate: &RecoveryCertificateV1, membership: &MembershipRecordV1) -> Result<()> {
+    let ballot = &certificate.ballot;
+    if membership.world_id != ballot.world_id
+        || membership.epoch != ballot.base_epoch
+        || membership.record_hash()? != ballot.membership_hash
+        || !membership.members.iter().any(|member| {
+            !member.banned
+                && member.authority_eligible
+                && member.peer_id == ballot.candidate_peer_id
+                && member.public_key == ballot.candidate_public_key
+        })
+    {
+        bail!("recovery certificate does not match the signed canonical voter set");
     }
     let canonical_members =
         membership.members.iter().filter(|member| !member.banned).map(|member| member.peer_id).collect::<Vec<_>>();
     validate_recovery_certificate_shape(certificate, &canonical_members)?;
+    let mut seen = HashSet::new();
     for vote in &certificate.votes {
         verify_recovery_vote_signature(vote)?;
+        if !seen.insert(vote.voter_peer_id)
+            || !membership.members.iter().any(|member| {
+                !member.banned && member.peer_id == vote.voter_peer_id && member.public_key == vote.voter_public_key
+            })
+        {
+            bail!("recovery certificate contains a duplicate or noncanonical voter");
+        }
     }
     Ok(())
 }
