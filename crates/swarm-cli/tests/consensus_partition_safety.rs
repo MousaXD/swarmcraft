@@ -111,15 +111,19 @@ fn spawn_daemon(peer: &PeerFixture, application_peers: &[String]) -> ManagedChil
     ManagedChild(daemon_command(peer, application_peers).spawn().unwrap())
 }
 
-fn wait_until(label: &str, timeout: Duration, mut predicate: impl FnMut() -> bool) {
+fn poll_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if predicate() {
-            return;
+            return true;
         }
         thread::sleep(WAIT_STEP);
     }
-    panic!("timed out waiting for {label}");
+    false
+}
+
+fn wait_until(label: &str, timeout: Duration, predicate: impl FnMut() -> bool) {
+    assert!(poll_until(timeout, predicate), "timed out waiting for {label}");
 }
 
 fn member(peer: &PeerFixture) -> WorldMemberV1 {
@@ -176,6 +180,61 @@ fn permit(peer: &PeerFixture, world: WorldId) -> Option<(u64, u64, u64)> {
     let value = fs::read_to_string(permit_path(&peer.paths, world)).ok()?;
     let mut fields = value.split_whitespace();
     Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+}
+
+fn recovery_failure_evidence(peer: &PeerFixture, world: WorldId) -> serde_json::Value {
+    use serde_json::json;
+    // Preserve public signed records, not private keys or complete data
+    // directories. A missing promise and an unreadable promise are different
+    // observations. None of this evidence participates in authorization.
+    let promise = match peer.storage.load_recovery_promise(world) {
+        Ok(promise) => json!({
+            "state": "present",
+            "ballot_hash": promise.ballot.ballot_hash().map(|hash| hash.to_string()).ok(),
+            "signatures_valid": swarm_core::verify_recovery_ballot_signature(&promise.ballot).is_ok()
+                && swarm_core::verify_recovery_vote_signature(&promise.vote).is_ok(),
+            "voter_matches_fixture": promise.vote.voter_peer_id == peer.identity.peer_id()
+                && promise.vote.voter_public_key == peer.identity.public_key(),
+            "record": promise
+        }),
+        Err(swarm_storage::StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            json!({"state": "missing"})
+        }
+        Err(error) => json!({"state": "unreadable", "error": error.to_string()}),
+    };
+    let epoch = match peer.storage.load_epoch_record(world) {
+        Ok(record) => json!({"state": "present", "record": record}),
+        Err(error) => json!({"state": "unavailable", "error": error.to_string()}),
+    };
+    let membership = match peer.storage.load_membership_record(world) {
+        Ok(record) => json!({
+            "state": "present",
+            "hash": record.record_hash().map(|hash| hash.to_string()).ok(),
+            "epoch": record.epoch,
+            "sequence": record.sequence
+        }),
+        Err(error) => json!({"state": "unavailable", "error": error.to_string()}),
+    };
+    let certificate = match peer.storage.load_recovery_certificate(world) {
+        Ok(record) => json!({"state": "present", "record": record}),
+        Err(swarm_storage::StorageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            json!({"state": "missing"})
+        }
+        Err(error) => json!({"state": "unreadable", "error": error.to_string()}),
+    };
+    let consent = match swarm_cli::hosting_budget::load_consent(&peer.paths, world) {
+        Ok(record) => json!({"state": "readable", "record": record}),
+        Err(error) => json!({"state": "unreadable", "error": error.to_string()}),
+    };
+    json!({
+        "peer": peer.identity.peer_id().to_string(),
+        "world": world.to_string(),
+        "promise": promise,
+        "epoch": epoch,
+        "membership": membership,
+        "certificate": certificate,
+        "consent": consent
+    })
 }
 
 fn configure_host_capability(peer: &PeerFixture, world: WorldId) {
@@ -1094,9 +1153,36 @@ fn assert_unclean_quorum_loss_does_not_enter_solo(member_count: usize) {
         survivors.push(spawn_daemon(peer, &bootstraps));
         thread::sleep(Duration::from_millis(300));
     }
-    wait_until("majority recovery permit", Duration::from_secs(35), || {
+    if !poll_until(Duration::from_secs(35), || {
         majority.iter().any(|peer| permit(peer, metadata.world_id).is_some_and(|(ep, fence, _)| ep == 2 && fence == 2))
-    });
+    }) {
+        // Capture the live observation before stopping only these disposable
+        // fixture children. Read stable persisted records after they stop,
+        // before TempDir cleanup destroys the competing promise evidence.
+        let memory = swarm_cli::hosting_budget::memory_snapshot();
+        let observed: Vec<_> = majority
+            .iter()
+            .zip(survivors.iter_mut())
+            .map(|(peer, child)| (child.alive(), permit(peer, metadata.world_id)))
+            .collect();
+        for child in &mut survivors {
+            child.stop();
+        }
+        eprintln!(
+            "RECOVERY_TIMEOUT_HOST_MEMORY {}",
+            match memory {
+                Ok(value) => serde_json::json!({"state": "readable", "record": value}),
+                Err(error) => serde_json::json!({"state": "unreadable", "error": error.to_string()}),
+            }
+        );
+        for (peer, (alive, observed_permit)) in majority.iter().zip(observed) {
+            let mut evidence = recovery_failure_evidence(peer, metadata.world_id);
+            evidence["alive_at_timeout"] = serde_json::json!(alive);
+            evidence["permit_at_timeout"] = serde_json::json!(observed_permit);
+            eprintln!("RECOVERY_TIMEOUT_SURVIVOR {evidence}");
+        }
+        panic!("timed out waiting for majority recovery permit");
+    }
     eprintln!(
         "capacity voters={member_count} surviving_voters={} recovery_permit_ms={}",
         majority.len(),
@@ -1113,6 +1199,82 @@ fn three_daemon_unclean_quorum_loss_never_falls_back_to_solo() {
 #[test]
 fn five_daemon_unclean_quorum_loss_never_falls_back_to_solo() {
     assert_unclean_quorum_loss_does_not_enter_solo(5);
+}
+
+#[test]
+fn recovery_timeout_evidence_distinguishes_split_promises_missing_and_corrupt() {
+    let peers = (0..5).map(|_| peer_fixture()).collect::<Vec<_>>();
+    let refs = peers.iter().collect::<Vec<_>>();
+    let source_temp = tempfile::tempdir().unwrap();
+    let (metadata, config, descriptor, membership, epoch, manifest) =
+        build_seed(refs[0], &refs, "split-promise-evidence", &source_temp);
+    let seed = Seed {
+        metadata: &metadata,
+        config: &config,
+        descriptor: &descriptor,
+        membership: &membership,
+        epoch: &epoch,
+        manifest: &manifest,
+        source: &source_temp.path().join("world"),
+        authority: refs[0],
+    };
+    for peer in refs.iter().skip(1) {
+        install_seed(peer, &seed);
+    }
+    let world = metadata.world_id;
+    let mut hashes = Vec::new();
+    for (voter, candidate) in [(refs[2], refs[2]), (refs[3], refs[2]), (refs[4], refs[4])] {
+        let mut ballot = RecoveryBallotV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            base_epoch: epoch.epoch_number,
+            base_fencing_token: epoch.fencing_token,
+            target_epoch: epoch.epoch_number + 1,
+            target_fencing_token: epoch.fencing_token + 1,
+            round: 1,
+            candidate_peer_id: candidate.identity.peer_id(),
+            candidate_public_key: candidate.identity.public_key(),
+            base_snapshot_hash: manifest.manifest_hash().unwrap(),
+            base_state_hash: manifest.state_root,
+            membership_hash: membership.record_hash().unwrap(),
+            signature: Vec::new(),
+        };
+        sign_recovery_ballot(&candidate.identity, &mut ballot).unwrap();
+        let mut vote = RecoveryVoteV1 {
+            protocol_version: PROTOCOL_VERSION,
+            world_id: world,
+            ballot_hash: ballot.ballot_hash().unwrap(),
+            base_epoch: ballot.base_epoch,
+            target_epoch: ballot.target_epoch,
+            round: ballot.round,
+            candidate_peer_id: ballot.candidate_peer_id,
+            voter_peer_id: voter.identity.peer_id(),
+            voter_public_key: voter.identity.public_key(),
+            signature: Vec::new(),
+        };
+        sign_recovery_vote(&voter.identity, &mut vote).unwrap();
+        assert_eq!(
+            voter.storage.promise_recovery_ballot_at(&epoch, &ballot, &vote).unwrap(),
+            RecoveryPromiseResult::Accepted
+        );
+        let promise = voter.storage.load_recovery_promise(world).unwrap();
+        let evidence = recovery_failure_evidence(voter, world);
+        assert_eq!(evidence["promise"]["state"], "present");
+        assert_eq!(evidence["promise"]["signatures_valid"], true);
+        assert_eq!(evidence["promise"]["voter_matches_fixture"], true);
+        assert_eq!(evidence["promise"]["record"], serde_json::to_value(promise).unwrap());
+        assert_eq!(evidence["certificate"]["state"], "missing");
+        assert_eq!(evidence["epoch"]["record"], serde_json::to_value(&epoch).unwrap());
+        assert_eq!(evidence["membership"]["hash"], membership.record_hash().unwrap().to_string());
+        hashes.push(evidence["promise"]["ballot_hash"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(hashes[0], hashes[1]);
+    assert_ne!(hashes[0], hashes[2]);
+    assert_eq!(recovery_failure_evidence(refs[0], world)["promise"]["state"], "missing");
+    let corrupt = refs[1].storage.world_dir(world).join("metadata/recovery-promise.postcard");
+    fs::write(&corrupt, b"corrupt promise").unwrap();
+    assert_eq!(recovery_failure_evidence(refs[1], world)["promise"]["state"], "unreadable");
+    assert_eq!(fs::read(corrupt).unwrap(), b"corrupt promise");
 }
 
 #[test]
