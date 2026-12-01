@@ -70,6 +70,11 @@ CASES = {
         "certified_majority_reconnects_dissenting_replica_without_rewriting_its_vote",
         r"CERTIFIED_MINORITY_DISSENT_RECONCILED",
     ),
+    "certified-changed-ranking": (
+        "recovery_successor_dies",
+        "staged_certificate_resumes_when_a_higher_ranked_candidate_is_ready",
+        r"EXACT_CERTIFIED_CHANGED_RANK_RESUMED",
+    ),
 }
 SKIPS = (
     "Skipping positive quorum-recovery process scenario because safe hosting capacity is unavailable",

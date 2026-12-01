@@ -20,6 +20,7 @@ MARKERS = {
     "removed-voter": "REMOVED_VOTER_FENCED_AND_REVOKED",
     "certified-dissent": "CERTIFIED_MINORITY_DISSENT_RECONCILED",
     "connected-dissent": "CONNECTED_MINORITY_REJECTION_ISOLATED",
+    "certified-changed-ranking": "EXACT_CERTIFIED_CHANGED_RANK_RESUMED",
 }
 
 
@@ -85,6 +86,14 @@ class RecoveryProcessGateTests(unittest.TestCase):
         for marker in (MARKERS["three"], "capacity voters=5 surviving_voters=2 recovery_permit_ms=42", "capacity voters=5 initial_permit_ms=42"):
             self.assertEqual(verdict("five", 0, transcript("five", marker + "\n")), "INCOMPLETE")
 
+    def test_changed_ranking_requires_its_own_process_and_completion_marker(self):
+        case = "certified-changed-ranking"
+        self.assertEqual(verdict(case, 0, transcript("certificate-restart")), "INCOMPLETE")
+        self.assertEqual(verdict(case, 0, transcript(case, MARKERS["certificate-restart"] + "\n")), "INCOMPLETE")
+        self.assertEqual(verdict(case, 0, transcript(case, "resumed exact certified recovery despite changed candidate ranking\n")), "INCOMPLETE")
+        self.assertEqual(verdict(case, 0, transcript(case, MARKERS[case] + "\nlow-memory runner correctly denies capacity:\n")), "CAPACITY_BLOCKED")
+        self.assertEqual(verdict(case, 101, transcript(case)), "FAILED")
+
     def test_report_does_not_promote_partial_selection(self):
         old_umask = os.umask(0o077)
         self.addCleanup(os.umask, old_umask)
@@ -107,6 +116,12 @@ class RecoveryProcessGateTests(unittest.TestCase):
             self.assertEqual(report["verdict"], "PASS")
             self.assertFalse(report["full_matrix_qualified"])
             self.assertEqual(set(report["not_run"]), set(CASES) - {"three"})
+            previous_matrix = [case for case in CASES if case != "certified-changed-ranking"]
+            self.assertEqual(len(previous_matrix), 10)
+            code, report = run(previous_matrix, ["PASS"] * len(previous_matrix))
+            self.assertEqual(code, 0)
+            self.assertFalse(report["full_matrix_qualified"])
+            self.assertEqual(report["not_run"], ["certified-changed-ranking"])
             code, report = run([], ["PASS"] * len(CASES))
             self.assertEqual(code, 0)
             self.assertTrue(report["full_matrix_qualified"])

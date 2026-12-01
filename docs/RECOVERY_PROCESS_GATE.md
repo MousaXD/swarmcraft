@@ -11,8 +11,9 @@ python3 scripts/e2e/recovery_process_gate.py \
   --output "$(mktemp -d /tmp/swarmcraft-recovery-parent.XXXXXX)/evidence"
 ```
 
-The default matrix covers all nine consensus partition scenarios and the
-certificate restart scenario:
+The default matrix covers all nine consensus partition scenarios, the
+certificate restart scenario, and certified recovery under changed live
+candidate ranking:
 
 | Case | Required outcome |
 | --- | --- |
@@ -26,12 +27,15 @@ certificate restart scenario:
 | removed-voter | Stale removed voter is fenced and receives exact revocation |
 | connected-dissent | A connected minority reports the maximum round; an independent majority certifies the original round without round escalation or a competing permit |
 | certified-dissent | Disconnected minority adopts the exact certified value without rewriting its signed vote; a fresh majority restores the permit |
+| certified-changed-ranking | A staged majority certificate resumes its original candidate despite a higher-ranked ready peer, with replica convergence and an exclusive live successor permit |
 
 Use repeated `--case` arguments to select a diagnostic subset. A successful
 subset has `verdict: PASS` for that selection only; it must not be interpreted
-as full matrix acceptance. Only successful execution of all ten cases sets
+as full matrix acceptance. Only successful execution of all eleven cases sets
 `full_matrix_qualified: true`. The `not_run` array explicitly lists all
 omitted or unexecuted cases, including those left after an early failure.
+Earlier ten-case receipts retain their historical scope; they do not qualify
+the newly expanded matrix.
 
 Each case requires the exact Cargo integration suite, one named libtest
 invocation, the matching scenario completion marker, a final `ok`, one
