@@ -157,6 +157,12 @@ publication revalidate the exact signed predecessor, canonical snapshot
 manifest and signed membership under the storage world transaction lock.
 Ordinary new checkpoint, membership prepare/record/descriptor, and transfer
 writes refuse an unresolved future recovery promise under that same lock.
+Ordinary epoch publication also refuses a future durable vote or pending
+recovery certificate under the lock; it cannot bootstrap over surviving
+recovery evidence when the accepted epoch is missing. Exact replay of an
+already accepted ordinary epoch is not a new publication. This is a
+denial-only storage fence, not a new authority transition or a proof of
+old-writer quiescence.
 The checked publication path validates unique canonical voter signatures and
 the original majority threshold, and refuses to replace a different pending
 certificate. Local promotion additionally requires the candidate's exact
