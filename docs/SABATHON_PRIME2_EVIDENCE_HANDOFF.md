@@ -40,3 +40,24 @@ existing ownership probe still refuses additional JVM admission; do not
 clear or bypass it. Native Windows/macOS, actual authenticated gameplay,
 physical independent machines and exact-SHA hosted verification remain
 separate gates. No change to the 68-item acceptance counts.
+
+## Follow-up inspection — 2026-12-01 07:01 +04
+
+The integration coordinator still owns the lock. Its exact code revision
+`63d0f4e6a0f04a45e89cc825b7f3319de4153af4` has now passed the four
+strict-marker recovery scenarios, as recorded in
+`/tmp/swarmcraft-recovery-parent.0JMEoI/evidence/result.json`:
+certificate restart (49.94s), three voters (18.38s), five voters (19.44s),
+and promise fence (27.70s). The stronger isolated classifier independently
+accepted each of the four original single-case transcripts without
+modification. The other four partition cases passed in 53.53s, with no
+capacity skip in `/tmp/swarmcraft-sabathon-20261201-pending-proof-other-partitions.log`.
+This is meaningful current-revision consensus-process evidence, not a
+new run of the isolated eight-marker gate or real Minecraft qualification.
+
+All 221 lightweight checks passed on isolated HEAD c1456a1 (54 release,
+33 native acceptance contracts, 15 artifact, 112 three-machine harness,
+7 classifier); workflow policy, version/protocol, formatting and diff
+checks passed. A Git merge-tree dry run with 63d0f4e reported no conflict.
+Actual integration and Rust compilation of the isolated test changes
+remain pending. No remote changes made during this follow-up.
