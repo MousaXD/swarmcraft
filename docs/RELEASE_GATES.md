@@ -120,6 +120,30 @@ Active workflow policy is:
 
 Fabric build inputs are explicit released coordinates. Fabric Loom is pinned to released `1.17.2`; snapshot Loom coordinates are rejected by both release-version and workflow policy checks. Minecraft, Fabric Loader, Fabric API, Gradle, and Java versions remain explicit in repository/workflow metadata rather than dynamic `latest` ranges.
 
+### Cryptography advisory remediation (2026-12-01)
+
+Both Rust lock graphs must be audited against a current RustSec database.
+[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620)
+concerns the AVX-512 scalar-multiplication backend. The December 1 local
+remediation removed both affected curve25519-dalek versions (4.1.3 and
+5.0.0): the workspace and Desktop graphs now resolve 5.1.0, using
+ed25519-dalek 3.0.0 and workspace Snow 0.10.1. AES is locked to 0.9.2
+rather than 0.9.4, which requires a newer Rust version than the declared
+1.88 minimum. The actual local tests used a newer stable toolchain;
+minimum-toolchain and native Windows/macOS builds remain unverified.
+
+Both raw audits passed with zero vulnerability findings against RustSec
+DB commit `8cfccd2c20916f01964332b40623bc7cb8e1f211` (November 30),
+without suppressing the advisory. Existing warnings remain (workspace
+one maintenance warning; Desktop eight maintenance/soundness warnings).
+Persisted RFC 8032 identity/signature and historical Noise transcript
+compatibility tests passed; the migration also passed local workspace,
+Desktop, CLI reference and network suites. The separate Desktop lock
+resolution updates some Windows dependency edges; native qualification
+is still required. Retain exact artifact-bound build/audit evidence on
+release candidates and rerun current advisories; a local lockfile audit
+is not an installed-platform or production release pass.
+
 ## Artifact and evidence retention
 
 Retention is standardized by evidence class:
