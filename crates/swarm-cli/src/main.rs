@@ -74,6 +74,11 @@ enum Command {
         /// Run only authenticated replication and voting; never supervise or launch Minecraft.
         #[arg(long)]
         replica_only: bool,
+        // Process tests that exercise consensus/permits, not the runtime,
+        // must never implicitly spawn a JVM under the real OS account.
+        #[cfg(debug_assertions)]
+        #[arg(long, hide = true, conflicts_with = "replica_only")]
+        test_consensus_only: bool,
     },
     /// Offline ownerless/no-OP creation certificates; cannot create or activate playable worlds.
     Ownerless {
@@ -592,7 +597,21 @@ fn main() -> Result<()> {
         Command::TransportId => {
             println!("{}", swarm_network::read_transport_peer_id(&paths.transport_key())?);
         }
-        Command::Daemon { listen, peer_addrs, replica_only } => {
+        Command::Daemon {
+            listen,
+            peer_addrs,
+            replica_only,
+            #[cfg(debug_assertions)]
+            test_consensus_only,
+        } => {
+            #[cfg(debug_assertions)]
+            let supervise_runtime = !replica_only && !test_consensus_only;
+            #[cfg(not(debug_assertions))]
+            let supervise_runtime = !replica_only;
+            #[cfg(debug_assertions)]
+            if test_consensus_only {
+                info!("consensus-only test daemon: runtime supervisor disabled; no Minecraft qualification");
+            }
             // The profile lives for the entire daemon, across all worlds in
             // this data root. It does not synthesize consent or change roles.
             let _replica_profile = if replica_only {
@@ -613,7 +632,7 @@ fn main() -> Result<()> {
             support_metrics::measure(&paths, Metric::DaemonExit, || {
                 runtime.block_on(async {
                     let live_runtime_registry = LiveFabricRuntimeRegistry::default();
-                    let supervisor = (!replica_only)
+                    let supervisor = supervise_runtime
                         .then(|| tokio::spawn(migration::supervise(paths.clone(), live_runtime_registry.clone())));
                     let result = daemon::run(&paths, &storage, &listen, &peer_addrs, live_runtime_registry).await;
                     if let Some(supervisor) = supervisor {

@@ -33,6 +33,8 @@ struct Args {
 enum RuntimeCommand {
     /// Print the build's pinned new-world baseline and declared adapter range.
     CompatibilityMatrix,
+    /// Observe account-wide Linux runtime ownership without creating or clearing records.
+    HostingOwnership,
     /// Inspect local runtime state without changing it.
     Status { world: String },
     /// Resolve official sources and describe the work required to make the runtime ready.
@@ -151,6 +153,11 @@ fn main() -> Result<()> {
     if matches!(args.command, RuntimeCommand::CompatibilityMatrix) {
         return print_json(&swarm_protocol::runtime_compatibility_matrix());
     }
+    if matches!(args.command, RuntimeCommand::HostingOwnership) {
+        swarm_cli::runtime_process_guard::inspect_account_hosting_ownership()?;
+        println!("No blocking account-wide ownership observed. Launch admission must still independently recheck all guards.");
+        return Ok(());
+    }
     let paths = match args.data_dir {
         Some(root) => DataPaths::from_root(root),
         None => DataPaths::discover()?,
@@ -178,7 +185,9 @@ fn run_command(paths: &DataPaths, command: RuntimeCommand) -> Result<()> {
 
     match command {
         RuntimeCommand::Moderation { .. } => unreachable!("moderation is handled before storage opens"),
-        RuntimeCommand::CompatibilityMatrix => unreachable!("handled before opening storage"),
+        RuntimeCommand::CompatibilityMatrix | RuntimeCommand::HostingOwnership => {
+            unreachable!("handled before opening storage")
+        }
         RuntimeCommand::Status { world } => {
             print_json(&installer.inspect(parse_world(&world)?)?)?;
         }

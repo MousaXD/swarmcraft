@@ -329,6 +329,18 @@ impl RuntimeProcessRecord {
     }
 }
 
+/// Read-only account-wide hosting ownership observation. This is not a
+/// reservation, a runtime permission, or a replacement for launch-time
+/// locking. It never clears or creates a process record.
+pub fn inspect_account_hosting_ownership() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    crate::machine_hosting::MachineHostingReservation::inspect_account()?;
+    #[cfg(not(target_os = "linux"))]
+    bail!("account-wide hosting ownership inspection is only implemented on Linux");
+    #[cfg(target_os = "linux")]
+    Ok(())
+}
+
 /// Deny new admission while any world under this data root has a residual
 /// process. The account-wide reservation additionally covers other roots.
 pub fn refuse_unaccounted_runtimes(paths: &DataPaths) -> Result<()> {
@@ -408,7 +420,7 @@ fn read_record(path: &Path) -> Result<Option<RuntimeProcessRecord>> {
         .with_context(|| format!("unreadable hosting process record at {}; new JVM denied", path.display()))
 }
 
-fn check_quiescent_record(path: &Path) -> Result<()> {
+pub(crate) fn check_quiescent_record(path: &Path) -> Result<()> {
     let Some(record) = read_record(path)? else { return Ok(()) };
     match record.ownership()? {
         Ownership::Quiescent => Ok(()),

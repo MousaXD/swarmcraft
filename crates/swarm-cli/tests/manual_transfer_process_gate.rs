@@ -738,6 +738,9 @@ mod hosted_live {
     #[test]
     #[ignore = "requires official managed Minecraft and candidate Fabric artifact; run explicitly on a disposable local lab"]
     fn real_minecraft_gateway_handoff_and_recovery() {
+        #[cfg(target_os = "linux")]
+        swarm_cli::runtime_process_guard::inspect_account_hosting_ownership()
+            .expect("real-runtime gate blocked by account ownership; use a verified clean boot or isolated test host");
         assert!(hosting_capacity_for_process_test(), "hosted live gate must have enough memory; never skip");
         assert!(std::env::var_os("SWARMCRAFT_FABRIC_MOD_JAR").is_some(), "candidate Fabric artifact is mandatory");
         let alice = peer(private_peer_dir());
@@ -828,6 +831,9 @@ mod hosted_live {
     #[test]
     #[ignore = "requires official managed Minecraft, candidate Fabric artifact and a private LAN listener"]
     fn fresh_private_invite_real_sleep_and_founderless_wake() {
+        #[cfg(target_os = "linux")]
+        swarm_cli::runtime_process_guard::inspect_account_hosting_ownership()
+            .expect("real-runtime gate blocked by account ownership; use a verified clean boot or isolated test host");
         assert!(hosting_capacity_for_process_test(), "real server gate requires sufficient memory");
         assert!(std::env::var_os("SWARMCRAFT_FABRIC_MOD_JAR").is_some(), "candidate Fabric artifact is mandatory");
         // A real route-selected LAN listener is necessary because invitation

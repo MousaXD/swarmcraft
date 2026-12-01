@@ -93,6 +93,7 @@ fn daemon_command(peer: &PeerFixture, application_peers: &[String]) -> Command {
         .arg("--data-dir")
         .arg(&peer.paths.root)
         .arg("daemon")
+        .arg("--test-consensus-only")
         .arg("--listen")
         .arg(format!("/ip4/127.0.0.1/udp/{}/quic-v1", peer.port))
         .env("RUST_LOG", "warn")

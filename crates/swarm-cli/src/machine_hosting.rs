@@ -25,6 +25,48 @@ impl MachineHostingReservation {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn inspect_account() -> Result<()> {
+        let home = linux::account_home()?;
+        linux::require_local_persistent_fs(&home)?;
+        Self::inspect_at(&home.join(".swarmcraft-machine-hosting-v1"), true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inspect_at(directory: &std::path::Path, persistent_fs: bool) -> Result<()> {
+        use anyhow::{ensure, Context};
+        use fs2::FileExt;
+        use std::{fs, os::unix::fs::PermissionsExt};
+        linux::validate_ancestors(directory)?;
+        match fs::symlink_metadata(directory) {
+            Ok(metadata) => {
+                ensure!(
+                    metadata.is_dir()
+                        && !metadata.file_type().is_symlink()
+                        && metadata.permissions().mode() & 0o077 == 0,
+                    "account-wide hosting reservation directory must be private (0700)"
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("cannot inspect account hosting directory"),
+        }
+        if persistent_fs {
+            linux::require_local_persistent_fs(directory)?;
+        }
+        // Unlike admission, this read-only observation does not create a
+        // lock file. A successful result is a point-in-time observation.
+        let lock_path = directory.join("reservation.lock");
+        let _lock = if linux::validate_file(&lock_path)? {
+            let lock = fs::File::open(&lock_path)?;
+            FileExt::try_lock_exclusive(&lock).context("another account-wide hosting reservation is active")?;
+            linux::validate_file(&lock_path)?;
+            Some(lock)
+        } else {
+            None
+        };
+        crate::runtime_process_guard::check_quiescent_record(&directory.join("runtime-process.json"))
+    }
+
+    #[cfg(target_os = "linux")]
     fn account_directory() -> Result<PathBuf> {
         let home = linux::account_home()?;
         // Never silently fall back to HOME/XDG or a different temporary lock.
@@ -215,5 +257,37 @@ pub(crate) mod linux {
             bail!("untrusted hosting process record {}", path.display());
         }
         Ok(true)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn ownership_inspection_is_read_only_and_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("reservation");
+        assert!(MachineHostingReservation::inspect_at(&directory, false).is_ok());
+        assert!(!directory.exists());
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(MachineHostingReservation::inspect_at(&directory, false).is_ok());
+        assert!(!directory.join("reservation.lock").exists());
+        let record = directory.join("runtime-process.json");
+        let bytes = br#"{ "version": 1, "controller_pid": 1, "java_pid": null }"#;
+        fs::write(&record, bytes).unwrap();
+        assert!(MachineHostingReservation::inspect_at(&directory, false).is_err());
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+        fs::write(&record, b"not-json").unwrap();
+        assert!(MachineHostingReservation::inspect_at(&directory, false).is_err());
+        assert_eq!(fs::read(&record).unwrap(), b"not-json");
+        fs::remove_file(&record).unwrap();
+        let lock = MachineHostingReservation::lock_at(&directory).unwrap();
+        assert!(MachineHostingReservation::inspect_at(&directory, false).is_err());
+        drop(lock);
+        assert!(MachineHostingReservation::inspect_at(&directory, false).is_ok());
+        assert!(directory.join("reservation.lock").exists());
     }
 }

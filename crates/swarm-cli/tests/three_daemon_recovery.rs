@@ -274,6 +274,9 @@ with socket.create_connection((host, port), timeout=5) as connection:
 
 #[test]
 fn hard_kill_recovers_one_authority_and_stale_peer_resyncs() {
+    #[cfg(target_os = "linux")]
+    swarm_cli::runtime_process_guard::inspect_account_hosting_ownership()
+        .expect("runtime process gate blocked by account ownership; use an isolated test host");
     if !hosting_capacity_for_process_test() {
         return;
     }
