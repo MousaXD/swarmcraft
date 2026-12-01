@@ -19,6 +19,7 @@ MARKERS = {
     "divergent-membership": "DIVERGENT_MEMBERSHIP_NO_SPLIT_QUORUM",
     "removed-voter": "REMOVED_VOTER_FENCED_AND_REVOKED",
     "certified-dissent": "CERTIFIED_MINORITY_DISSENT_RECONCILED",
+    "connected-dissent": "CONNECTED_MINORITY_REJECTION_ISOLATED",
 }
 
 

@@ -722,6 +722,129 @@ fn promised_voters_cannot_renew_the_predecessors_lease_after_reconnecting() {
 }
 
 #[test]
+fn connected_minority_rejection_cannot_advance_majority_ballot_round() {
+    if !adequate_host_memory_for_recovery() {
+        return;
+    }
+    let peers = (0..5).map(|_| peer_fixture()).collect::<Vec<_>>();
+    let refs = peers.iter().collect::<Vec<_>>();
+    let source_temp = tempfile::tempdir().unwrap();
+    let (metadata, config, descriptor, membership, epoch, manifest) =
+        build_seed(refs[0], &refs, "connected-minority-abstention", &source_temp);
+    let source = source_temp.path().join("world");
+    let seed = Seed {
+        metadata: &metadata,
+        config: &config,
+        descriptor: &descriptor,
+        membership: &membership,
+        epoch: &epoch,
+        manifest: &manifest,
+        source: &source,
+        authority: refs[0],
+    };
+    for peer in refs.iter().skip(1) {
+        install_seed(peer, &seed);
+    }
+    let world = metadata.world_id;
+    let dissenting = refs[4];
+    // Seed only one dissenting voter, with a genuine higher-round promise.
+    // It remains a replica/voter but has explicitly withdrawn hosting consent.
+    let mut dissent = RecoveryBallotV1 {
+        protocol_version: PROTOCOL_VERSION,
+        world_id: world,
+        base_epoch: epoch.epoch_number,
+        base_fencing_token: epoch.fencing_token,
+        target_epoch: epoch.epoch_number + 1,
+        target_fencing_token: epoch.fencing_token + 1,
+        round: u64::MAX,
+        candidate_peer_id: dissenting.identity.peer_id(),
+        candidate_public_key: dissenting.identity.public_key(),
+        base_snapshot_hash: manifest.manifest_hash().unwrap(),
+        base_state_hash: manifest.state_root,
+        membership_hash: membership.record_hash().unwrap(),
+        signature: Vec::new(),
+    };
+    sign_recovery_ballot(&dissenting.identity, &mut dissent).unwrap();
+    let mut vote = RecoveryVoteV1 {
+        protocol_version: PROTOCOL_VERSION,
+        world_id: world,
+        ballot_hash: dissent.ballot_hash().unwrap(),
+        base_epoch: dissent.base_epoch,
+        target_epoch: dissent.target_epoch,
+        round: dissent.round,
+        candidate_peer_id: dissent.candidate_peer_id,
+        voter_peer_id: dissenting.identity.peer_id(),
+        voter_public_key: dissenting.identity.public_key(),
+        signature: Vec::new(),
+    };
+    sign_recovery_vote(&dissenting.identity, &mut vote).unwrap();
+    assert_eq!(
+        dissenting.storage.promise_recovery_ballot_at(&epoch, &dissent, &vote).unwrap(),
+        RecoveryPromiseResult::Accepted
+    );
+    let promise_path = dissenting.storage.world_dir(world).join("metadata/recovery-promise.postcard");
+    let original = fs::read(&promise_path).unwrap();
+    // Exactly one surviving peer can host. Three initially connected voters
+    // satisfy visibility but only two can sign the candidate's ballot.
+    for peer in &refs[2..] {
+        swarm_cli::hosting_budget::set_contribution(&peer.paths, world, 0).unwrap();
+    }
+    let candidate = refs[1];
+    let first_voter = refs[2];
+    let final_voter = refs[3];
+    let log_path = candidate._temp.path().join("minority-refusal.log");
+    let log = fs::File::create(&log_path).unwrap();
+    let mut daemon_candidate = ManagedChild(
+        daemon_command(candidate, &[])
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    );
+    thread::sleep(Duration::from_millis(400));
+    let mut daemon_first = spawn_daemon(first_voter, &[address(candidate)]);
+    let mut daemon_dissent = spawn_daemon(dissenting, &[address(candidate), address(first_voter)]);
+    wait_until("candidate actually receives authenticated minority refusal", Duration::from_secs(30), || {
+        fs::read_to_string(&log_path).unwrap_or_default().lines().any(|line| {
+            line.contains("RECOVERY_BALLOT_ABSTENTION")
+                && line.contains(&dissenting.identity.peer_id().to_string())
+                && line.contains(&u64::MAX.to_string())
+        })
+    });
+    wait_until("first other voter signs round one", Duration::from_secs(10), || {
+        first_voter.storage.load_recovery_promise(world).is_ok_and(|promise| {
+            promise.ballot.round == 1 && promise.ballot.candidate_peer_id == candidate.identity.peer_id()
+        })
+    });
+    let local = candidate.storage.load_recovery_promise(world).unwrap();
+    assert_eq!(local.ballot.round, 1);
+    // Wait through multiple ticks without enough votes. The rejected
+    // u64::MAX round must not overflow, restart, or advance the local ballot.
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(candidate.storage.load_recovery_promise(world).unwrap(), local);
+    assert_eq!(candidate.storage.load_epoch_record(world).unwrap(), epoch);
+    assert!(permit(candidate, world).is_none());
+    assert_eq!(fs::read(&promise_path).unwrap(), original);
+    assert!(daemon_candidate.alive());
+    let mut daemon_final = spawn_daemon(final_voter, &[address(candidate), address(first_voter), address(dissenting)]);
+    wait_until(
+        "independent majority certifies original round despite connected minority",
+        Duration::from_secs(40),
+        || permit(candidate, world).is_some_and(|(ep, fence, _)| ep == 2 && fence == 2),
+    );
+    let accepted = candidate.storage.load_epoch_record(world).unwrap();
+    let proof = candidate.storage.load_recovery_certificate(world).unwrap();
+    assert_eq!(accepted.mode, EpochMode::Recovery);
+    assert_eq!(proof.ballot, local.ballot);
+    assert!(proof.votes.contains(&local.vote));
+    assert_eq!(proof.votes.len(), 3);
+    assert!(!proof.votes.iter().any(|vote| vote.voter_peer_id == dissenting.identity.peer_id()));
+    assert!(refs.iter().enumerate().all(|(index, peer)| index == 1 || permit(peer, world).is_none()));
+    assert!(daemon_candidate.alive() && daemon_first.alive() && daemon_dissent.alive() && daemon_final.alive());
+    eprintln!("CONNECTED_MINORITY_REJECTION_ISOLATED");
+}
+
+#[test]
 fn certified_majority_reconnects_dissenting_replica_without_rewriting_its_vote() {
     if !adequate_host_memory_for_recovery() {
         return;

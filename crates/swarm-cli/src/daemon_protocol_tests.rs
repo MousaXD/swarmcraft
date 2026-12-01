@@ -619,9 +619,11 @@ fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
     assert!(storage.promise_recovery_ballot_at(&prior, &later, &later_vote).is_err());
     assert_eq!(storage.load_recovery_promise(world).unwrap(), persisted);
     assert_eq!(storage.load_pending_recovery_certificate(&prior).unwrap(), Some(certificate.clone()));
-    assert_eq!(recovery_rejection_floor(Some(&certificate), Some(&persisted), later.round), Some(0));
-    assert_eq!(recovery_rejection_floor(None, Some(&persisted), later.round), Some(later.round));
-    assert_eq!(recovery_rejection_floor(Some(&certificate), None, later.round), None);
+    assert!(pending_recovery_matches_promise(Some(&certificate), Some(&persisted)));
+    assert!(pending_recovery_matches_promise(None, Some(&persisted)));
+    assert!(!pending_recovery_matches_promise(Some(&certificate), None));
+    let incompatible = DurableRecoveryPromiseV1 { ballot: later.clone(), vote: later_vote.clone() };
+    assert!(!pending_recovery_matches_promise(Some(&certificate), Some(&incompatible)));
     let mut reordered = certificate.clone();
     reordered.votes.reverse();
     assert!(storage.stage_recovery_certificate_at(&prior, &reordered, &fixture.authority, true).is_err());
@@ -633,6 +635,26 @@ fn recovery_vote_write_rechecks_signed_canonical_base_and_local_voter() {
     assert!(storage.clear_recovery_promise_after_epoch_advance(world, 1).unwrap());
     assert!(storage.promise_recovery_ballot_at(&prior, &ballot, &vote).is_err());
     assert!(storage.load_recovery_promise(world).is_err());
+}
+
+#[test]
+fn recovery_request_failure_or_refusal_is_scoped_to_one_voter_and_ballot() {
+    let fixture = fixture();
+    let (ballot, local_vote) = signed_recovery_ballot_and_vote(&fixture);
+    let world = fixture.world;
+    let peer = fixture.member.peer_id();
+    let mut remote_vote = local_vote.clone();
+    sign_recovery_vote(&fixture.member, &mut remote_vote).unwrap();
+    let mut runtime = LeaseRuntime::default();
+    runtime.recovery_ballots.insert(world, ballot.clone());
+    runtime.recovery_votes.insert((world, local_vote.voter_peer_id), local_vote.clone());
+    runtime.recovery_votes.insert((world, peer), remote_vote.clone());
+    discard_recovery_vote_for_request(&mut runtime, world, peer, Hash32([90; 32]));
+    assert_eq!(runtime.recovery_votes.get(&(world, peer)), Some(&remote_vote));
+    discard_recovery_vote_for_request(&mut runtime, world, peer, ballot.ballot_hash().unwrap());
+    assert!(!runtime.recovery_votes.contains_key(&(world, peer)));
+    assert_eq!(runtime.recovery_votes.get(&(world, local_vote.voter_peer_id)), Some(&local_vote));
+    assert_eq!(runtime.recovery_ballots.get(&world), Some(&ballot));
 }
 
 #[test]

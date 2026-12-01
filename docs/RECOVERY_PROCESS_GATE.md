@@ -11,7 +11,7 @@ python3 scripts/e2e/recovery_process_gate.py \
   --output "$(mktemp -d /tmp/swarmcraft-recovery-parent.XXXXXX)/evidence"
 ```
 
-The default matrix covers all eight consensus partition scenarios and the
+The default matrix covers all nine consensus partition scenarios and the
 certificate restart scenario:
 
 | Case | Required outcome |
@@ -24,11 +24,12 @@ certificate restart scenario:
 | withdrawn-successors | Peers with withdrawn consent receive no authority permit |
 | divergent-membership | Divergent membership cannot manufacture two quorums |
 | removed-voter | Stale removed voter is fenced and receives exact revocation |
+| connected-dissent | A connected minority reports the maximum round; an independent majority certifies the original round without round escalation or a competing permit |
 | certified-dissent | Disconnected minority adopts the exact certified value without rewriting its signed vote; a fresh majority restores the permit |
 
 Use repeated `--case` arguments to select a diagnostic subset. A successful
 subset has `verdict: PASS` for that selection only; it must not be interpreted
-as full matrix acceptance. Only successful execution of all nine cases sets
+as full matrix acceptance. Only successful execution of all ten cases sets
 `full_matrix_qualified: true`. The `not_run` array explicitly lists all
 omitted or unexecuted cases, including those left after an early failure.
 

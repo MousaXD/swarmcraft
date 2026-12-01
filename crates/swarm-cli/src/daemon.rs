@@ -269,7 +269,6 @@ struct LeaseRuntime {
     recovery_ballots: HashMap<WorldId, RecoveryBallotV1>,
     recovery_votes: HashMap<(WorldId, PeerId), RecoveryVoteV1>,
     membership_votes: HashMap<(WorldId, PeerId), MembershipVoteV1>,
-    recovery_round_floor: HashMap<WorldId, u64>,
     epoch_acks: HashMap<(WorldId, PeerId), AuthorityGeneration>,
     permit_heartbeats: HashMap<WorldId, u64>,
     inbound_leases: HashMap<WorldId, InboundLease>,
@@ -1059,8 +1058,8 @@ pub async fn run(
                                         leases.lease_acks.remove(&(world, peer));
                                     }
                                 }
-                                OutboundContext::RecoveryBallot { world, peer, .. } => {
-                                    leases.recovery_votes.remove(&(world, peer));
+                                OutboundContext::RecoveryBallot { world, peer, ballot_hash } => {
+                                    discard_recovery_vote_for_request(&mut leases, world, peer, ballot_hash);
                                 }
                                 OutboundContext::MembershipProposal { world, peer, .. } => {
                                     leases.membership_votes.remove(&(world, peer));
@@ -2566,19 +2565,24 @@ fn same_recovery_value(a: &RecoveryBallotV1, b: &RecoveryBallotV1) -> bool {
         && a.candidate_public_key == b.candidate_public_key
 }
 
-/// An observed rejection is not authority to supersede an already staged
-/// certificate. Preserve the exact chosen local ballot if its durable vote
-/// is included; an inconsistent certificate/promise remains a denial.
-fn recovery_rejection_floor(
+/// An observed refusal is not evidence that the signed local value/round
+/// has changed. Only an exact staged certificate can be resumed, and the
+/// candidate must still retain its matching durable self vote.
+fn pending_recovery_matches_promise(
     pending: Option<&RecoveryCertificateV1>,
     durable: Option<&DurableRecoveryPromiseV1>,
-    rejected_round: u64,
-) -> Option<u64> {
-    match pending {
-        None => Some(rejected_round),
-        Some(proof) => {
-            durable.filter(|promise| promise.ballot == proof.ballot && proof.votes.contains(&promise.vote)).map(|_| 0)
-        }
+) -> bool {
+    pending.is_none_or(|proof| {
+        durable.is_some_and(|promise| promise.ballot == proof.ballot && proof.votes.contains(&promise.vote))
+    })
+}
+
+/// A refusal or failed request must not invalidate another peer's signed
+/// vote, nor a vote belonging to a different ballot. In particular a
+/// minority's reported higher round is not authority to create a new ballot.
+fn discard_recovery_vote_for_request(runtime: &mut LeaseRuntime, world: WorldId, peer: PeerId, ballot_hash: Hash32) {
+    if runtime.recovery_votes.get(&(world, peer)).is_some_and(|vote| vote.ballot_hash == ballot_hash) {
+        runtime.recovery_votes.remove(&(world, peer));
     }
 }
 
@@ -2639,33 +2643,29 @@ fn drive_recovery_ballot(
             return Ok(());
         }
     }
-    let durable_round = durable.as_ref().map_or(0, |promise| promise.ballot.round);
-    let observed_rejection = runtime.recovery_round_floor.get(&world).copied().unwrap_or(0);
-    let Some(rejected_round) = recovery_rejection_floor(pending.as_ref(), durable.as_ref(), observed_rejection) else {
-        // Never silently replace a persisted proof with a different local
-        // promise or a round inferred from a rejection.
+    if !pending_recovery_matches_promise(pending.as_ref(), durable.as_ref()) {
         return Ok(());
-    };
-    let floor = rejected_round.max(durable_round);
+    }
     let active_is_usable = runtime.recovery_ballots.get(&world).is_some_and(|ballot| {
-        same_recovery_value(ballot, &template)
-            && ballot.round >= floor
-            && durable.as_ref().is_some_and(|promise| promise.ballot == *ballot)
+        same_recovery_value(ballot, &template) && durable.as_ref().is_some_and(|promise| promise.ballot == *ballot)
     });
     if runtime.recovery_ballots.contains_key(&world) && durable.is_none() {
         bail!("cached recovery ballot lost its durable promise");
     }
 
     if !active_is_usable {
-        if let Some(promise) = durable.as_ref().filter(|promise| promise.ballot.round > rejected_round) {
+        if let Some(promise) = durable.as_ref() {
             // A restart does not constitute a new election round. Restore the
             // exact signed local vote, without invalidating a chosen certificate.
             runtime.recovery_votes.retain(|(vote_world, _), _| *vote_world != world);
             runtime.recovery_votes.insert((world, identity.peer_id()), promise.vote.clone());
             runtime.recovery_ballots.insert(world, promise.ballot.clone());
         } else {
-            let round = floor.checked_add(1).context("recovery round counter exhausted")?.max(1);
-            let mut ballot = RecoveryBallotV1 { round, ..template.clone() };
+            // With no durable self vote the only initial round is one.
+            // A candidate persists its own signed vote before transmitting
+            // a ballot. A remote rejection is not proof that local history
+            // is intact or that another round is needed.
+            let mut ballot = template.clone();
             sign_recovery_ballot(identity, &mut ballot)?;
             let mut local_vote = RecoveryVoteV1 {
                 protocol_version: PROTOCOL_VERSION,
@@ -2685,10 +2685,7 @@ fn drive_recovery_ballot(
                 RecoveryPromiseResult::Idempotent => {
                     local_vote = storage.load_recovery_promise(world)?.vote;
                 }
-                RecoveryPromiseResult::Rejected { highest_round } => {
-                    runtime.recovery_round_floor.insert(world, highest_round);
-                    return Ok(());
-                }
+                RecoveryPromiseResult::Rejected { .. } => return Ok(()),
             }
             runtime.recovery_votes.retain(|(vote_world, _), _| *vote_world != world);
             runtime.recovery_votes.insert((world, identity.peer_id()), local_vote);
@@ -3406,7 +3403,6 @@ fn clear_sleeping_world(runtime: &mut LeaseRuntime, world: WorldId) {
     runtime.recovery_ballots.remove(&world);
     runtime.recovery_votes.retain(|(vote_world, _), _| *vote_world != world);
     runtime.membership_votes.retain(|(vote_world, _), _| *vote_world != world);
-    runtime.recovery_round_floor.remove(&world);
     runtime.epoch_acks.retain(|(ack_world, _), _| *ack_world != world);
     runtime.permit_heartbeats.remove(&world);
     runtime.inbound_leases.remove(&world);
@@ -3419,7 +3415,6 @@ fn clear_runtime_world(runtime: &mut LeaseRuntime, world: WorldId) {
     runtime.recovery_ballots.remove(&world);
     runtime.recovery_votes.retain(|(ack_world, _), _| *ack_world != world);
     runtime.membership_votes.retain(|(ack_world, _), _| *ack_world != world);
-    runtime.recovery_round_floor.remove(&world);
     runtime.epoch_acks.retain(|(ack_world, _), _| *ack_world != world);
     runtime.peer_status.retain(|(status_world, _), _| *status_world != world);
     runtime.peer_capability.retain(|(status_world, _), _| *status_world != world);
@@ -6275,38 +6270,44 @@ fn handle_response(
             warn!(%world, %peer, %code, %message, "peer rejected authority lease");
         }
         (Some(OutboundContext::RecoveryBallot { world, peer, ballot_hash }), WireResponse::RecoveryVote(vote)) => {
+            if runtime.authenticated_peers.get(transport_peer) != Some(&peer)
+                || node.application_peer(transport_peer) != Some(peer)
+            {
+                return Ok(());
+            }
             let vote = *vote;
-            verify_recovery_vote_signature(&vote)?;
             let Some(ballot) = runtime.recovery_ballots.get(&world) else {
                 return Ok(());
             };
-            if ballot.ballot_hash()? != ballot_hash || !vote.matches_ballot(ballot)? || vote.voter_peer_id != peer {
+            if ballot.ballot_hash()? != ballot_hash {
+                return Ok(());
+            }
+            verify_recovery_vote_signature(&vote)?;
+            if !vote.matches_ballot(ballot)? || vote.voter_peer_id != peer {
                 return Err(anyhow!("recovery vote does not match the active ballot or authenticated peer"));
             }
             runtime.recovery_votes.insert((world, peer), vote);
         }
         (
-            Some(OutboundContext::RecoveryBallot { world, ballot_hash, .. }),
+            Some(OutboundContext::RecoveryBallot { world, peer, ballot_hash }),
             WireResponse::RecoveryRejected { highest_round, reason },
         ) => {
-            warn!(world = %world, %highest_round, %reason, "peer rejected recovery ballot");
-            let Some(active_round) = runtime
+            if runtime.authenticated_peers.get(transport_peer) != Some(&peer)
+                || node.application_peer(transport_peer) != Some(peer)
+            {
+                return Ok(());
+            }
+            if !runtime
                 .recovery_ballots
                 .get(&world)
-                .filter(|ballot| ballot.ballot_hash().ok() == Some(ballot_hash))
-                .map(|ballot| ballot.round)
-            else {
+                .is_some_and(|ballot| ballot.ballot_hash().ok() == Some(ballot_hash))
+            {
                 return Ok(());
-            };
-            if highest_round >= active_round {
-                runtime
-                    .recovery_round_floor
-                    .entry(world)
-                    .and_modify(|round| *round = (*round).max(highest_round))
-                    .or_insert(highest_round);
-                runtime.recovery_ballots.remove(&world);
-                runtime.recovery_votes.retain(|(vote_world, _), _| *vote_world != world);
             }
+            warn!(%world, %peer, %highest_round, %reason, "RECOVERY_BALLOT_ABSTENTION");
+            // Even a genuine higher-round promise for another candidate
+            // cannot erase this ballot or invalidate other signed votes.
+            discard_recovery_vote_for_request(runtime, world, peer, ballot_hash);
         }
         (
             Some(OutboundContext::MembershipProposal { world, peer, proposal_hash }),

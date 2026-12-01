@@ -183,9 +183,18 @@ Ordinary production epoch publication checks the signed expected predecessor
 and exact next epoch/fence under the transaction lock; this is not a
 substitute for the caller's transition-specific authorization. With a pending
 certificate, only replay of the exact durable existing vote is idempotent;
-a new or higher-round vote cannot replace it. A late higher-round rejection
-does not discard a matching staged proof and local vote. Inconsistent or
-malformed evidence stays blocking.
+a new or higher-round vote cannot replace it. The candidate restores its
+exact durable self-vote and ballot, even without a staged certificate.
+A peer's authenticated rejection (including the maximum reported round)
+is an abstention for that request, not an instruction to raise the round
+or discard other voters' signed evidence. A delayed failure or refusal
+is scoped to the requesting peer and ballot hash. With no local durable
+promise a fresh candidate begins at round one; lost or conflicting
+history must not be repaired by guessing a larger round. Pending proofs
+still require an exact durable matching self-vote. Inconsistent or
+malformed evidence stays blocking. This prevents refusal-driven round
+churn; it does not bound storage growth from other signed higher-round
+requests or resolve a true incompatible quorum of durable votes.
 
 On source `63d0f4e`, all eight local consensus-process scenarios actually
 ran and passed, including the exact-certificate restart and three- and

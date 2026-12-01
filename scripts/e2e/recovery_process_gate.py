@@ -60,6 +60,11 @@ CASES = {
         "stale_removed_voter_prepare_blocks_old_quorum_and_receives_revocation",
         r"REMOVED_VOTER_FENCED_AND_REVOKED",
     ),
+    "connected-dissent": (
+        "consensus_partition_safety",
+        "connected_minority_rejection_cannot_advance_majority_ballot_round",
+        r"CONNECTED_MINORITY_REJECTION_ISOLATED",
+    ),
     "certified-dissent": (
         "consensus_partition_safety",
         "certified_majority_reconnects_dissenting_replica_without_rewriting_its_vote",
