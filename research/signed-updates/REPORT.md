@@ -114,6 +114,14 @@ package were unavailable for this rerun. Four mode-selection tests passed.
 This result does not renew the historical packaged/real-save qualification
 or establish native install or public HTTPS delivery.
 
+The integrated 2026-12-01 rerun on source `2fff49cda17114d49a2ba0954f6aeb4ff9387aeb`
+passed all 15 fixture-only delivery checks after the Debian embedded-identity
+verifier was integrated. In particular, a rebuilt inert archive carrying a
+wrong architecture, with its outer checksum and provenance updated to match,
+was refused by the signer. See [integrated fixture result](evidence/fixture-only-integrated-20261201.json).
+This is still fixture-only and does not renew historical published-package or
+real-save qualification.
+
 ## Remaining qualification
 
 No production channel key or endpoint was provisioned; there is no
